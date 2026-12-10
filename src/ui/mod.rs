@@ -1,1 +1,10 @@
+pub mod app;
+pub mod editor;
+pub mod find_bar;
+pub mod paper;
+pub mod search_pane;
+pub mod settings_ui;
+pub mod slot_bar;
 pub mod theme;
+pub mod timer_view;
+pub mod void_modal;

@@ -1,0 +1,67 @@
+# rustnotes
+
+A native Rust desktop scratchpad inspired by AntiNote v2.0, built with `eframe`/`egui`, bundled SQLite (`rusqlite`), and an embedded JavaScript runtime (`boa_engine`).
+
+## Running
+
+```bash
+cargo run --release
+```
+
+Start with sample notes (math, list, sum, code, and markdown) in a temporary directory:
+
+```bash
+cargo run --release -- --demo --data-dir /tmp/rustnotes-demo
+```
+
+Command-line flags:
+
+- `--data-dir <path>` stores `notes.db`, `backups/`, `themes/`, `extensions/`, and `ipc.sock` in a custom directory.
+- `--url <antinote://...>` dispatches a URL scheme command to a running instance over Unix socket IPC, or runs it directly against SQLite when the GUI is closed.
+- `--demo` seeds five showcase notes when opening a fresh database.
+- `--reset-settings` backs up `notes.db` and resets settings to defaults.
+- `--debug` prints diagnostic logs to stderr.
+- `--exit-after-ms <ms>` closes the window automatically after a timeout for smoke checks.
+
+## Features
+
+- **Ephemeral stack and nine slotted notes.** Swipe horizontally or press `Ctrl+[` and `Ctrl+]` to step through ephemeral notes. Stepping past the newest note creates a fresh note. Leaving an empty ephemeral note deletes it. Press `Ctrl+T` to switch to the nine permanent slotted notes (Mercury through Pluto, defaulted to Greek gods) or `Ctrl+Shift+T` for split screen.
+- **Keywords on line 0.** Type `list`, `math`, `sum`, `avg`, `count`, or `code` (with optional `: Title` or `code: rs`), or press `/` on an empty first line to pick one by number. Aliases are customizable in Settings.
+- **Inline math and conversions.** Supports arithmetic precedence, powers, colloquial percentages (`100 + 15% =`, `50% of 200 =`), factorials, roots, logs, US and European decimals, reactive multi-word variables with autocomplete, `ans`, subtotal-safe `total =`, 66 built-in fiat and crypto currencies with custom rates, and distance, area, volume, mass, and temperature conversions. Click any right-margin answer to copy it.
+- **Sum, average, and count.** `sum` evaluates trailing `=` lines first and totals all non-comment numbers. `avg` averages numbers across the note. `count` reports items, lines, words, characters, Flesch Reading Ease, and Grade Level.
+- **Checklists, bullets, and numbers.** Works with the `list` keyword (including `/x` check trigger and Stay/MoveToBottom/Delete checked actions) and inline in any note (`[] `, `[x] `, `- `, `1. `), with `Tab`/`Shift+Tab` nesting (`1.` to `a.` to `i.`) and automatic renumbering.
+- **Simple Markdown and formatting shortcuts.** `#` through `###` headings, `**bold**`, `*italic*`, `~~strikethrough~~`, `__underline__`, `` `code` ``, and `//` comments. Move lines or fenced code blocks as a unit with `Alt+Up` and `Alt+Down`.
+- **Link shortening and smart clipboard.** Detects URLs outside code blocks, renders shortened link chips with duplicate `[2]` suffixes, strips formatting and list markers on `Ctrl+V` (`Ctrl+Shift+V` pastes raw), and omits keywords on `Ctrl+C` while preserving titles.
+- **Search, Find and Replace, and The Void.** `Ctrl+F` opens search with list and card-grid views, drag-to-reorder, multi-select, and Ephemeral/Slotted filtering. `Ctrl+Shift+F` opens Find and Replace (`Contains`, `Word`, `Starts`, `Ends`, `Regex`, and `Aa` case sensitivity). Deleting sends notes to The Void for recovery.
+- **Timers and AutoPaste.** Type `timer`, `timer 3.5`, `timer 3:30`, `timer 9AM`, `timer 5: Errands: bank`, `timer 5 1`, or `timer pomo` on any line and press Enter. Type `paste` or `paste(, )` and press Enter to collect clipboard text automatically.
+- **Extensions (`::`).** Ships 37 built-in commands (`::today`, `::business_day`, `::uuid`, `::roll(2d6)`, `::sort_lines_az`, `::dedupe`, `::json_format`, `::csv_to_json`, case conversions, base64, URL encoding) and loads AntiNote-compatible JavaScript extensions (`extension.json` + `index.js`) in a sandboxed `boa_engine` runtime enforcing `dataScope` and `endpoints`.
+- **Themes, paper types, and translucency.** Loads AntiNote JSON themes (`themes/*.json`), ships 10 built-in light and dark themes (including Paper Cream and Gruvbox), includes an inline Theme Maker, supports separate Light, Dark, and Slotted themes, draws Blank, Lines, Dots, Small Grid, and Large Grid stationery backgrounds, and supports translucent window mode.
+- **Local OCR and export.** Drag and drop `.png`, `.jpg`, `.jpeg`, or `.gif` images (or trigger clipboard OCR) to extract plain text offline with `tesseract`. Export notes to `.txt`, `.md`, `.pdf`, `.zip` (all notes), Obsidian, Bear, or custom URL schemes (`{CONTENT}`, `{TITLE}`, `{DATE}`).
+- **Privacy gates and backups.** All network features default to off and live in Settings > Privacy with a one-click Turn Everything Off switch. SQLite backups use the WAL-safe online backup API with configurable retention and one-click restore.
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+[` / `Ctrl+]` | Previous / next note |
+| `Ctrl+1` / `Ctrl+Shift+1` | Jump to front / promote note to front |
+| `Ctrl+D` | Send note to The Void |
+| `Ctrl+T` / `Ctrl+Shift+T` | Swap Ephemeral and Slotted / toggle split screen |
+| `Ctrl+1`..`Ctrl+9` | Jump to slotted note (when slot shortcuts enabled) |
+| `Ctrl+F` / `Ctrl+Shift+F` | Search notes / Find and Replace |
+| `Ctrl+B` / `Ctrl+I` / `Ctrl+U` / `Ctrl+Shift+X` | Bold / Italic / Underline / Strikethrough |
+| `Ctrl+Shift+H` / `Ctrl+/` | Cycle heading / toggle comment |
+| `Alt+Up` / `Alt+Down` | Move line or code block up / down |
+| `Ctrl+Shift+K` / `Ctrl+Shift+M` | Toggle checkbox / cycle list marker |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` / `Ctrl+Shift+V` | Smart copy / cut line / stripped paste / raw paste |
+| `Ctrl+P` | Pin or unpin window on top |
+| `Ctrl++` / `Ctrl+-` | Increase / decrease text size |
+| `Ctrl+S` / `Ctrl+,` / `Ctrl+W` | Quick export / Settings / Close window |
+
+## Hyprland Global Hotkey
+
+Add this line to `~/.config/hypr/bindings.conf` (or your Hyprland config) to toggle the window with `Alt+A`:
+
+```ini
+bind = ALT, A, exec, /path/to/rustnotes --url antinote://x-callback-url/hotkey
+```
