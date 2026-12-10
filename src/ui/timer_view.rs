@@ -31,12 +31,25 @@ pub fn fire_timer_alert(alert: &TimerAlert, settings: &Settings, ui_state: &mut 
             format!("{} finished", alert.title)
         };
         let body = format!("Elapsed {}s", alert.duration_secs);
-        let _ = Command::new("notify-send")
-            .arg("-a")
-            .arg("RustNotes")
-            .arg(summary)
-            .arg(body)
-            .spawn();
+        #[cfg(target_os = "macos")]
+        {
+            let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+            let script = format!(
+                "display notification \"{}\" with title \"RustNotes\" subtitle \"{}\"",
+                esc(&body),
+                esc(&summary)
+            );
+            let _ = Command::new("osascript").arg("-e").arg(script).spawn();
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let _ = Command::new("notify-send")
+                .arg("-a")
+                .arg("RustNotes")
+                .arg(summary)
+                .arg(body)
+                .spawn();
+        }
     }
 }
 

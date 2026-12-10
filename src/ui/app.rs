@@ -1868,7 +1868,7 @@ impl eframe::App for RustNotesApp {
                 }
                 SettingsAction::OpenFolder(path) => {
                     let _ = std::fs::create_dir_all(&path);
-                    let _ = Command::new("xdg-open").arg(&path).spawn();
+                    open_external_target(path.as_os_str());
                 }
                 SettingsAction::ReloadExtensions => {
                     self.extensions.reload();
@@ -2009,8 +2009,17 @@ fn copy_to_clipboard(text: &str) {
     }
 }
 
+fn open_external_target(target: &std::ffi::OsStr) {
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg(target).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = Command::new("xdg-open").arg(target).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = Command::new("cmd").args(["/C", "start", ""]).arg(target).spawn();
+}
+
 fn open_external_url(url: &str) {
-    let _ = Command::new("xdg-open").arg(url).spawn();
+    open_external_target(std::ffi::OsStr::new(url));
 }
 
 /// Seed showcase AntiNote demo notes if the store only contains the initial blank ephemeral note.

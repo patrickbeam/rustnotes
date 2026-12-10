@@ -1,0 +1,152 @@
+name: Build Release Binaries
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            run_tests: true
+          - name: macos-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+            run_tests: true
+          - name: macos-x86_64
+            os: macos-14
+            target: x86_64-apple-darwin
+            run_tests: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+
+      - name: Install Linux GUI build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libgl1-mesa-dev \
+            libegl1-mesa-dev
+
+      - name: Run test suite
+        if: matrix.run_tests
+        run: cargo test --all-targets --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package Linux artifact
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist/rustnotes-${{ matrix.name }}
+          cp target/${{ matrix.target }}/release/rustnotes dist/rustnotes-${{ matrix.name }}/
+          cp README.md dist/rustnotes-${{ matrix.name }}/
+          chmod +x dist/rustnotes-${{ matrix.name }}/rustnotes
+          tar -C dist -czf dist/rustnotes-${{ matrix.name }}.tar.gz rustnotes-${{ matrix.name }}
+
+      - name: Package macOS artifact and .app bundle
+        if: runner.os == 'macOS'
+        run: |
+          STAGE="dist/rustnotes-${{ matrix.name }}"
+          APP="${STAGE}/RustNotes.app"
+          mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
+          cp target/${{ matrix.target }}/release/rustnotes "${STAGE}/rustnotes"
+          cp target/${{ matrix.target }}/release/rustnotes "${APP}/Contents/MacOS/rustnotes"
+          cp README.md "${STAGE}/README.md"
+          chmod +x "${STAGE}/rustnotes" "${APP}/Contents/MacOS/rustnotes"
+          cat > "${APP}/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>RustNotes</string>
+            <key>CFBundleDisplayName</key>
+            <string>RustNotes</string>
+            <key>CFBundleIdentifier</key>
+            <string>io.rustnotes.app</string>
+            <key>CFBundleVersion</key>
+            <string>0.1.0</string>
+            <key>CFBundleShortVersionString</key>
+            <string>0.1.0</string>
+            <key>CFBundleExecutable</key>
+            <string>rustnotes</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>CFBundleURLTypes</key>
+            <array>
+              <dict>
+                <key>CFBundleURLName</key>
+                <string>RustNotes URL</string>
+                <key>CFBundleURLSchemes</key>
+                <array>
+                  <string>antinote</string>
+                </array>
+              </dict>
+            </array>
+          </dict>
+          </plist>
+          PLIST
+          tar -C dist -czf dist/rustnotes-${{ matrix.name }}.tar.gz rustnotes-${{ matrix.name }}
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustnotes-${{ matrix.name }}
+          path: dist/rustnotes-${{ matrix.name }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*.tar.gz
+          generate_release_notes: true
