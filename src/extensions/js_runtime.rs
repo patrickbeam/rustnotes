@@ -261,7 +261,11 @@ fn native_http_fetch(
         .map(|v| v.to_string(ctx).map(|s| s.to_std_string_escaped()))
         .transpose()?;
 
-    let mut req = ureq::request(&method, &url_str).timeout(Duration::from_secs(10));
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(Duration::from_secs(10))
+        .build();
+    let mut req = agent.request(&method, &url_str);
     if let Some(raw_headers) = headers_json {
         if let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw_headers) {
             for (k, v) in map {
@@ -396,6 +400,8 @@ pub fn execute_js_command(
     settings: &Settings,
 ) -> Result<ExtensionExecution, String> {
     let mut ctx = Context::default();
+    ctx.runtime_limits_mut().set_loop_iteration_limit(200_000);
+    ctx.runtime_limits_mut().set_recursion_limit(128);
 
     let gate = HttpGate {
         allow_network: settings.privacy_allow_extension_network,
@@ -665,6 +671,59 @@ mod tests {
         );
         assert!(blocked_host.is_err());
         assert!(blocked_host.unwrap_err().contains("allowlist"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn js_extension_infinite_loop_hits_runtime_limit() {
+        let dir = std::env::temp_dir().join(format!("rustnotes-js-loop-{}", uuid::Uuid::new_v4()));
+        let ext_dir = dir.join("spin");
+        fs::create_dir_all(&ext_dir).unwrap();
+
+        fs::write(
+            ext_dir.join("extension.json"),
+            r#"{
+                "name": "spin",
+                "version": "1.0.0",
+                "dataScope": "none",
+                "commands": [
+                    { "name": "hang", "description": "Loop forever", "type": "insert" }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        fs::write(
+            ext_dir.join("index.js"),
+            r#"
+            (function() {
+                const ext = new Extension({ name: "spin", version: "1.0.0" });
+                const cmd = new Command({ name: "hang", type: "insert" });
+                cmd.execute = function() {
+                    while (true) {}
+                };
+                ext.register_command(cmd);
+            })();
+            "#,
+        )
+        .unwrap();
+
+        let (exts, warnings) = load_js_extensions(&dir);
+        assert!(warnings.is_empty());
+        let err = execute_js_command(
+            &exts[0],
+            &exts[0].manifest.commands[0],
+            &[],
+            "",
+            "",
+            &Settings::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_lowercase().contains("limit") || err.to_lowercase().contains("loop"),
+            "unexpected error: {err}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

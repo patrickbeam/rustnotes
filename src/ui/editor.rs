@@ -189,7 +189,9 @@ fn remove_line_at_byte(content: &str, byte_idx: usize) -> (String, usize) {
 
 fn format_math_pill(res: &MathLineResult) -> String {
     match &res.unit_or_currency {
-        Some(unit) if !unit.is_empty() => format!("{} {}", res.formatted, unit),
+        Some(unit) if !unit.is_empty() && !res.formatted.ends_with(unit) => {
+            format!("{} {}", res.formatted, unit)
+        }
         _ => res.formatted.clone(),
     }
 }
@@ -1733,5 +1735,30 @@ mod tests {
         let header = parse_header(content, &settings);
         let job = build_note_layout_job(content, 400.0, &settings, &theme, &header, &[], &[], None);
         assert_eq!(job.text, content);
+    }
+
+    #[test]
+    fn format_math_pill_does_not_duplicate_unit_or_currency() {
+        let with_embedded = MathLineResult {
+            line_index: 1,
+            value: 15500.0,
+            formatted: "15,500.00 JPY".into(),
+            unit_or_currency: Some("JPY".into()),
+            is_total: false,
+            is_variable_assignment: false,
+            variable_name: None,
+        };
+        assert_eq!(format_math_pill(&with_embedded), "15,500.00 JPY");
+
+        let without_embedded = MathLineResult {
+            line_index: 2,
+            value: 22.83,
+            formatted: "22.83".into(),
+            unit_or_currency: Some("in".into()),
+            is_total: false,
+            is_variable_assignment: false,
+            variable_name: None,
+        };
+        assert_eq!(format_math_pill(&without_embedded), "22.83 in");
     }
 }

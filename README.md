@@ -65,3 +65,12 @@ Add this line to `~/.config/hypr/bindings.conf` (or your Hyprland config) to tog
 ```ini
 bind = ALT, A, exec, /path/to/rustnotes --url antinote://x-callback-url/hotkey
 ```
+
+## Platform Notes and Limitations
+
+- **Cloud sync.** iCloud sync is macOS/iOS-only and is not implemented. Notes stay local in SQLite (`notes.db`).
+- **Menu bar, tray, and launch at login.** Native macOS menu-bar dropdown, tray icon, and login-item modes are not implemented.
+- **Offline OCR.** Screenshot-to-text shells out to local `tesseract` instead of Apple Vision. Install `tesseract` on Linux/macOS to use image OCR.
+- **Wayland window management.** Global hotkeys, always-on-top pinning, hide/show toggling, and window translucency depend on compositor support (for example, Hyprland `bind` and `windowrulev2` rules).
+- **Desktop URL scheme handler.** Registering a `.desktop` handler for `x-scheme-handler/antinote` is left to the user so external apps can route `antinote://` URLs to `rustnotes --url %u`.
+

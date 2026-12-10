@@ -300,6 +300,10 @@ fn main() {
         }
     }
 
+    if cli.exit_after_ms.is_none() && try_send_ipc_url(&sock_path, "antinote://").is_some() {
+        return;
+    }
+
     if let Err(err) = std::fs::create_dir_all(&data_dir) {
         eprintln!("error: cannot create data directory {}: {err}", data_dir.display());
         std::process::exit(1);
