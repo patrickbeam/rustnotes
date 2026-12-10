@@ -1,0 +1,24 @@
+[package]
+name = "rustnotes"
+version = "0.1.0"
+edition = "2021"
+description = "Native Rust desktop scratchpad inspired by AntiNote v2.0"
+
+[dependencies]
+eframe = "0.31"
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+regex = "1"
+dirs = "6"
+url = "2"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+arboard = "3.4"
+ureq = { version = "2.12", features = ["json"] }
+boa_engine = "0.20"
+thiserror = "2"
+
+[lints.cargo]
+unused_dependencies = "allow"

@@ -1,0 +1,4 @@
+ts	phase	decision	why	evidence	result
+2026-12-10T03:54:01Z	frame	Scoped AntiNote v2.0 Rust replica from all 35 antinote.io manual pages and GitHub theme/extension schemas	Ground every feature and exact JSON schema before designing types	/tmp/antinote_docs/	grounded 35 pages
+2026-12-10T03:54:01Z	architect	Chose eframe/egui + rusqlite bundled + boa_engine over gtk4-rs	Pure Rust cross-platform rendering gives direct control over stationery paper, right-margin math answers, translucency, planet bar, and AntiNote JSON themes	Cargo.toml (planned)	architecture selected
+2026-12-10T03:55:56Z	unit1	Switched code-writing subagent type from poteto-agent to self	poteto-agent in this Antigravity harness lacks write_file, edit_file, and run_command tools	subagent 4dc0482e	re-spawning with self
