@@ -28,6 +28,7 @@ use crate::engine::math::{
 };
 use crate::engine::timer::{parse_timer_command, TimerCommand};
 use crate::extensions::{parse_extension_trigger, CommandType, ExtensionRegistry};
+use crate::ui::fonts::note_font_id;
 use crate::ui::paper::{paint_paper_background, paper_line_height};
 use crate::ui::theme::{hex_to_color32, hex_to_color32_alpha, ThemePalette};
 
@@ -298,14 +299,17 @@ fn build_note_layout_job(
             let kind = header.kind.unwrap();
             let kw_color = theme.accent_for_keyword(kind);
             if let Some(colon_pos) = raw_line.find(':') {
-                let mut kw_fmt = TextFormat::simple(FontId::proportional(base_px * 1.05), kw_color);
+                let mut kw_fmt =
+                    TextFormat::simple(note_font_id(base_px * 1.05, true, false), kw_color);
                 kw_fmt.background = hex_to_color32_alpha(&theme.background_fade, 180);
                 segments.push((line_start..(line_start + colon_pos + 1), kw_fmt));
 
-                let title_fmt = TextFormat::simple(FontId::proportional(base_px * 1.05), fg_main);
+                let title_fmt =
+                    TextFormat::simple(note_font_id(base_px * 1.05, false, false), fg_main);
                 segments.push(((line_start + colon_pos + 1)..line_end, title_fmt));
             } else {
-                let mut kw_fmt = TextFormat::simple(FontId::proportional(base_px * 1.05), kw_color);
+                let mut kw_fmt =
+                    TextFormat::simple(note_font_id(base_px * 1.05, true, false), kw_color);
                 kw_fmt.background = hex_to_color32_alpha(&theme.background_fade, 180);
                 segments.push((line_start..line_end, kw_fmt));
             }
@@ -316,7 +320,7 @@ fn build_note_layout_job(
                 if tok.range.start > covered {
                     segments.push((
                         (line_start + covered)..(line_start + tok.range.start),
-                        TextFormat::simple(FontId::monospace(base_px * 0.94), fg_main),
+                        TextFormat::simple(note_font_id(base_px * 0.94, false, false), fg_main),
                     ));
                 }
                 let (color, italics) = match tok.kind {
@@ -329,15 +333,14 @@ fn build_note_layout_job(
                     TokenKind::Operator | TokenKind::Punctuation => (fg_subtle, false),
                     TokenKind::Plain => (fg_main, false),
                 };
-                let mut fmt = TextFormat::simple(FontId::monospace(base_px * 0.94), color);
-                fmt.italics = italics;
+                let fmt = TextFormat::simple(note_font_id(base_px * 0.94, false, italics), color);
                 segments.push(((line_start + tok.range.start)..(line_start + tok.range.end), fmt));
                 covered = tok.range.end;
             }
             if covered < line_len {
                 segments.push((
                     (line_start + covered)..line_end,
-                    TextFormat::simple(FontId::monospace(base_px * 0.94), fg_main),
+                    TextFormat::simple(note_font_id(base_px * 0.94, false, false), fg_main),
                 ));
             }
         } else {
@@ -346,18 +349,20 @@ fn build_note_layout_job(
                 in_fence = !in_fence;
                 segments.push((
                     line_start..line_end,
-                    TextFormat::simple(FontId::monospace(base_px * 0.92), fg_light),
+                    TextFormat::simple(note_font_id(base_px * 0.92, false, false), fg_light),
                 ));
             } else if in_fence {
-                let mut fmt =
-                    TextFormat::simple(FontId::monospace(base_px * 0.92), fg_subtle_plus);
+                let mut fmt = TextFormat::simple(
+                    note_font_id(base_px * 0.92, false, false),
+                    fg_subtle_plus,
+                );
                 fmt.background = inline_code_bg;
                 segments.push((line_start..line_end, fmt));
             } else if kind == LineKind::Comment {
-                let mut fmt = TextFormat::simple(FontId::proportional(base_px), fg_light);
-                fmt.italics = true;
+                let fmt = TextFormat::simple(note_font_id(base_px, false, true), fg_light);
                 segments.push((line_start..line_end, fmt));
             } else {
+                let is_heading = matches!(kind, LineKind::Heading(_));
                 let heading_scale = match kind {
                     LineKind::Heading(1) => 1.35,
                     LineKind::Heading(2) => 1.20,
@@ -371,29 +376,32 @@ fn build_note_layout_job(
                 for span in spans {
                     // Any delimiter bytes skipped before this span stay 1:1, dimmed.
                     if span.range.start > pos {
-                        let delim_fmt =
-                            TextFormat::simple(FontId::proportional(font_px), fg_superlight);
+                        let delim_fmt = TextFormat::simple(
+                            note_font_id(font_px, is_heading, false),
+                            fg_superlight,
+                        );
                         segments.push(((line_start + pos)..(line_start + span.range.start), delim_fmt));
                     }
 
                     let mut fmt = if span.style.inline_code {
                         let mut f = TextFormat::simple(
-                            FontId::monospace(base_px * 0.92),
+                            note_font_id(base_px * 0.92, false, false),
                             hex_to_color32(&theme.accent2_main),
                         );
                         f.background = inline_code_bg;
                         f
                     } else {
-                        let color = if span.style.bold || matches!(kind, LineKind::Heading(_)) {
+                        let is_bold = span.style.bold || is_heading;
+                        let color = if is_bold {
                             hex_to_color32(&theme.type_highlight)
                         } else {
                             fg_main
                         };
-                        TextFormat::simple(FontId::proportional(font_px), color)
+                        TextFormat::simple(
+                            note_font_id(font_px, is_bold, span.style.italic),
+                            color,
+                        )
                     };
-                    if span.style.italic {
-                        fmt.italics = true;
-                    }
                     if span.style.underline {
                         fmt.underline = Stroke::new(1.0_f32, fg_main);
                     }
@@ -405,7 +413,10 @@ fn build_note_layout_job(
                     pos = span.range.end;
                 }
                 if pos < line_len {
-                    let tail_fmt = TextFormat::simple(FontId::proportional(font_px), fg_superlight);
+                    let tail_fmt = TextFormat::simple(
+                        note_font_id(font_px, is_heading, false),
+                        fg_superlight,
+                    );
                     segments.push(((line_start + pos)..line_end, tail_fmt));
                 }
             }
@@ -414,7 +425,7 @@ fn build_note_layout_job(
         if segments.is_empty() && line_len > 0 {
             segments.push((
                 line_start..line_end,
-                TextFormat::simple(FontId::proportional(base_px), fg_main),
+                TextFormat::simple(note_font_id(base_px, false, false), fg_main),
             ));
         }
 
@@ -484,9 +495,9 @@ fn build_note_layout_job(
 
         if line_idx + 1 < line_count {
             let nl_font = if is_code_note {
-                FontId::monospace(base_px * 0.94)
+                note_font_id(base_px * 0.94, false, false)
             } else {
-                FontId::proportional(base_px)
+                note_font_id(base_px, false, false)
             };
             job.append("\n", 0.0, TextFormat::simple(nl_font, fg_main));
         }
@@ -679,6 +690,7 @@ pub fn render_note_pane(
 
                     let mut output = egui::TextEdit::multiline(content)
                         .id(editor_id)
+                        .font(note_font_id(font_px, false, false))
                         .frame(false)
                         .desired_width(avail_w)
                         .desired_rows(16)
@@ -1735,6 +1747,49 @@ mod tests {
         let header = parse_header(content, &settings);
         let job = build_note_layout_job(content, 400.0, &settings, &theme, &header, &[], &[], None);
         assert_eq!(job.text, content);
+    }
+
+    #[test]
+    fn layout_job_uses_meslo_mono_weights_without_synthetic_italics() {
+        use crate::ui::fonts::{MONO_BOLD_FAMILY, MONO_BOLD_ITALIC_FAMILY, MONO_ITALIC_FAMILY};
+        use eframe::egui::FontFamily;
+
+        let content = "# Heading\nplain **bold** *italic* ***both***\n// comment";
+        let settings = Settings::default();
+        let theme = crate::ui::theme::builtin_themes()[0].clone();
+        let header = parse_header(content, &settings);
+        let job = build_note_layout_job(content, 400.0, &settings, &theme, &header, &[], &[], None);
+
+        let family_of = |needle: &str| {
+            let start = content.find(needle).unwrap();
+            let end = start + needle.len();
+            job.sections
+                .iter()
+                .find(|s| s.byte_range.start <= start && s.byte_range.end >= end)
+                .map(|s| (&s.format.font_id.family, s.format.italics))
+        };
+
+        assert_eq!(
+            family_of("Heading"),
+            Some((&FontFamily::Name(MONO_BOLD_FAMILY.into()), false))
+        );
+        assert_eq!(family_of("plain"), Some((&FontFamily::Monospace, false)));
+        assert_eq!(
+            family_of("bold"),
+            Some((&FontFamily::Name(MONO_BOLD_FAMILY.into()), false))
+        );
+        assert_eq!(
+            family_of("italic"),
+            Some((&FontFamily::Name(MONO_ITALIC_FAMILY.into()), false))
+        );
+        assert_eq!(
+            family_of("both"),
+            Some((&FontFamily::Name(MONO_BOLD_ITALIC_FAMILY.into()), false))
+        );
+        assert_eq!(
+            family_of("// comment"),
+            Some((&FontFamily::Name(MONO_ITALIC_FAMILY.into()), false))
+        );
     }
 
     #[test]
