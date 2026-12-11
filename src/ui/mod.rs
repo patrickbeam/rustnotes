@@ -1,6 +1,7 @@
 pub mod app;
 pub mod editor;
 pub mod find_bar;
+pub mod fonts;
 pub mod paper;
 pub mod search_pane;
 pub mod settings_ui;

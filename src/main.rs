@@ -10,6 +10,7 @@ use rustnotes::domain::Settings;
 use rustnotes::integrations::{execute_url_action, parse_antinote_url, UrlAction, UrlActionOutcome};
 use rustnotes::storage::{create_backup, NoteStore};
 use rustnotes::ui::app::{AppLaunchConfig, IpcRequest, RustNotesApp};
+use rustnotes::ui::fonts::install_fonts;
 
 #[derive(Clone, Debug, Default)]
 struct CliArgs {
@@ -347,6 +348,7 @@ fn main() {
         "RustNotes",
         native_options,
         Box::new(move |cc| {
+            install_fonts(&cc.egui_ctx);
             if let Ok(mut guard) = ctx_holder.lock() {
                 *guard = Some(cc.egui_ctx.clone());
             }
