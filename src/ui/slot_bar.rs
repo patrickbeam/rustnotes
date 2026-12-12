@@ -37,72 +37,34 @@ impl SlotBarState {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct PlanetVisual {
-    color: Color32,
+struct PlanetGlyph {
     radius: f32,
-    has_ring: bool,
+    ring: PlanetRing,
+    has_spot: bool,
 }
 
-fn planet_visual(slot: SlotIndex) -> PlanetVisual {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlanetRing {
+    None,
+    Saturn,
+    Uranus,
+}
+
+fn planet_glyph(slot: SlotIndex) -> PlanetGlyph {
     match slot.get() {
-        0 => PlanetVisual {
-            // Mercury
-            color: Color32::from_rgb(165, 160, 152),
-            radius: 4.5,
-            has_ring: false,
-        },
-        1 => PlanetVisual {
-            // Venus
-            color: Color32::from_rgb(225, 184, 118),
-            radius: 5.5,
-            has_ring: false,
-        },
-        2 => PlanetVisual {
-            // Earth
-            color: Color32::from_rgb(88, 150, 198),
-            radius: 6.0,
-            has_ring: false,
-        },
-        3 => PlanetVisual {
-            // Mars
-            color: Color32::from_rgb(206, 102, 74),
-            radius: 5.0,
-            has_ring: false,
-        },
-        4 => PlanetVisual {
-            // Jupiter
-            color: Color32::from_rgb(208, 152, 104),
-            radius: 7.5,
-            has_ring: false,
-        },
-        5 => PlanetVisual {
-            // Saturn
-            color: Color32::from_rgb(218, 194, 134),
-            radius: 6.5,
-            has_ring: true,
-        },
-        6 => PlanetVisual {
-            // Uranus
-            color: Color32::from_rgb(132, 198, 206),
-            radius: 5.8,
-            has_ring: false,
-        },
-        7 => PlanetVisual {
-            // Neptune
-            color: Color32::from_rgb(84, 118, 196),
-            radius: 5.8,
-            has_ring: false,
-        },
-        _ => PlanetVisual {
-            // Pluto
-            color: Color32::from_rgb(184, 164, 154),
-            radius: 4.0,
-            has_ring: false,
-        },
+        0 => PlanetGlyph { radius: 2.2, ring: PlanetRing::None, has_spot: false },   // Mercury
+        1 => PlanetGlyph { radius: 3.1, ring: PlanetRing::None, has_spot: false },   // Venus
+        2 => PlanetGlyph { radius: 3.7, ring: PlanetRing::None, has_spot: false },   // Earth
+        3 => PlanetGlyph { radius: 2.9, ring: PlanetRing::None, has_spot: false },   // Mars
+        4 => PlanetGlyph { radius: 6.0, ring: PlanetRing::None, has_spot: true },    // Jupiter
+        5 => PlanetGlyph { radius: 4.5, ring: PlanetRing::Saturn, has_spot: false }, // Saturn
+        6 => PlanetGlyph { radius: 3.5, ring: PlanetRing::Uranus, has_spot: false }, // Uranus
+        7 => PlanetGlyph { radius: 3.7, ring: PlanetRing::None, has_spot: false },   // Neptune
+        _ => PlanetGlyph { radius: 1.7, ring: PlanetRing::None, has_spot: false },   // Pluto
     }
 }
 
-/// Floating Japanese/Korean stationery planet pill bar for the 9 permanent slots.
+/// Floating monochrome solar-system planet pill matching Antinote's Slotted bar.
 pub fn render_slot_bar(
     ctx: &egui::Context,
     anchor_rect: Rect,
@@ -113,18 +75,17 @@ pub fn render_slot_bar(
     state: &mut SlotBarState,
 ) -> Option<SlotIndex> {
     let now_secs = ctx.input(|i| i.time);
-    let pill_width = 256.0_f32.min((anchor_rect.width() - 24.0).max(180.0));
-    let pill_height = 30.0;
+    let pill_width = 248.0_f32.min((anchor_rect.width() - 28.0).max(180.0));
+    let pill_height = 36.0;
     let bar_rect = Rect::from_center_size(
-        Pos2::new(anchor_rect.center().x, anchor_rect.bottom() - 22.0),
+        Pos2::new(anchor_rect.center().x, anchor_rect.bottom() - 26.0),
         Vec2::new(pill_width, pill_height),
     );
 
-    // Reveal if pointer approaches the bottom edge of the note canvas.
     let pointer_near = ctx.input(|i| {
         i.pointer
             .hover_pos()
-            .is_some_and(|p| bar_rect.expand2(Vec2::new(24.0, 22.0)).contains(p))
+            .is_some_and(|p| bar_rect.expand2(Vec2::new(28.0, 24.0)).contains(p))
     });
     if pointer_near {
         state.touch(now_secs);
@@ -149,88 +110,112 @@ pub fn render_slot_bar(
             let (rect, _resp) =
                 ui.allocate_exact_size(Vec2::new(pill_width, pill_height), Sense::hover());
 
-            let bg_base = hex_to_color32(&theme.background_fade);
-            let border_base = hex_to_color32(&theme.type_hyper_light);
-            let ring_accent = hex_to_color32(&theme.accent1_main);
-
-            let bg = Color32::from_rgba_unmultiplied(
-                bg_base.r(),
-                bg_base.g(),
-                bg_base.b(),
-                (235.0 * alpha) as u8,
-            );
-            let border = Color32::from_rgba_unmultiplied(
-                border_base.r(),
-                border_base.g(),
-                border_base.b(),
-                (220.0 * alpha) as u8,
-            );
+            let (bg, border, inactive_c, hover_c, active_c, spot_cut) = if theme.is_dark_theme {
+                let hi = hex_to_color32(&theme.type_highlight);
+                (
+                    Color32::from_rgba_unmultiplied(45, 50, 51, (220.0 * alpha) as u8),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, (24.0 * alpha) as u8),
+                    Color32::from_rgba_unmultiplied(112, 122, 122, (235.0 * alpha) as u8),
+                    Color32::from_rgba_unmultiplied(178, 192, 194, (245.0 * alpha) as u8),
+                    Color32::from_rgba_unmultiplied(hi.r(), hi.g(), hi.b(), (255.0 * alpha) as u8),
+                    Color32::from_rgba_unmultiplied(45, 50, 51, (220.0 * alpha) as u8),
+                )
+            } else {
+                let bg_b = hex_to_color32(&theme.background_fade);
+                let br_b = hex_to_color32(&theme.type_hyper_light);
+                let in_b = hex_to_color32(&theme.type_light);
+                let hv_b = hex_to_color32(&theme.type_subtle);
+                let ac_b = hex_to_color32(&theme.accent2_main);
+                (
+                    Color32::from_rgba_unmultiplied(bg_b.r(), bg_b.g(), bg_b.b(), (238.0 * alpha) as u8),
+                    Color32::from_rgba_unmultiplied(br_b.r(), br_b.g(), br_b.b(), (215.0 * alpha) as u8),
+                    Color32::from_rgba_unmultiplied(in_b.r(), in_b.g(), in_b.b(), (220.0 * alpha) as u8),
+                    Color32::from_rgba_unmultiplied(hv_b.r(), hv_b.g(), hv_b.b(), (245.0 * alpha) as u8),
+                    Color32::from_rgba_unmultiplied(ac_b.r(), ac_b.g(), ac_b.b(), (255.0 * alpha) as u8),
+                    Color32::from_rgba_unmultiplied(bg_b.r(), bg_b.g(), bg_b.b(), (238.0 * alpha) as u8),
+                )
+            };
 
             let painter = ui.painter();
-            painter.rect_filled(rect, CornerRadius::same(15), bg);
+            // Soft ambient halo shadow behind capsule
+            painter.rect_filled(
+                rect.expand(4.0),
+                CornerRadius::same(22),
+                Color32::from_rgba_unmultiplied(0, 0, 0, (28.0 * alpha) as u8),
+            );
+            painter.rect_filled(rect, CornerRadius::same(18), bg);
             painter.rect_stroke(
                 rect,
-                CornerRadius::same(15),
+                CornerRadius::same(18),
                 Stroke::new(1.0_f32, border),
                 egui::StrokeKind::Inside,
             );
 
-            let slot_w = (rect.width() - 16.0) / SlotIndex::COUNT as f32;
+            let pad_x = 18.0;
+            let slot_w = (rect.width() - pad_x * 2.0) / SlotIndex::COUNT as f32;
             for (idx, slot) in SlotIndex::ALL.iter().enumerate() {
-                let cx = rect.left() + 8.0 + slot_w * (idx as f32 + 0.5);
+                let cx = rect.left() + pad_x + slot_w * (idx as f32 + 0.5);
                 let cy = rect.center().y;
                 let cell = Rect::from_center_size(Pos2::new(cx, cy), Vec2::new(slot_w, pill_height));
                 let id = ui.make_persistent_id(("slot_planet", idx));
                 let resp = ui.interact(cell, id, Sense::click());
 
-                let vis = planet_visual(*slot);
+                let glyph = planet_glyph(*slot);
                 let is_active = *slot == active_slot;
-                let planet_color = Color32::from_rgba_unmultiplied(
-                    vis.color.r(),
-                    vis.color.g(),
-                    vis.color.b(),
-                    (255.0 * alpha) as u8,
-                );
-
-                if is_active {
-                    let halo = Color32::from_rgba_unmultiplied(
-                        ring_accent.r(),
-                        ring_accent.g(),
-                        ring_accent.b(),
-                        (210.0 * alpha) as u8,
-                    );
-                    painter.circle_stroke(Pos2::new(cx, cy), vis.radius + 3.5, Stroke::new(1.5_f32, halo));
+                let color = if is_active {
+                    active_c
                 } else if resp.hovered() {
-                    let hover_ring = Color32::from_rgba_unmultiplied(
-                        ring_accent.r(),
-                        ring_accent.g(),
-                        ring_accent.b(),
-                        (120.0 * alpha) as u8,
-                    );
-                    painter.circle_stroke(
+                    hover_c
+                } else {
+                    inactive_c
+                };
+
+                // Optional subtle active glow
+                if is_active {
+                    painter.circle_filled(
                         Pos2::new(cx, cy),
-                        vis.radius + 2.5,
-                        Stroke::new(1.0_f32, hover_ring),
+                        glyph.radius + 3.0,
+                        Color32::from_rgba_unmultiplied(
+                            active_c.r(),
+                            active_c.g(),
+                            active_c.b(),
+                            (40.0 * alpha) as u8,
+                        ),
                     );
                 }
 
-                if vis.has_ring {
-                    let ring_c = Color32::from_rgba_unmultiplied(
-                        vis.color.r(),
-                        vis.color.g(),
-                        vis.color.b(),
-                        (190.0 * alpha) as u8,
-                    );
-                    painter.line_segment(
-                        [
-                            Pos2::new(cx - vis.radius - 3.5, cy + 2.0),
-                            Pos2::new(cx + vis.radius + 3.5, cy - 2.0),
-                        ],
-                        Stroke::new(1.3_f32, ring_c),
-                    );
+                // Back ring segments for Saturn & Uranus
+                match glyph.ring {
+                    PlanetRing::Saturn => {
+                        painter.line_segment(
+                            [
+                                Pos2::new(cx - glyph.radius - 4.2, cy + 2.1),
+                                Pos2::new(cx + glyph.radius + 4.2, cy - 2.1),
+                            ],
+                            Stroke::new(1.6_f32, color),
+                        );
+                    }
+                    PlanetRing::Uranus => {
+                        painter.line_segment(
+                            [
+                                Pos2::new(cx - 2.0, cy - glyph.radius - 2.2),
+                                Pos2::new(cx + 2.0, cy + glyph.radius + 2.2),
+                            ],
+                            Stroke::new(1.0_f32, color),
+                        );
+                    }
+                    PlanetRing::None => {}
                 }
 
-                painter.circle_filled(Pos2::new(cx, cy), vis.radius, planet_color);
+                painter.circle_filled(Pos2::new(cx, cy), glyph.radius, color);
+
+                if glyph.has_spot {
+                    painter.circle_filled(
+                        Pos2::new(cx + glyph.radius * 0.35, cy + glyph.radius * 0.25),
+                        1.4,
+                        spot_cut,
+                    );
+                }
 
                 let title = slotted_notes
                     .get(idx)
@@ -244,7 +229,7 @@ pub fn render_slot_bar(
                     })
                     .unwrap_or_else(|| slot.default_title());
                 let tooltip = format!(
-                    "{} — {} (Ctrl+{})",
+                    "{} · {} (Cmd+{})",
                     slot.planet_name(),
                     title,
                     slot.shortcut_number()

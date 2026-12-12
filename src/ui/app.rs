@@ -27,7 +27,7 @@ use crate::storage::{
     create_backup, list_backups, restore_backup, should_auto_backup, NoteStore,
 };
 use crate::ui::editor::{
-    render_note_pane, CursorPlacement, NotePaneOutput, NotePaneState, PaneSummaryInfo,
+    render_note_pane, CursorPlacement, NotePaneOutput, NotePaneState,
 };
 use crate::ui::find_bar::{render_find_bar, FindBarAction, FindBarState};
 use crate::ui::paper::paint_hairline;
@@ -89,6 +89,9 @@ pub struct RustNotesApp {
 
     toast: Option<(String, f64)>,
     confirm_delete_id: Option<NoteId>,
+    top_chrome_alpha: f32,
+    bottom_chrome_alpha: f32,
+    export_menu_open: bool,
     window_visible: bool,
     was_focused: bool,
     pub focus_lost_at: Option<DateTime<Utc>>,
@@ -205,6 +208,9 @@ impl RustNotesApp {
             currency_updated_at,
             toast: None,
             confirm_delete_id: None,
+            top_chrome_alpha: 0.0,
+            bottom_chrome_alpha: 0.0,
+            export_menu_open: false,
             window_visible: true,
             was_focused: true,
             focus_lost_at: None,
@@ -417,6 +423,33 @@ impl RustNotesApp {
     pub fn toggle_split_screen(&mut self) {
         self.settings.split_screen = !self.settings.split_screen;
         self.save_settings();
+    }
+
+    pub fn create_new_note_or_warn(&mut self, now_secs: f64) {
+        if self.viewing_slotted && !self.settings.split_screen {
+            self.viewing_slotted = false;
+        }
+        if self.ephemeral[0].is_empty() && self.ephemeral_idx == 0 {
+            self.primary_pane.request_focus = true;
+            self.show_toast("Don't waste trees. Use this note.", now_secs);
+            return;
+        }
+        if self.ephemeral[0].is_empty() {
+            self.cleanup_empty_current_ephemeral();
+            self.ephemeral_idx = 0;
+            self.primary_pane.request_focus = true;
+            self.primary_pane.pending_cursor_placement = Some(CursorPlacement::Start);
+            self.show_toast("Don't waste trees. Use this note.", now_secs);
+            return;
+        }
+        self.cleanup_empty_current_ephemeral();
+        if let Ok(fresh) = self.store.create_ephemeral("") {
+            self.ephemeral.insert(0, fresh);
+            self.ephemeral_idx = 0;
+            self.active_pane_is_secondary = false;
+            self.primary_pane.request_focus = true;
+            self.primary_pane.pending_cursor_placement = Some(CursorPlacement::Start);
+        }
     }
 
     pub fn open_note_by_id(&mut self, id: &NoteId) {
@@ -767,6 +800,12 @@ impl RustNotesApp {
             return;
         }
 
+        // Cmd/Ctrl+N create new ephemeral note
+        if !shift && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::N)) {
+            self.create_new_note_or_warn(now_secs);
+            return;
+        }
+
         // Ctrl+[ / Ctrl+] note navigation
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::OpenBracket)) {
             self.step_newer_or_create();
@@ -947,14 +986,13 @@ impl RustNotesApp {
 }
 
 impl eframe::App for RustNotesApp {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         if self.settings.translucent_mode {
             [0.0, 0.0, 0.0, 0.0]
         } else {
-            let system_dark = false;
             let theme = self
                 .themes
-                .resolve_for_space(&self.settings, self.viewing_slotted, system_dark);
+                .resolve_for_space(&self.settings, self.viewing_slotted, visuals.dark_mode);
             let c = hex_to_color32(&theme.background);
             egui::Rgba::from(c).to_array()
         }
@@ -1100,395 +1138,17 @@ impl eframe::App for RustNotesApp {
             return;
         }
 
-        let bar_fill = hex_to_color32_alpha(&active_theme.background_fade, bar_alpha);
         let hairline = hex_to_color32(&active_theme.type_hyper_light);
         let fg_main = hex_to_color32(&active_theme.type_main);
         let fg_subtle = hex_to_color32(&active_theme.type_subtle);
         let accent1 = hex_to_color32(&active_theme.accent1_main);
 
-        // 10. Minimal Top Bar (~34px)
-        egui::TopBottomPanel::top("rustnotes_top_bar")
-            .exact_height(34.0)
-            .frame(
-                Frame::new()
-                    .fill(bar_fill)
-                    .inner_margin(Margin::symmetric(12, 4)),
-            )
-            .show(ctx, |ui| {
-                let rect = ui.max_rect();
-                paint_hairline(
-                    ui.painter(),
-                    egui::Pos2::new(rect.left(), rect.bottom()),
-                    egui::Pos2::new(rect.right(), rect.bottom()),
-                    hairline,
-                );
-
-                ui.horizontal_centered(|ui| {
-                    // Left: active space pill + keyword badge
-                    let space_label = if self.settings.split_screen {
-                        format!(
-                            "Split · {} / {}",
-                            self.ephemeral_idx + 1,
-                            self.active_slot.planet_name()
-                        )
-                    } else if self.viewing_slotted {
-                        format!("● {}", self.active_slot.planet_name())
-                    } else {
-                        format!(
-                            "Ephemeral {}/{}",
-                            self.ephemeral_idx + 1,
-                            self.ephemeral.len()
-                        )
-                    };
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(space_label).size(11.5).strong().color(fg_main))
-                                .fill(hex_to_color32_alpha(&active_theme.background, 190))
-                                .stroke(Stroke::new(1.0_f32, hairline))
-                                .corner_radius(CornerRadius::same(10)),
-                        )
-                        .on_hover_text("Click to swap Ephemeral / Slotted (Ctrl+T)")
-                        .clicked()
-                    {
-                        self.swap_space();
-                        self.slot_bar.touch(now_secs);
-                    }
-
-                    // Active keyword badge
-                    let active_header =
-                        parse_header(&self.current_focused_note().content, &self.settings);
-                    if let Some(kind) = active_header.kind {
-                        let kw_color = active_theme.accent_for_keyword(kind);
-                        let kw_text = match kind {
-                            KeywordKind::List => "list",
-                            KeywordKind::Math => "math",
-                            KeywordKind::Sum => "sum",
-                            KeywordKind::Average => "avg",
-                            KeywordKind::Count => "count",
-                            KeywordKind::Code => active_header
-                                .code_language
-                                .as_deref()
-                                .unwrap_or("code"),
-                        };
-                        Frame::new()
-                            .fill(Color32::from_rgba_unmultiplied(
-                                kw_color.r(),
-                                kw_color.g(),
-                                kw_color.b(),
-                                36,
-                            ))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(7, 2))
-                            .show(ui, |ui| {
-                                ui.label(RichText::new(kw_text).size(11.0).strong().color(kw_color));
-                            });
-                    }
-
-                    // Center: Timer pill
-                    ui.add_space(6.0);
-                    render_timer_pill(ui, &mut self.timer, &active_theme, &mut self.timer_ui);
-
-                    // Right: Pin, Split, Search, Void, Export, Settings
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-
-                        if ui
-                            .add(top_pill_button("⚙", false, &active_theme))
-                            .on_hover_text("Settings (Ctrl+,)")
-                            .clicked()
-                        {
-                            self.settings_ui.open = !self.settings_ui.open;
-                            if self.settings_ui.open {
-                                self.settings_ui.backups =
-                                    list_backups(&self.data_dir.join("backups")).unwrap_or_default();
-                            }
-                        }
-
-                        ui.menu_button(
-                            RichText::new("Export").size(11.0).color(fg_subtle),
-                            |ui| {
-                                if ui.button("Export .txt").clicked() {
-                                    self.export_current_note(ExportDestination::PlainText, now_secs);
-                                    ui.close_menu();
-                                }
-                                if ui.button("Export .md").clicked() {
-                                    self.export_current_note(ExportDestination::Markdown, now_secs);
-                                    ui.close_menu();
-                                }
-                                if ui.button("Export .pdf").clicked() {
-                                    self.export_current_note(ExportDestination::Pdf, now_secs);
-                                    ui.close_menu();
-                                }
-                                ui.separator();
-                                if ui.button("Send to Obsidian").clicked() {
-                                    self.export_current_note(ExportDestination::Obsidian, now_secs);
-                                    ui.close_menu();
-                                }
-                                if ui.button("Send to Bear").clicked() {
-                                    self.export_current_note(ExportDestination::Bear, now_secs);
-                                    ui.close_menu();
-                                }
-                                if ui.button("Custom URL Scheme").clicked() {
-                                    self.export_current_note(ExportDestination::CustomUrl, now_secs);
-                                    ui.close_menu();
-                                }
-                                ui.separator();
-                                if ui.button("OCR Clipboard Image").clicked() {
-                                    self.run_ocr_from_clipboard(now_secs);
-                                    ui.close_menu();
-                                }
-                                if ui.button("Export All (.zip)").clicked() {
-                                    self.export_all_zip(now_secs);
-                                    ui.close_menu();
-                                }
-                            },
-                        );
-
-                        if ui
-                            .add(top_pill_button("Void", self.void_modal.open, &active_theme))
-                            .on_hover_text("Open The Void (deleted notes)")
-                            .clicked()
-                        {
-                            self.void_notes_cache = self.store.list_void().unwrap_or_default();
-                            self.void_modal.open = !self.void_modal.open;
-                        }
-
-                        if ui
-                            .add(top_pill_button("Search", self.search_pane.open, &active_theme))
-                            .on_hover_text("Search notes (Ctrl+F)")
-                            .clicked()
-                        {
-                            self.search_pane.open_pane(self.viewing_slotted);
-                        }
-
-                        if ui
-                            .add(top_pill_button("Split", self.settings.split_screen, &active_theme))
-                            .on_hover_text("Toggle Split Screen (Ctrl+Shift+T)")
-                            .clicked()
-                        {
-                            self.toggle_split_screen();
-                            self.slot_bar.touch(now_secs);
-                        }
-
-                        let pin_text = if self.settings.pinned { "Pinned" } else { "Pin" };
-                        if ui
-                            .add(top_pill_button(pin_text, self.settings.pinned, &active_theme))
-                            .on_hover_text("Pin window on top (Ctrl+P)")
-                            .clicked()
-                        {
-                            self.settings.pinned = !self.settings.pinned;
-                            self.save_settings();
-                            let lvl = if self.settings.pinned {
-                                WindowLevel::AlwaysOnTop
-                            } else {
-                                WindowLevel::Normal
-                            };
-                            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(lvl));
-                        }
-                    });
-                });
-            });
-
-        // 11. Minimal Bottom Bar (~28px)
-        egui::TopBottomPanel::bottom("rustnotes_bottom_bar")
-            .exact_height(28.0)
-            .frame(
-                Frame::new()
-                    .fill(bar_fill)
-                    .inner_margin(Margin::symmetric(14, 3)),
-            )
-            .show(ctx, |ui| {
-                let rect = ui.max_rect();
-                paint_hairline(
-                    ui.painter(),
-                    egui::Pos2::new(rect.left(), rect.top()),
-                    egui::Pos2::new(rect.right(), rect.top()),
-                    hairline,
-                );
-
-                ui.horizontal_centered(|ui| {
-                    if self.settings.show_note_count {
-                        let count_str = if self.viewing_slotted && !self.settings.split_screen {
-                            format!("Slot {} / 9", self.active_slot.shortcut_number())
-                        } else {
-                            format!("{} / {}", self.ephemeral_idx + 1, self.ephemeral.len())
-                        };
-                        ui.label(RichText::new(count_str).size(11.0).color(fg_subtle));
-                    }
-
-                    // Active summary pill (sum / avg / count)
-                    let active_summary = if self.settings.split_screen && self.active_pane_is_secondary {
-                        self.secondary_pane.summary_info.clone()
-                    } else {
-                        self.primary_pane.summary_info.clone()
-                    };
-                    match active_summary {
-                        PaneSummaryInfo::Sum(total) => {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(format!("Total: {total}"))
-                                            .size(11.0)
-                                            .strong()
-                                            .color(hex_to_color32(&active_theme.accent3_main)),
-                                    )
-                                    .fill(hex_to_color32_alpha(&active_theme.background, 200))
-                                    .corner_radius(CornerRadius::same(8)),
-                                )
-                                .on_hover_text("Click to copy total")
-                                .clicked()
-                            {
-                                copy_to_clipboard(&total);
-                                self.show_toast(format!("Copied {total}"), now_secs);
-                            }
-                        }
-                        PaneSummaryInfo::Avg { formatted, count } => {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(format!("Avg: {formatted} ({count})"))
-                                            .size(11.0)
-                                            .strong()
-                                            .color(hex_to_color32(&active_theme.accent4_main)),
-                                    )
-                                    .fill(hex_to_color32_alpha(&active_theme.background, 200))
-                                    .corner_radius(CornerRadius::same(8)),
-                                )
-                                .on_hover_text("Click to copy average")
-                                .clicked()
-                            {
-                                copy_to_clipboard(&formatted);
-                                self.show_toast(format!("Copied {formatted}"), now_secs);
-                            }
-                        }
-                        PaneSummaryInfo::Count(c) => {
-                            let summary = format!(
-                                "{} items · {} lines · {} words · {} chars · Ease {:.0} · Grade {:.1}",
-                                c.items, c.lines, c.words, c.characters, c.reading_ease, c.grade_level
-                            );
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(&summary)
-                                            .size(10.5)
-                                            .color(hex_to_color32(&active_theme.accent5_main)),
-                                    )
-                                    .fill(hex_to_color32_alpha(&active_theme.background, 200))
-                                    .corner_radius(CornerRadius::same(8)),
-                                )
-                                .on_hover_text("Click to copy counts")
-                                .clicked()
-                            {
-                                copy_to_clipboard(&summary);
-                                self.show_toast("Copied counts", now_secs);
-                            }
-                        }
-                        PaneSummaryInfo::None => {}
-                    }
-
-                    // Blinking AutoPaste badge
-                    if self.autopaste.active {
-                        let blink = ((now_secs * 2.5) as i64) % 2 == 0;
-                        let badge_bg = if blink {
-                            accent1
-                        } else {
-                            hex_to_color32(&active_theme.accent1_secondary)
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("● AutoPaste")
-                                        .size(10.5)
-                                        .strong()
-                                        .color(hex_to_color32(&active_theme.type_reverse)),
-                                )
-                                .fill(badge_bg)
-                                .corner_radius(CornerRadius::same(8)),
-                            )
-                            .on_hover_text("Click to stop AutoPaste")
-                            .clicked()
-                        {
-                            self.autopaste.stop();
-                            self.show_toast("AutoPaste stopped", now_secs);
-                        }
-                    }
-
-                    // Right side: Toast + Quick Export
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("↗").size(12.0).color(fg_subtle))
-                                    .frame(false),
-                            )
-                            .on_hover_text("Quick Export (Ctrl+S)")
-                            .clicked()
-                        {
-                            let dest = self
-                                .settings
-                                .quick_export_destination
-                                .unwrap_or(ExportDestination::PlainText);
-                            self.export_current_note(dest, now_secs);
-                        }
-
-                        if let Some((msg, _)) = &self.toast {
-                            ui.label(
-                                RichText::new(msg)
-                                    .size(11.0)
-                                    .color(hex_to_color32(&active_theme.accent2_main)),
-                            );
-                        }
-                    });
-                });
-            });
-
-        // 12. Central Note Canvas (Single or Split Screen)
+        // 10. Full-bleed Central Note Canvas (Single or Split Screen)
         let mut slot_anchor_rect: Option<egui::Rect> = None;
 
         egui::CentralPanel::default()
             .frame(Frame::NONE)
             .show(ctx, |ui| {
-                // Find & Replace inline bar at top of active note
-                if self.find_bar.open {
-                    let cur_content = self.current_focused_note().content.clone();
-                    let find_action =
-                        render_find_bar(ui, &cur_content, &active_theme, &mut self.find_bar);
-                    match find_action {
-                        FindBarAction::None => {}
-                        FindBarAction::Closed => {
-                            self.primary_pane.request_focus = true;
-                        }
-                        FindBarAction::JumpTo(range) => {
-                            let pane = if self.settings.split_screen && self.active_pane_is_secondary {
-                                &mut self.secondary_pane
-                            } else {
-                                &mut self.primary_pane
-                            };
-                            pane.pending_cursor_placement = Some(CursorPlacement::Byte(range.start));
-                        }
-                        FindBarAction::ReplaceOne { range, replacement } => {
-                            let note = self.current_focused_note_mut();
-                            note.content = replace_one(&note.content, range, &replacement);
-                            let id = note.id.clone();
-                            let updated = note.content.clone();
-                            self.persist_note_by_id(&id, &updated);
-                            self.find_bar.recompute(&updated);
-                        }
-                        FindBarAction::ReplaceAll { query, replacement } => {
-                            let note = self.current_focused_note_mut();
-                            if let Ok((replaced, count)) =
-                                replace_all(&note.content, &query, &replacement)
-                            {
-                                note.content = replaced;
-                                let id = note.id.clone();
-                                let updated = note.content.clone();
-                                self.persist_note_by_id(&id, &updated);
-                                self.find_bar.recompute(&updated);
-                                self.show_toast(format!("Replaced {count} match(es)"), now_secs);
-                            }
-                        }
-                    }
-                }
-
                 let find_matches = if self.find_bar.open {
                     self.find_bar.matches.clone()
                 } else {
@@ -1619,6 +1279,17 @@ impl eframe::App for RustNotesApp {
                     }
                     self.handle_pane_output(slot_out, &slot_id, &slot_content, now_secs);
 
+                    // Antinote mint-green vertical accent stripe along right edge of Slotted pane
+                    let stripe_rect = egui::Rect::from_min_max(
+                        egui::Pos2::new(slotted_rect.right() - 3.0, slotted_rect.top()),
+                        slotted_rect.max,
+                    );
+                    ui.painter().rect_filled(
+                        stripe_rect,
+                        CornerRadius::ZERO,
+                        hex_to_color32(&slot_theme.accent5_main),
+                    );
+
                     slot_anchor_rect = Some(slotted_rect);
                 } else {
                     let canvas_rect = ui.available_rect_before_wrap();
@@ -1674,7 +1345,518 @@ impl eframe::App for RustNotesApp {
                 }
             });
 
-        // 13. Floating Planet Slot Bar when viewing slotted notes or in split screen
+        // 11. Floating Top Hover Controls (invisible at rest, fade in on top-edge hover)
+        let screen = ctx.screen_rect();
+        let hover_pos = ctx.input(|i| i.pointer.hover_pos());
+        let modal_open = self.search_pane.open
+            || self.settings_ui.open
+            || self.void_modal.open
+            || self.confirm_delete_id.is_some();
+
+        let pointer_top = !modal_open
+            && hover_pos.is_some_and(|p| p.y <= screen.top() + 50.0 && screen.contains(p));
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
+        let top_target = if pointer_top { 1.0 } else { 0.0 };
+        let top_step = if pointer_top { dt * 9.0 } else { dt * 6.0 };
+        self.top_chrome_alpha = move_toward(self.top_chrome_alpha, top_target, top_step);
+        if (self.top_chrome_alpha - top_target).abs() > 0.005 {
+            ctx.request_repaint();
+        }
+
+        // Native drag region along top edge between floating button clusters
+        if !modal_open {
+            let drag_rect = egui::Rect::from_min_max(
+                egui::Pos2::new(screen.left() + 150.0, screen.top()),
+                egui::Pos2::new((screen.right() - 88.0).max(screen.left() + 160.0), screen.top() + 34.0),
+            );
+            egui::Area::new(egui::Id::new("rustnotes_window_drag_strip"))
+                .fixed_pos(drag_rect.min)
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    let (_, drag_resp) =
+                        ui.allocate_exact_size(drag_rect.size(), egui::Sense::click_and_drag());
+                    if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
+                });
+        }
+
+        if self.top_chrome_alpha > 0.02 {
+            let alpha = self.top_chrome_alpha;
+            // Left cluster next to traffic lights: Settings + Slotted toggle
+            egui::Area::new(egui::Id::new("rustnotes_top_left_chrome"))
+                .fixed_pos(egui::Pos2::new(screen.left() + 76.0, screen.top() + 5.0))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if paint_glass_circle_button(
+                            ui,
+                            "top_btn_settings",
+                            self.settings_ui.open,
+                            alpha,
+                            &active_theme,
+                            "Settings (Cmd+,)",
+                            paint_icon_sliders,
+                        )
+                        .clicked()
+                        {
+                            self.settings_ui.open = !self.settings_ui.open;
+                            if self.settings_ui.open {
+                                self.settings_ui.backups =
+                                    list_backups(&self.data_dir.join("backups")).unwrap_or_default();
+                            }
+                        }
+
+                        if paint_glass_circle_button(
+                            ui,
+                            "top_btn_space",
+                            self.viewing_slotted,
+                            alpha,
+                            &active_theme,
+                            "Swap Ephemeral / Slotted (Cmd+T)",
+                            paint_icon_planet,
+                        )
+                        .clicked()
+                        {
+                            self.swap_space();
+                            self.slot_bar.touch(now_secs);
+                        }
+                    });
+                });
+
+            // Right cluster: New Note + Pin to Top
+            egui::Area::new(egui::Id::new("rustnotes_top_right_chrome"))
+                .fixed_pos(egui::Pos2::new(screen.right() - 74.0, screen.top() + 5.0))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if paint_glass_circle_button(
+                            ui,
+                            "top_btn_new_note",
+                            false,
+                            alpha,
+                            &active_theme,
+                            "New Note (Cmd+N)",
+                            paint_icon_compose,
+                        )
+                        .clicked()
+                        {
+                            self.create_new_note_or_warn(now_secs);
+                        }
+
+                        if paint_glass_circle_button(
+                            ui,
+                            "top_btn_pin",
+                            self.settings.pinned,
+                            alpha,
+                            &active_theme,
+                            "Pin Window to Top (Cmd+P)",
+                            paint_icon_pin,
+                        )
+                        .clicked()
+                        {
+                            self.settings.pinned = !self.settings.pinned;
+                            self.save_settings();
+                            let lvl = if self.settings.pinned {
+                                WindowLevel::AlwaysOnTop
+                            } else {
+                                WindowLevel::Normal
+                            };
+                            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(lvl));
+                            self.show_toast(
+                                if self.settings.pinned { "Pinned on top" } else { "Unpinned" },
+                                now_secs,
+                            );
+                        }
+                    });
+                });
+        }
+
+        // 12. Bottom Find & Replace bar (replaces bottom hover bar when open)
+        if self.find_bar.open {
+            let cur_content = self.current_focused_note().content.clone();
+            let find_action = egui::TopBottomPanel::bottom("rustnotes_find_bar_panel")
+                .frame(Frame::NONE)
+                .show(ctx, |ui| {
+                    render_find_bar(ui, &cur_content, &active_theme, &mut self.find_bar)
+                })
+                .inner;
+            match find_action {
+                FindBarAction::None => {}
+                FindBarAction::Closed => {
+                    self.primary_pane.request_focus = true;
+                }
+                FindBarAction::JumpTo(range) => {
+                    let pane = if self.settings.split_screen && self.active_pane_is_secondary {
+                        &mut self.secondary_pane
+                    } else {
+                        &mut self.primary_pane
+                    };
+                    pane.pending_cursor_placement = Some(CursorPlacement::Byte(range.start));
+                }
+                FindBarAction::ReplaceOne { range, replacement } => {
+                    let note = self.current_focused_note_mut();
+                    note.content = replace_one(&note.content, range, &replacement);
+                    let id = note.id.clone();
+                    let updated = note.content.clone();
+                    self.persist_note_by_id(&id, &updated);
+                    self.find_bar.recompute(&updated);
+                }
+                FindBarAction::ReplaceAll { query, replacement } => {
+                    let note = self.current_focused_note_mut();
+                    if let Ok((replaced, count)) =
+                        replace_all(&note.content, &query, &replacement)
+                    {
+                        note.content = replaced;
+                        let id = note.id.clone();
+                        let updated = note.content.clone();
+                        self.persist_note_by_id(&id, &updated);
+                        self.find_bar.recompute(&updated);
+                        self.show_toast(format!("Replaced {count} match(es)"), now_secs);
+                    }
+                }
+            }
+        }
+
+        // 13. Floating Bottom Hover Glass Bar (Ephemeral single-pane mode) & subtle corner dot
+        let show_ephemeral_bottom =
+            !self.viewing_slotted && !self.settings.split_screen && !self.find_bar.open;
+        let pointer_bottom = show_ephemeral_bottom
+            && !modal_open
+            && (self.export_menu_open
+                || hover_pos.is_some_and(|p| p.y >= screen.bottom() - 56.0 && screen.contains(p)));
+        let bottom_target = if pointer_bottom { 1.0 } else { 0.0 };
+        let bottom_step = if pointer_bottom { dt * 9.0 } else { dt * 6.0 };
+        self.bottom_chrome_alpha = move_toward(self.bottom_chrome_alpha, bottom_target, bottom_step);
+        if (self.bottom_chrome_alpha - bottom_target).abs() > 0.005 {
+            ctx.request_repaint();
+        }
+
+        if show_ephemeral_bottom {
+            // Subtle bottom-right dot indicator when bottom bar is hidden
+            if self.bottom_chrome_alpha < 0.25 && self.settings.show_note_count {
+                let dot_alpha = ((1.0 - self.bottom_chrome_alpha * 4.0).clamp(0.0, 1.0) * 230.0) as u8;
+                let dot_base = hex_to_color32(&active_theme.type_highlight);
+                let dot_color = Color32::from_rgba_unmultiplied(
+                    dot_base.r(),
+                    dot_base.g(),
+                    dot_base.b(),
+                    dot_alpha,
+                );
+                egui::Area::new(egui::Id::new("rustnotes_corner_dot"))
+                    .fixed_pos(egui::Pos2::new(screen.right() - 22.0, screen.bottom() - 22.0))
+                    .order(egui::Order::Foreground)
+                    .interactable(false)
+                    .show(ctx, |ui| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+                        ui.painter().circle_filled(r.center(), 2.4, dot_color);
+                    });
+            }
+
+            if self.bottom_chrome_alpha > 0.02 {
+                let alpha = self.bottom_chrome_alpha;
+                let bar_w = (screen.width() - 24.0).max(260.0);
+                let bar_h = 40.0;
+                let bar_pos = egui::Pos2::new(screen.left() + 12.0, screen.bottom() - bar_h - 10.0);
+                let bar_fill = if active_theme.is_dark_theme {
+                    Color32::from_rgba_unmultiplied(56, 61, 61, (230.0 * alpha) as u8)
+                } else {
+                    hex_to_color32_alpha(&active_theme.background_fade, (238.0 * alpha) as u8)
+                };
+                let bar_stroke = if active_theme.is_dark_theme {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, (36.0 * alpha) as u8)
+                } else {
+                    hex_to_color32_alpha(&active_theme.type_hyper_light, (210.0 * alpha) as u8)
+                };
+
+                egui::Area::new(egui::Id::new("rustnotes_bottom_hover_bar"))
+                    .fixed_pos(bar_pos)
+                    .order(egui::Order::Foreground)
+                    .show(ctx, |ui| {
+                        Frame::new()
+                            .fill(bar_fill)
+                            .stroke(Stroke::new(1.0_f32, bar_stroke))
+                            .corner_radius(CornerRadius::same(20))
+                            .inner_margin(Margin::symmetric(6, 5))
+                            .show(ui, |ui| {
+                                ui.set_min_size(Vec2::new(bar_w - 12.0, bar_h - 10.0));
+                                ui.set_max_size(Vec2::new(bar_w - 12.0, bar_h - 10.0));
+
+                                let rect = ui.max_rect();
+                                // Center date label
+                                let date_str = self
+                                    .current_ephemeral()
+                                    .updated_at
+                                    .with_timezone(&Local)
+                                    .format("%b %-d, %Y")
+                                    .to_string();
+                                let date_c = Color32::from_rgba_unmultiplied(
+                                    fg_subtle.r(),
+                                    fg_subtle.g(),
+                                    fg_subtle.b(),
+                                    (210.0 * alpha) as u8,
+                                );
+                                ui.painter().text(
+                                    rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    date_str,
+                                    egui::FontId::proportional(11.5),
+                                    date_c,
+                                );
+
+                                ui.horizontal_centered(|ui| {
+                                    // Left: Trash (click deletes, right-click opens The Void)
+                                    let trash_resp = paint_glass_circle_button(
+                                        ui,
+                                        "bot_btn_trash",
+                                        false,
+                                        alpha,
+                                        &active_theme,
+                                        "Delete Note (Cmd+D) · Right-click for The Void",
+                                        paint_icon_trash,
+                                    );
+                                    if trash_resp.clicked() {
+                                        let id = self.current_ephemeral().id.clone();
+                                        if self.settings.suppress_delete_warning {
+                                            self.delete_ephemeral_note(&id);
+                                            self.show_toast("Moved note to The Void", now_secs);
+                                        } else {
+                                            self.confirm_delete_id = Some(id);
+                                        }
+                                    }
+                                    if trash_resp.secondary_clicked() {
+                                        self.void_notes_cache = self.store.list_void().unwrap_or_default();
+                                        self.void_modal.open = true;
+                                    }
+
+                                    // Optional running Timer or AutoPaste badge
+                                    if self.timer.status() != TimerStatus::Idle {
+                                        ui.add_space(6.0);
+                                        render_timer_pill(ui, &mut self.timer, &active_theme, &mut self.timer_ui);
+                                    }
+                                    if self.autopaste.active {
+                                        ui.add_space(6.0);
+                                        let blink = ((now_secs * 2.5) as i64) % 2 == 0;
+                                        let badge_bg = if blink {
+                                            accent1
+                                        } else {
+                                            hex_to_color32(&active_theme.accent1_secondary)
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("AutoPaste")
+                                                        .size(10.5)
+                                                        .strong()
+                                                        .color(hex_to_color32(&active_theme.type_reverse)),
+                                                )
+                                                .fill(badge_bg)
+                                                .corner_radius(CornerRadius::same(10)),
+                                            )
+                                            .on_hover_text("Click to stop AutoPaste")
+                                            .clicked()
+                                        {
+                                            self.autopaste.stop();
+                                            self.show_toast("AutoPaste stopped", now_secs);
+                                        }
+                                    }
+
+                                    // Right cluster matching Antinote's 4 circular icons: Export, Split, Next, Prev
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+
+                                        let export_resp = paint_glass_circle_button(
+                                            ui,
+                                            "bot_btn_export",
+                                            self.export_menu_open,
+                                            alpha,
+                                            &active_theme,
+                                            "Export & Actions",
+                                            paint_icon_export,
+                                        );
+                                        if export_resp.clicked() {
+                                            self.export_menu_open = !self.export_menu_open;
+                                        }
+
+                                        if paint_glass_circle_button(
+                                            ui,
+                                            "bot_btn_split",
+                                            self.settings.split_screen,
+                                            alpha,
+                                            &active_theme,
+                                            "Toggle Split Screen (Cmd+Shift+T)",
+                                            paint_icon_split,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.toggle_split_screen();
+                                            self.slot_bar.touch(now_secs);
+                                        }
+
+                                        if paint_glass_circle_button(
+                                            ui,
+                                            "bot_btn_next",
+                                            false,
+                                            alpha,
+                                            &active_theme,
+                                            "Older Note (Cmd+])",
+                                            paint_icon_next_note,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.step_older();
+                                        }
+
+                                        if paint_glass_circle_button(
+                                            ui,
+                                            "bot_btn_prev",
+                                            false,
+                                            alpha,
+                                            &active_theme,
+                                            "Newer / New Note (Cmd+[)",
+                                            paint_icon_prev_note,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.step_newer_or_create();
+                                        }
+                                    });
+                                });
+                            });
+                    });
+            }
+        }
+
+        // Export & Actions floating popup above bottom-right export button
+        if self.export_menu_open {
+            let menu_w = 186.0;
+            let menu_pos = egui::Pos2::new(
+                (screen.right() - menu_w - 14.0).max(screen.left() + 12.0),
+                (screen.bottom() - 270.0).max(screen.top() + 16.0),
+            );
+            let menu_resp = egui::Area::new(egui::Id::new("rustnotes_export_popup"))
+                .fixed_pos(menu_pos)
+                .order(egui::Order::Tooltip)
+                .show(ctx, |ui| {
+                    Frame::new()
+                        .fill(if active_theme.is_dark_theme {
+                            Color32::from_rgb(44, 48, 49)
+                        } else {
+                            hex_to_color32(&active_theme.background_fade)
+                        })
+                        .stroke(Stroke::new(1.0_f32, hairline))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(6))
+                        .shadow(egui::Shadow {
+                            offset: [0, 6],
+                            blur: 18,
+                            spread: 0,
+                            color: Color32::from_black_alpha(90),
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(menu_w);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                if menu_row(ui, "Export .txt", fg_main) {
+                                    self.export_current_note(ExportDestination::PlainText, now_secs);
+                                    self.export_menu_open = false;
+                                }
+                                if menu_row(ui, "Export .md", fg_main) {
+                                    self.export_current_note(ExportDestination::Markdown, now_secs);
+                                    self.export_menu_open = false;
+                                }
+                                if menu_row(ui, "Export .pdf", fg_main) {
+                                    self.export_current_note(ExportDestination::Pdf, now_secs);
+                                    self.export_menu_open = false;
+                                }
+                                ui.separator();
+                                if menu_row(ui, "Send to Obsidian", fg_main) {
+                                    self.export_current_note(ExportDestination::Obsidian, now_secs);
+                                    self.export_menu_open = false;
+                                }
+                                if menu_row(ui, "Send to Bear", fg_main) {
+                                    self.export_current_note(ExportDestination::Bear, now_secs);
+                                    self.export_menu_open = false;
+                                }
+                                if menu_row(ui, "Custom URL Scheme", fg_main) {
+                                    self.export_current_note(ExportDestination::CustomUrl, now_secs);
+                                    self.export_menu_open = false;
+                                }
+                                ui.separator();
+                                if menu_row(ui, "OCR Clipboard Image", fg_main) {
+                                    self.run_ocr_from_clipboard(now_secs);
+                                    self.export_menu_open = false;
+                                }
+                                if menu_row(ui, "Export All (.zip)", fg_main) {
+                                    self.export_all_zip(now_secs);
+                                    self.export_menu_open = false;
+                                }
+                                ui.separator();
+                                if menu_row(ui, "Search All Notes (Cmd+F)", fg_main) {
+                                    self.search_pane.open_pane(self.viewing_slotted);
+                                    self.export_menu_open = false;
+                                }
+                                if menu_row(ui, "Recover from The Void...", fg_main) {
+                                    self.void_notes_cache = self.store.list_void().unwrap_or_default();
+                                    self.void_modal.open = true;
+                                    self.export_menu_open = false;
+                                }
+                            });
+                        });
+                });
+            if ctx.input(|i| i.key_pressed(Key::Escape))
+                || (ctx.input(|i| i.pointer.any_click())
+                    && hover_pos.is_some_and(|p| {
+                        !menu_resp.response.rect.contains(p) && p.y < screen.bottom() - 54.0
+                    }))
+            {
+                self.export_menu_open = false;
+            }
+        }
+
+        // Floating Toast Pill (centered near bottom, matching Antinote)
+        if let Some((msg, shown_at)) = &self.toast {
+            let elapsed = (now_secs - shown_at).max(0.0);
+            let fade_out = if elapsed > 1.9 {
+                (1.0 - ((elapsed - 1.9) / 0.5) as f32).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let toast_y_offset = if slot_anchor_rect.is_some() { -64.0 } else { -24.0 };
+            egui::Area::new(egui::Id::new("rustnotes_toast_pill"))
+                .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, toast_y_offset))
+                .order(egui::Order::Tooltip)
+                .interactable(false)
+                .show(ctx, |ui| {
+                    let pill_fill = if active_theme.is_dark_theme {
+                        Color32::from_rgba_unmultiplied(150, 152, 148, (220.0 * fade_out) as u8)
+                    } else {
+                        Color32::from_rgba_unmultiplied(45, 45, 45, (225.0 * fade_out) as u8)
+                    };
+                    let pill_fg = if active_theme.is_dark_theme {
+                        Color32::from_rgba_unmultiplied(22, 24, 24, (245.0 * fade_out) as u8)
+                    } else {
+                        Color32::from_rgba_unmultiplied(245, 245, 245, (245.0 * fade_out) as u8)
+                    };
+                    let pill_stroke = Color32::from_rgba_unmultiplied(255, 255, 255, (70.0 * fade_out) as u8);
+                    Frame::new()
+                        .fill(pill_fill)
+                        .stroke(Stroke::new(1.0_f32, pill_stroke))
+                        .corner_radius(CornerRadius::same(13))
+                        .inner_margin(Margin::symmetric(14, 5))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(msg)
+                                    .font(egui::FontId::monospace(11.5))
+                                    .color(pill_fg),
+                            );
+                        });
+                });
+        }
+
+        // 14. Floating Planet Slot Bar when viewing slotted notes or in split screen
         if let Some(anchor) = slot_anchor_rect {
             if let Some(chosen) = render_slot_bar(
                 ctx,
@@ -1883,53 +2065,347 @@ impl eframe::App for RustNotesApp {
             }
         }
 
-        // 17. Delete confirmation modal (when `suppress_delete_warning` is false)
+        // 17. Delete confirmation modal (matches Antinote's "Delete Note" dialog)
         if let Some(pending_id) = self.confirm_delete_id.clone() {
-            egui::Window::new("Move to The Void?")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            let mut suppress = self.settings.suppress_delete_warning;
+            egui::Area::new(egui::Id::new("rustnotes_delete_scrim"))
+                .fixed_pos(screen.min)
+                .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
-                    ui.label("Move this ephemeral note to The Void? You can recover it later.");
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Move to Void")
-                                        .color(hex_to_color32(&active_theme.type_reverse)),
-                                )
-                                .fill(accent1),
-                            )
-                            .clicked()
-                        {
-                            self.delete_ephemeral_note(&pending_id);
-                            self.confirm_delete_id = None;
-                            self.show_toast("Moved note to The Void", now_secs);
-                        }
-                        if ui.button("Cancel").clicked() {
-                            self.confirm_delete_id = None;
-                        }
-                    });
+                    let (r, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                    ui.painter()
+                        .rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(120));
                 });
+
+            egui::Area::new(egui::Id::new("rustnotes_delete_dialog"))
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .order(egui::Order::Tooltip)
+                .show(ctx, |ui| {
+                    Frame::new()
+                        .fill(if active_theme.is_dark_theme {
+                            Color32::from_rgb(38, 40, 41)
+                        } else {
+                            hex_to_color32(&active_theme.background)
+                        })
+                        .stroke(Stroke::new(1.0_f32, hairline))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(Margin::same(20))
+                        .shadow(egui::Shadow {
+                            offset: [0, 12],
+                            blur: 32,
+                            spread: 0,
+                            color: Color32::from_black_alpha(110),
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(260.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(RichText::new("Delete Note").size(15.0).strong().color(fg_main));
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("Impermanence will set you free.")
+                                        .size(12.5)
+                                        .color(fg_subtle),
+                                );
+                                ui.add_space(12.0);
+                                if ui.checkbox(&mut suppress, "Don't ask again.").changed() {
+                                    self.settings.suppress_delete_warning = suppress;
+                                    self.save_settings();
+                                }
+                                ui.add_space(14.0);
+                                ui.horizontal(|ui| {
+                                    let btn_w = 124.0;
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Cancel").size(12.5).color(fg_main),
+                                            )
+                                            .fill(if active_theme.is_dark_theme {
+                                                Color32::from_rgb(58, 60, 62)
+                                            } else {
+                                                hex_to_color32(&active_theme.background_fade)
+                                            })
+                                            .corner_radius(CornerRadius::same(8))
+                                            .min_size(Vec2::new(btn_w, 30.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.confirm_delete_id = None;
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Send to The Void")
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(Color32::from_rgb(10, 132, 255))
+                                            .corner_radius(CornerRadius::same(8))
+                                            .min_size(Vec2::new(btn_w, 30.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.delete_ephemeral_note(&pending_id);
+                                        self.confirm_delete_id = None;
+                                        self.show_toast("Sent to The Void", now_secs);
+                                    }
+                                });
+                            });
+                        });
+                });
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.confirm_delete_id = None;
+            }
         }
     }
 }
 
-fn top_pill_button<'a>(label: &'a str, active: bool, theme: &ThemePalette) -> egui::Button<'a> {
-    let text_color = if active {
-        hex_to_color32(&theme.type_reverse)
+fn move_toward(current: f32, target: f32, max_delta: f32) -> f32 {
+    if (target - current).abs() <= max_delta {
+        target
+    } else if target > current {
+        current + max_delta
     } else {
-        hex_to_color32(&theme.type_subtle)
-    };
-    let fill = if active {
-        hex_to_color32(&theme.accent1_main)
+        current - max_delta
+    }
+}
+
+fn menu_row(ui: &mut egui::Ui, label: &str, fg: Color32) -> bool {
+    ui.add(
+        egui::Button::new(RichText::new(label).size(12.5).color(fg))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(6))
+            .min_size(Vec2::new(ui.available_width(), 24.0)),
+    )
+    .clicked()
+}
+
+fn paint_glass_circle_button(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    active: bool,
+    alpha: f32,
+    theme: &ThemePalette,
+    tooltip: &str,
+    draw_icon: fn(&egui::Painter, egui::Pos2, Color32),
+) -> egui::Response {
+    let size = Vec2::splat(28.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let hovered = resp.hovered();
+
+    let (fill, rim, icon_c) = if active {
+        let hi = hex_to_color32(&theme.type_highlight);
+        let fill_c = Color32::from_rgba_unmultiplied(hi.r(), hi.g(), hi.b(), (62.0 * alpha) as u8);
+        let rim_c = Color32::from_rgba_unmultiplied(hi.r(), hi.g(), hi.b(), (180.0 * alpha) as u8);
+        let ic = Color32::from_rgba_unmultiplied(hi.r(), hi.g(), hi.b(), (245.0 * alpha) as u8);
+        (fill_c, rim_c, ic)
+    } else if theme.is_dark_theme {
+        let base_a = if hovered { 215.0 } else { 175.0 };
+        let fill_c = Color32::from_rgba_unmultiplied(72, 77, 77, (base_a * alpha) as u8);
+        let rim_c = Color32::from_rgba_unmultiplied(
+            255,
+            255,
+            255,
+            (if hovered { 75.0 } else { 40.0 } * alpha) as u8,
+        );
+        let ic = Color32::from_rgba_unmultiplied(
+            232,
+            236,
+            238,
+            (if hovered { 245.0 } else { 195.0 } * alpha) as u8,
+        );
+        (fill_c, rim_c, ic)
     } else {
-        Color32::TRANSPARENT
+        let bg = hex_to_color32(&theme.background_fade);
+        let fg = hex_to_color32(&theme.type_main);
+        let br = hex_to_color32(&theme.type_hyper_light);
+        let fill_c = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), (230.0 * alpha) as u8);
+        let rim_c = Color32::from_rgba_unmultiplied(br.r(), br.g(), br.b(), (210.0 * alpha) as u8);
+        let ic = Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), (215.0 * alpha) as u8);
+        (fill_c, rim_c, ic)
     };
-    egui::Button::new(RichText::new(label).size(11.0).color(text_color))
-        .fill(fill)
-        .corner_radius(CornerRadius::same(7))
+
+    let painter = ui.painter();
+    let c = rect.center();
+    let r = size.x * 0.5;
+    painter.circle_filled(c, r, fill);
+    painter.circle_stroke(c, r - 0.5, Stroke::new(1.0_f32, rim));
+    draw_icon(painter, c, icon_c);
+    let _ = id_salt;
+    resp.on_hover_text(tooltip)
+}
+
+fn paint_icon_sliders(p: &egui::Painter, c: egui::Pos2, color: Color32) {
+    let st = Stroke::new(1.25_f32, color);
+    for (dy, knob_x) in [(-4.0, -2.5), (0.0, 2.5), (4.0, -1.0)] {
+        let y = c.y + dy;
+        p.line_segment([egui::Pos2::new(c.x - 6.0, y), egui::Pos2::new(c.x + 6.0, y)], st);
+        p.circle_filled(egui::Pos2::new(c.x + knob_x, y), 1.9, color);
+    }
+}
+
+fn paint_icon_planet(p: &egui::Painter, c: egui::Pos2, color: Color32) {
+    let st = Stroke::new(1.25_f32, color);
+    p.circle_stroke(c, 4.3, st);
+    p.line_segment(
+        [
+            egui::Pos2::new(c.x - 7.0, c.y + 3.2),
+            egui::Pos2::new(c.x + 7.0, c.y - 3.2),
+        ],
+        st,
+    );
+}
+
+fn paint_icon_compose(p: &egui::Painter, c: egui::Pos2, color: Color32) {
+    let st = Stroke::new(1.25_f32, color);
+    let r = egui::Rect::from_center_size(egui::Pos2::new(c.x - 0.5, c.y + 0.5), Vec2::splat(11.0));
+    p.line_segment([r.left_top(), r.left_bottom()], st);
+    p.line_segment([r.left_bottom(), r.right_bottom()], st);
+    p.line_segment([r.right_bottom(), egui::Pos2::new(r.right(), r.center().y)], st);
+    p.line_segment([r.left_top(), egui::Pos2::new(r.center().x, r.top())], st);
+    p.line_segment(
+        [
+            egui::Pos2::new(c.x - 1.5, c.y + 1.5),
+            egui::Pos2::new(c.x + 5.8, c.y - 5.8),
+        ],
+        Stroke::new(1.4_f32, color),
+    );
+}
+
+fn paint_icon_pin(p: &egui::Painter, c: egui::Pos2, color: Color32) {
+    let st = Stroke::new(1.25_f32, color);
+    p.circle_stroke(egui::Pos2::new(c.x, c.y - 3.2), 2.8, st);
+    p.line_segment(
+        [
+            egui::Pos2::new(c.x, c.y - 0.4),
+            egui::Pos2::new(c.x, c.y + 6.2),
+        ],
+        st,
+    );
+    p.line_segment(
+        [
+            egui::Pos2::new(c.x - 3.2, c.y + 1.5),
+            egui::Pos2::new(c.x + 3.2, c.y + 1.5),
+        ],
+        st,
+    );
+}
+
+fn paint_icon_trash(p: &egui::Painter, c: egui::Pos2, color: Color32) {
+    let st = Stroke::new(1.2_f32, color);
+    p.line_segment(
+        [
+            egui::Pos2::new(c.x - 5.5, c.y - 3.5),
+            egui::Pos2::new(c.x + 5.5, c.y - 3.5),
+        ],
+        st,
+    );
+    p.line_segment(
+        [
+            egui::Pos2::new(c.x - 2.0, c.y - 5.5),
+            egui::Pos2::new(c.x + 2.0, c.y - 5.5),
+        ],
+        st,
+    );
+    let body = egui::Rect::from_min_max(
+        egui::Pos2::new(c.x - 4.2, c.y - 3.2),
+        egui::Pos2::new(c.x + 4.2, c.y + 5.5),
+    );
+    p.rect_stroke(body, CornerRadius::same(1), st, egui::StrokeKind::Inside);
+    p.line_segment(
+        [
+            egui::Pos2::new(c.x - 1.5, c.y - 1.2),
+            egui::Pos2::new(c.x - 1.5, c.y + 3.6),
+        ],
+        Stroke::new(1.0_f32, color),
+    );
+    p.line_segment(
+        [
+            egui::Pos2::new(c.x + 1.5, c.y - 1.2),
+            egui::Pos2::new(c.x + 1.5, c.y + 3.6),
+        ],
+        Stroke::new(1.0_f32, color),
+    );
+}
+
+fn paint_icon_prev_note(p: &egui::Painter, c: egui::Pos2, color: Color32) {
+    let st = Stroke::new(1.25_f32, color);
+    p.line_segment(
+        [
+            egui::Pos2::new(c.x - 4.2, c.y - 4.5),
+            egui::Pos2::new(c.x - 4.2, c.y + 4.5),
+        ],
+        st,
+    );
+    let pts = vec![
+        egui::Pos2::new(c.x + 4.2, c.y - 4.0),
+        egui::Pos2::new(c.x - 1.8, c.y),
+        egui::Pos2::new(c.x + 4.2, c.y + 4.0),
+    ];
+    p.add(egui::Shape::closed_line(pts, st));
+}
+
+fn paint_icon_next_note(p: &egui::Painter, c: egui::Pos2, color: Color32) {
+    let st = Stroke::new(1.25_f32, color);
+    p.line_segment(
+        [
+            egui::Pos2::new(c.x + 4.2, c.y - 4.5),
+            egui::Pos2::new(c.x + 4.2, c.y + 4.5),
+        ],
+        st,
+    );
+    let pts = vec![
+        egui::Pos2::new(c.x - 4.2, c.y - 4.0),
+        egui::Pos2::new(c.x + 1.8, c.y),
+        egui::Pos2::new(c.x - 4.2, c.y + 4.0),
+    ];
+    p.add(egui::Shape::closed_line(pts, st));
+}
+
+fn paint_icon_split(p: &egui::Painter, c: egui::Pos2, color: Color32) {
+    let st = Stroke::new(1.2_f32, color);
+    let box_r = egui::Rect::from_center_size(c, Vec2::new(11.0, 10.0));
+    p.rect_stroke(box_r, CornerRadius::same(2), st, egui::StrokeKind::Inside);
+    p.line_segment(
+        [
+            egui::Pos2::new(box_r.left(), c.y),
+            egui::Pos2::new(box_r.right(), c.y),
+        ],
+        st,
+    );
+}
+
+fn paint_icon_export(p: &egui::Painter, c: egui::Pos2, color: Color32) {
+    let st = Stroke::new(1.25_f32, color);
+    let r = egui::Rect::from_min_max(
+        egui::Pos2::new(c.x - 5.0, c.y - 1.5),
+        egui::Pos2::new(c.x + 5.0, c.y + 5.5),
+    );
+    p.line_segment([r.left_top(), r.left_bottom()], st);
+    p.line_segment([r.left_bottom(), r.right_bottom()], st);
+    p.line_segment([r.right_bottom(), r.right_top()], st);
+    p.line_segment(
+        [
+            egui::Pos2::new(c.x, c.y + 2.0),
+            egui::Pos2::new(c.x, c.y - 5.5),
+        ],
+        st,
+    );
+    p.line_segment(
+        [
+            egui::Pos2::new(c.x - 3.0, c.y - 2.5),
+            egui::Pos2::new(c.x, c.y - 5.5),
+        ],
+        st,
+    );
+    p.line_segment(
+        [
+            egui::Pos2::new(c.x + 3.0, c.y - 2.5),
+            egui::Pos2::new(c.x, c.y - 5.5),
+        ],
+        st,
+    );
 }
 
 pub fn apply_stationery_visuals(
@@ -1948,8 +2424,8 @@ pub fn apply_stationery_visuals(
     let fg = hex_to_color32(&theme.type_main);
     let subtle = hex_to_color32(&theme.type_subtle);
     let border = hex_to_color32(&theme.type_hyper_light);
-    let accent = hex_to_color32(&theme.accent1_main);
-    let sel_bg = hex_to_color32_alpha(&theme.accent2_main, 78);
+    let focus_accent = hex_to_color32(&theme.accent2_main);
+    let sel_bg = hex_to_color32_alpha(&theme.accent2_main, 68);
 
     let panel_alpha = if settings.translucent_mode {
         (settings.translucency_opacity.clamp(0.25, 1.0) * 255.0) as u8
@@ -1964,7 +2440,7 @@ pub fn apply_stationery_visuals(
     visuals.window_stroke = Stroke::new(1.0_f32, border);
     visuals.window_corner_radius = CornerRadius::same(10);
     visuals.selection.bg_fill = sel_bg;
-    visuals.selection.stroke = Stroke::new(1.0_f32, accent);
+    visuals.selection.stroke = Stroke::new(1.0_f32, focus_accent);
 
     visuals.widgets.noninteractive.bg_fill = fade;
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, fg);
@@ -1980,19 +2456,19 @@ pub fn apply_stationery_visuals(
     visuals.widgets.hovered.bg_fill = hex_to_color32(&theme.accent1_tertiary);
     visuals.widgets.hovered.weak_bg_fill = hex_to_color32(&theme.accent1_tertiary);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, fg);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, accent);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, focus_accent);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(7);
 
-    visuals.widgets.active.bg_fill = accent;
-    visuals.widgets.active.weak_bg_fill = accent;
+    visuals.widgets.active.bg_fill = focus_accent;
+    visuals.widgets.active.weak_bg_fill = focus_accent;
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, hex_to_color32(&theme.type_reverse));
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, accent);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, focus_accent);
     visuals.widgets.active.corner_radius = CornerRadius::same(7);
 
-    visuals.hyperlink_color = hex_to_color32(&theme.accent1_secondary);
+    visuals.hyperlink_color = focus_accent;
     visuals.warn_fg_color = hex_to_color32(&theme.accent5_main);
-    visuals.error_fg_color = accent;
-    visuals.text_cursor.stroke = Stroke::new(1.6_f32, accent);
+    visuals.error_fg_color = hex_to_color32(&theme.accent1_main);
+    visuals.text_cursor.stroke = Stroke::new(1.5_f32, hex_to_color32(&theme.type_highlight));
 
     let mut style = (*ctx.style()).clone();
     style.visuals = visuals;

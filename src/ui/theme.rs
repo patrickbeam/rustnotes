@@ -372,6 +372,34 @@ pub fn builtin_themes() -> Vec<ThemePalette> {
             grid_bold: "#ECEFF442".into(),
         },
         ThemePalette {
+            name: "Shadow Moss".into(),
+            is_dark_theme: true,
+            background: "#292D2D".into(),
+            background_fade: "#364041".into(),
+            type_main: "#F2F6F7".into(),
+            type_subtle: "#9AA5A6".into(),
+            type_subtle_plus: "#C6D0D1".into(),
+            type_highlight: "#9BC6D3".into(),
+            type_light: "#7E8B8C".into(),
+            type_superlight: "#586364".into(),
+            type_hyper_light: "#3E4647".into(),
+            type_reverse: "#1F2323".into(),
+            accent1_main: "#A82831".into(),
+            accent1_secondary: "#5F9199".into(),
+            accent1_tertiary: "#395458".into(),
+            accent2_main: "#9BC6D3".into(),
+            accent2_secondary: "#395458".into(),
+            accent3_main: "#63907C".into(),
+            accent3_secondary: "#32473E".into(),
+            accent4_main: "#918070".into(),
+            accent4_secondary: "#443C36".into(),
+            accent5_main: "#7BC290".into(),
+            accent5_secondary: "#314A39".into(),
+            grid_superlight: "#F2F6F712".into(),
+            grid_clear: "#F2F6F724".into(),
+            grid_bold: "#F2F6F73E".into(),
+        },
+        ThemePalette {
             name: "Flexoki Dark".into(),
             is_dark_theme: true,
             background: "#100F0F".into(),
@@ -594,13 +622,14 @@ mod tests {
     #[test]
     fn builtin_themes_contain_all_ten_expected_palettes() {
         let themes = builtin_themes();
-        assert_eq!(themes.len(), 10);
+        assert_eq!(themes.len(), 11);
         let names: Vec<&str> = themes.iter().map(|t| t.name.as_str()).collect();
         for expected in [
             "Paper Cream",
             "Sakura Stationery",
             "Matcha Notebook",
             "Flexoki Light",
+            "Shadow Moss",
             "Gruvbox",
             "Kyoto Ink",
             "Catppuccin Mocha",
@@ -658,7 +687,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rustnotes-themes-{}", uuid::Uuid::new_v4()));
         let mut reg = ThemeRegistry::new(dir.clone());
         assert_eq!(reg.light_themes().len(), 4);
-        assert_eq!(reg.dark_themes().len(), 6);
+        assert_eq!(reg.dark_themes().len(), 7);
 
         let mut custom = reg.resolve("Gruvbox").clone();
         custom.name = "My Midnight".into();
@@ -674,7 +703,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.color_mode = ColorMode::System;
         assert_eq!(reg.resolve_for_space(&settings, false, false).name, "Paper Cream");
-        assert_eq!(reg.resolve_for_space(&settings, false, true).name, "Gruvbox");
+        assert_eq!(reg.resolve_for_space(&settings, false, true).name, "Shadow Moss");
 
         settings.slotted_theme = Some("My Midnight".into());
         assert_eq!(reg.resolve_for_space(&settings, true, false).name, "My Midnight");

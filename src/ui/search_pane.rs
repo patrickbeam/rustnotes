@@ -86,7 +86,7 @@ fn note_title_and_preview(note: &Note) -> (String, String) {
         .collect::<Vec<_>>()
         .join(" · ")
         .chars()
-        .take(88)
+        .take(44)
         .collect();
     (title, preview)
 }
@@ -200,7 +200,7 @@ pub fn render_search_pane(
     let fg = hex_to_color32(&theme.type_main);
     let subtle = hex_to_color32(&theme.type_subtle);
     let light = hex_to_color32(&theme.type_light);
-    let accent = hex_to_color32(&theme.accent1_main);
+    let accent = hex_to_color32(&theme.accent2_main);
     let now = Utc::now();
     let can_reorder = !state.show_slotted && needle.is_empty() && !state.select_mode;
 
@@ -433,7 +433,7 @@ pub fn render_search_pane(
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(
-                                "↑↓ navigate · Enter open · Shift+Enter promote · Ctrl+T swap · Esc close",
+                                "Up/Down navigate · Enter open · Shift+Enter promote · Cmd+T swap · Esc close",
                             )
                             .size(10.5)
                             .color(light),
@@ -462,7 +462,7 @@ fn render_list_rows(
     let fg = hex_to_color32(&theme.type_main);
     let subtle = hex_to_color32(&theme.type_subtle);
     let light = hex_to_color32(&theme.type_light);
-    let accent = hex_to_color32(&theme.accent1_main);
+    let accent = hex_to_color32(&theme.accent2_main);
     let mut reorder_swap: Option<(NoteId, NoteId)> = None;
 
     for (idx, note) in filtered.iter().enumerate() {
@@ -500,12 +500,21 @@ fn render_list_rows(
                             }
                         }
                     } else if can_reorder {
-                        let drag_resp = ui
-                            .add(
-                                egui::Label::new(RichText::new("⋮⋮").size(12.0).color(light))
-                                    .sense(Sense::drag()),
-                            )
-                            .on_hover_text("Drag to reorder");
+                        let (grip_rect, drag_resp) =
+                            ui.allocate_exact_size(Vec2::new(12.0, 16.0), Sense::drag());
+                        for dy in [-3.5_f32, 0.0, 3.5] {
+                            for dx in [-2.0_f32, 2.0] {
+                                ui.painter().circle_filled(
+                                    egui::Pos2::new(
+                                        grip_rect.center().x + dx,
+                                        grip_rect.center().y + dy,
+                                    ),
+                                    1.1,
+                                    light,
+                                );
+                            }
+                        }
+                        let drag_resp = drag_resp.on_hover_text("Drag to reorder");
                         if drag_resp.drag_started() {
                             state.dragging_id = Some(note.id.clone());
                         }
@@ -562,7 +571,7 @@ fn render_list_rows(
                             }
                             if ui
                                 .add(
-                                    egui::Button::new(RichText::new("↑").size(12.0).color(subtle))
+                                    egui::Button::new(RichText::new("^").size(12.0).color(subtle))
                                         .frame(false),
                                 )
                                 .on_hover_text("Promote to front (Shift+Enter)")
@@ -625,7 +634,7 @@ fn render_card_grid(
     let fg = hex_to_color32(&theme.type_main);
     let subtle = hex_to_color32(&theme.type_subtle);
     let light = hex_to_color32(&theme.type_light);
-    let accent = hex_to_color32(&theme.accent1_main);
+    let accent = hex_to_color32(&theme.accent2_main);
 
     for (row_idx, chunk) in filtered.chunks(cols).enumerate() {
         ui.horizontal(|ui| {
@@ -719,7 +728,7 @@ fn render_card_grid(
                                     if ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new("↑").size(11.0).color(subtle),
+                                                RichText::new("^").size(11.0).color(subtle),
                                             )
                                             .frame(false),
                                         )

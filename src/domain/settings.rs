@@ -356,8 +356,8 @@ impl Default for Settings {
 
             use_slotted_as_main: false,
             split_screen: false,
-            split_horizontally: false,
-            always_show_slot_bar: false,
+            split_horizontally: true,
+            always_show_slot_bar: true,
             enable_slot_number_shortcuts: true,
 
             strip_leading_spaces_on_paste: true,
@@ -374,7 +374,7 @@ impl Default for Settings {
             auto_bullets: true,
             auto_numbered_lists: true,
             default_code_language: "rs".into(),
-            code_dark_theme: "Gruvbox".into(),
+            code_dark_theme: "Shadow Moss".into(),
             code_light_theme: "Paper Cream".into(),
 
             enable_keywords: true,
@@ -392,7 +392,7 @@ impl Default for Settings {
             math_custom_rates: BTreeMap::new(),
 
             light_theme: "Paper Cream".into(),
-            dark_theme: "Gruvbox".into(),
+            dark_theme: "Shadow Moss".into(),
             slotted_theme: None,
             color_mode: ColorMode::System,
             paper_type: PaperType::Blank,
@@ -520,7 +520,7 @@ mod tests {
         assert!(s.auto_bullets);
         assert!(s.auto_numbered_lists);
         assert_eq!(s.default_code_language, "rs");
-        assert_eq!(s.code_dark_theme, "Gruvbox");
+        assert_eq!(s.code_dark_theme, "Shadow Moss");
         assert_eq!(s.code_light_theme, "Paper Cream");
         assert_eq!(s.keyword_aliases.primary_for(KeywordKind::Average), Some("avg"));
         assert_eq!(s.keyword_aliases.resolve("AVERAGE"), Some(KeywordKind::Average));
@@ -532,7 +532,7 @@ mod tests {
         assert_eq!(s.math_primary_currency, "USD");
         assert_eq!(s.math_secondary_currency, "EUR");
         assert_eq!(s.light_theme, "Paper Cream");
-        assert_eq!(s.dark_theme, "Gruvbox");
+        assert_eq!(s.dark_theme, "Shadow Moss");
         assert_eq!(s.translucency_opacity, 0.85);
         assert_eq!(s.backups_to_keep, 20);
         assert_eq!(s.timer_alert_volume, 0.7);

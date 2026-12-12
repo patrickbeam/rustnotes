@@ -321,6 +321,9 @@ fn main() {
         .with_title("RustNotes")
         .with_inner_size([initial_settings.window_width, initial_settings.window_height])
         .with_min_inner_size([340.0, 320.0])
+        .with_fullsize_content_view(true)
+        .with_title_shown(false)
+        .with_titlebar_shown(false)
         .with_transparent(initial_settings.translucent_mode);
 
     if initial_settings.restore_pin_state && initial_settings.pinned {
