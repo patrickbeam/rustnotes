@@ -1,7 +1,10 @@
-use eframe::egui::{self, CornerRadius, Frame, Key, Margin, RichText, Stroke};
+use eframe::egui::{
+    self, Color32, CornerRadius, FontId, Frame, Key, Margin, Order, Pos2, Rect, RichText, Sense,
+    Stroke, Vec2,
+};
 
 use crate::domain::{NoteId, VoidNote};
-use crate::ui::theme::{hex_to_color32, ThemePalette};
+use crate::ui::theme::ThemePalette;
 
 #[derive(Clone, Debug, Default)]
 pub struct VoidModalState {
@@ -17,10 +20,11 @@ pub enum VoidModalAction {
     EmptyAll,
 }
 
+/// Centered cosmic nebula modal matching Antinote's "THE VOID" recovery view.
 pub fn render_void_modal(
     ctx: &egui::Context,
     void_notes: &[VoidNote],
-    theme: &ThemePalette,
+    _theme: &ThemePalette,
     state: &mut VoidModalState,
 ) -> VoidModalAction {
     if !state.open {
@@ -34,98 +38,121 @@ pub fn render_void_modal(
     }
 
     let mut action = VoidModalAction::None;
-    let mut keep_open = state.open;
+    let screen = ctx.screen_rect();
 
-    let bg = hex_to_color32(&theme.background);
-    let fade = hex_to_color32(&theme.background_fade);
-    let border = hex_to_color32(&theme.type_hyper_light);
-    let fg = hex_to_color32(&theme.type_main);
-    let subtle = hex_to_color32(&theme.type_subtle);
-    let accent = hex_to_color32(&theme.accent1_main);
-    let restore_accent = hex_to_color32(&theme.accent3_main);
-
-    egui::Window::new("The Void")
-        .open(&mut keep_open)
-        .collapsible(false)
-        .resizable(true)
-        .default_width(420.0)
-        .default_height(380.0)
-        .frame(
-            Frame::window(&ctx.style())
-                .fill(bg)
-                .stroke(Stroke::new(1.0_f32, border))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(14)),
-        )
+    // Dim backdrop click-to-close
+    egui::Area::new(egui::Id::new("void_modal_backdrop"))
+        .fixed_pos(screen.min)
+        .order(Order::Middle)
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("{} deleted note(s)", void_notes.len()))
-                        .size(12.5)
-                        .color(subtle),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !void_notes.is_empty() {
-                        if state.confirm_empty {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Confirm Empty")
-                                            .size(12.0)
-                                            .color(hex_to_color32(&theme.type_reverse)),
-                                    )
-                                    .fill(accent)
-                                    .corner_radius(CornerRadius::same(6)),
-                                )
-                                .clicked()
-                            {
-                                action = VoidModalAction::EmptyAll;
-                                state.confirm_empty = false;
-                            }
-                            if ui.small_button("Cancel").clicked() {
-                                state.confirm_empty = false;
-                            }
-                        } else if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Empty The Void").size(12.0).color(accent),
-                                )
-                                .fill(fade)
-                                .corner_radius(CornerRadius::same(6)),
-                            )
-                            .clicked()
-                        {
-                            state.confirm_empty = true;
-                        }
-                    }
-                });
-            });
+            let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter()
+                .rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(135));
+            if resp.clicked() {
+                state.open = false;
+                state.confirm_empty = false;
+            }
+        });
 
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(6.0);
+    let modal_w = 470.0_f32.min((screen.width() - 32.0).max(300.0));
+    let modal_h = 400.0_f32.min((screen.height() - 48.0).max(280.0));
+    let fg_bright = Color32::from_rgb(232, 224, 240);
+    let fg_mid = Color32::from_rgb(168, 152, 184);
+    let fg_dim = Color32::from_rgb(112, 98, 128);
+    let hairline = Color32::from_rgba_unmultiplied(170, 120, 200, 38);
 
+    egui::Area::new(egui::Id::new("void_modal_panel"))
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .order(Order::Foreground)
+        .show(ctx, |ui| {
+            let (outer_rect, _) =
+                ui.allocate_exact_size(Vec2::new(modal_w, modal_h), Sense::hover());
+
+            // Paint cosmic pitch-black + swirling deep-purple nebula background
+            let p = ui.painter_at(outer_rect);
+            p.rect_filled(
+                outer_rect,
+                CornerRadius::same(14),
+                Color32::from_rgb(6, 4, 10),
+            );
+            let center = outer_rect.center();
+            let lobes = [
+                (Vec2::new(-55.0, -25.0), 145.0, Color32::from_rgba_unmultiplied(92, 22, 118, 34)),
+                (Vec2::new(62.0, -15.0), 135.0, Color32::from_rgba_unmultiplied(84, 18, 110, 30)),
+                (Vec2::new(-25.0, 75.0), 155.0, Color32::from_rgba_unmultiplied(104, 24, 130, 36)),
+                (Vec2::new(50.0, 68.0), 120.0, Color32::from_rgba_unmultiplied(74, 14, 98, 28)),
+                (Vec2::new(0.0, 0.0), 92.0, Color32::from_rgba_unmultiplied(6, 4, 10, 185)),
+            ];
+            for (offset, radius, color) in lobes {
+                p.circle_filled(center + offset, radius, color);
+            }
+            p.rect_stroke(
+                outer_rect,
+                CornerRadius::same(14),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
+                egui::StrokeKind::Inside,
+            );
+
+            // Top bar (44px)
+            let top_rect = Rect::from_min_size(outer_rect.min, Vec2::new(modal_w, 44.0));
+            p.line_segment(
+                [top_rect.left_bottom(), top_rect.right_bottom()],
+                Stroke::new(1.0_f32, hairline),
+            );
+            p.text(
+                Pos2::new(top_rect.left() + 18.0, top_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                "T H E   V O I D",
+                FontId::monospace(13.5),
+                fg_bright,
+            );
+            let soul_label = if void_notes.len() == 1 {
+                "1 lost soul".to_owned()
+            } else {
+                format!("{} lost souls", void_notes.len())
+            };
+            p.text(
+                Pos2::new(top_rect.right() - 18.0, top_rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                soul_label,
+                FontId::monospace(11.0),
+                fg_dim,
+            );
+
+            // Center body
+            let body_rect = Rect::from_min_max(
+                Pos2::new(outer_rect.left() + 16.0, top_rect.bottom() + 10.0),
+                Pos2::new(outer_rect.right() - 16.0, outer_rect.bottom() - 52.0),
+            );
+            let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
             if void_notes.is_empty() {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(48.0);
-                    ui.label(RichText::new("The Void is empty.").size(14.0).color(subtle));
-                    ui.add_space(4.0);
+                body_ui.vertical_centered(|ui| {
+                    ui.add_space((body_rect.height() * 0.28).max(20.0));
+                    let (star_rect, _) = ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
+                    paint_void_sparkles(ui.painter(), star_rect.center(), fg_mid);
+                    ui.add_space(12.0);
                     ui.label(
-                        RichText::new("Deleted ephemeral notes rest here until recovered or purged.")
-                            .size(11.5)
-                            .color(hex_to_color32(&theme.type_light)),
+                        RichText::new("The Void is empty")
+                            .font(FontId::monospace(13.5))
+                            .color(fg_mid),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Deleted notes will drift here")
+                            .font(FontId::monospace(11.5))
+                            .color(fg_dim),
                     );
                 });
             } else {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false; 2])
-                    .show(ui, |ui| {
+                    .show(&mut body_ui, |ui| {
                         for item in void_notes {
                             Frame::new()
-                                .fill(fade)
-                                .stroke(Stroke::new(1.0_f32, border))
+                                .fill(Color32::from_rgba_unmultiplied(24, 16, 32, 200))
+                                .stroke(Stroke::new(1.0_f32, hairline))
                                 .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::symmetric(10, 8))
+                                .inner_margin(Margin::symmetric(12, 8))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         let first_line = item
@@ -133,9 +160,12 @@ pub fn render_void_modal(
                                             .lines()
                                             .find(|l| !l.trim().is_empty())
                                             .unwrap_or("(empty note)");
-                                        let title: String = first_line.chars().take(48).collect();
-                                        ui.label(RichText::new(title).strong().color(fg));
-
+                                        let title: String = first_line.chars().take(38).collect();
+                                        ui.label(
+                                            RichText::new(title)
+                                                .font(FontId::monospace(12.5))
+                                                .color(fg_bright),
+                                        );
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
@@ -143,66 +173,150 @@ pub fn render_void_modal(
                                                     .add(
                                                         egui::Button::new(
                                                             RichText::new("Destroy")
-                                                                .size(11.5)
-                                                                .color(accent),
+                                                                .font(FontId::monospace(11.0))
+                                                                .color(Color32::from_rgb(220, 96, 110)),
                                                         )
-                                                        .small(),
+                                                        .fill(Color32::TRANSPARENT)
+                                                        .stroke(Stroke::NONE),
                                                     )
                                                     .clicked()
                                                 {
-                                                    action =
-                                                        VoidModalAction::Destroy(item.id.clone());
+                                                    action = VoidModalAction::Destroy(item.id.clone());
                                                 }
                                                 if ui
                                                     .add(
                                                         egui::Button::new(
                                                             RichText::new("Restore")
-                                                                .size(11.5)
-                                                                .color(restore_accent),
+                                                                .font(FontId::monospace(11.0))
+                                                                .color(Color32::from_rgb(155, 198, 211)),
                                                         )
-                                                        .small(),
+                                                        .fill(Color32::TRANSPARENT)
+                                                        .stroke(Stroke::NONE),
                                                     )
                                                     .clicked()
                                                 {
-                                                    action =
-                                                        VoidModalAction::Restore(item.id.clone());
+                                                    action = VoidModalAction::Restore(item.id.clone());
                                                 }
                                             },
                                         );
                                     });
-
-                                    let preview: String = item
-                                        .content
-                                        .lines()
-                                        .skip(1)
-                                        .take(2)
-                                        .collect::<Vec<_>>()
-                                        .join(" · ")
-                                        .chars()
-                                        .take(90)
-                                        .collect();
-                                    if !preview.is_empty() {
-                                        ui.label(RichText::new(preview).size(11.5).color(subtle));
-                                    }
                                     ui.label(
                                         RichText::new(format!(
-                                            "Deleted {}",
-                                            item.deleted_at.format("%Y-%m-%d %H:%M UTC")
+                                            "Drifted {}",
+                                            item.deleted_at.format("%b %d, %H:%M UTC")
                                         ))
-                                        .size(10.5)
-                                        .color(hex_to_color32(&theme.type_light)),
+                                        .font(FontId::monospace(10.0))
+                                        .color(fg_dim),
                                     );
                                 });
                             ui.add_space(6.0);
                         }
                     });
             }
+
+            // Bottom bar (44px)
+            let bot_rect = Rect::from_min_max(
+                Pos2::new(outer_rect.left(), outer_rect.bottom() - 44.0),
+                outer_rect.max,
+            );
+            p.line_segment(
+                [bot_rect.left_top(), bot_rect.right_top()],
+                Stroke::new(1.0_f32, hairline),
+            );
+            let mut bot_ui = ui.new_child(
+                egui::UiBuilder::new().max_rect(bot_rect.shrink2(Vec2::new(16.0, 6.0))),
+            );
+            bot_ui.horizontal_centered(|ui| {
+                if void_notes.is_empty() {
+                    ui.label(
+                        RichText::new("Empty The Void")
+                            .font(FontId::monospace(11.5))
+                            .color(Color32::from_rgb(88, 76, 100)),
+                    );
+                } else if state.confirm_empty {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Confirm Empty")
+                                    .font(FontId::monospace(11.5))
+                                    .color(Color32::from_rgb(235, 105, 118)),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE),
+                        )
+                        .clicked()
+                    {
+                        action = VoidModalAction::EmptyAll;
+                        state.confirm_empty = false;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Cancel")
+                                    .font(FontId::monospace(11.5))
+                                    .color(fg_dim),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE),
+                        )
+                        .clicked()
+                    {
+                        state.confirm_empty = false;
+                    }
+                } else if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Empty The Void")
+                                .font(FontId::monospace(11.5))
+                                .color(fg_mid),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE),
+                    )
+                    .clicked()
+                {
+                    state.confirm_empty = true;
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Return")
+                                    .font(FontId::monospace(11.5))
+                                    .color(fg_bright),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE),
+                        )
+                        .clicked()
+                    {
+                        state.open = false;
+                        state.confirm_empty = false;
+                    }
+                });
+            });
         });
 
-    state.open = keep_open;
-    if !state.open {
-        state.confirm_empty = false;
-    }
-
     action
+}
+
+fn paint_void_sparkles(p: &egui::Painter, c: Pos2, color: Color32) {
+    // Primary 4-point diamond star
+    let draw_star = |center: Pos2, r_outer: f32, r_inner: f32| {
+        let pts = vec![
+            Pos2::new(center.x, center.y - r_outer),
+            Pos2::new(center.x + r_inner, center.y - r_inner),
+            Pos2::new(center.x + r_outer, center.y),
+            Pos2::new(center.x + r_inner, center.y + r_inner),
+            Pos2::new(center.x, center.y + r_outer),
+            Pos2::new(center.x - r_inner, center.y + r_inner),
+            Pos2::new(center.x - r_outer, center.y),
+            Pos2::new(center.x - r_inner, center.y - r_inner),
+        ];
+        p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+    };
+    draw_star(Pos2::new(c.x + 3.0, c.y + 3.0), 15.0, 3.2);
+    draw_star(Pos2::new(c.x - 11.0, c.y - 10.0), 6.0, 1.5);
+    draw_star(Pos2::new(c.x - 2.0, c.y - 16.0), 3.8, 1.0);
 }

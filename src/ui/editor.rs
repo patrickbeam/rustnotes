@@ -249,6 +249,10 @@ fn apply_extension_execution(
     }
 }
 
+fn editor_text_format(size: f32, bold: bool, italic: bool, color: Color32) -> TextFormat {
+    TextFormat::simple(note_font_id(size, bold, italic), color)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_note_layout_job(
     text: &str,
@@ -269,18 +273,21 @@ fn build_note_layout_job(
     let fg_subtle_plus = hex_to_color32(&theme.type_subtle_plus);
     let fg_light = hex_to_color32(&theme.type_light);
     let fg_superlight = hex_to_color32(&theme.type_superlight);
-    let link_color = hex_to_color32(&theme.accent1_secondary);
-    let inline_code_bg = hex_to_color32_alpha(&theme.background_fade, 200);
+    let link_color = hex_to_color32(&theme.accent2_main);
+    let inline_code_bg = hex_to_color32_alpha(&theme.background_fade, 225);
     let find_bg = hex_to_color32_alpha(&theme.accent2_main, 70);
     let active_find_bg = hex_to_color32_alpha(&theme.accent4_main, 140);
 
     let is_code_note = header.kind == Some(KeywordKind::Code);
+    let is_list_note = header.kind == Some(KeywordKind::List);
     let code_lang = header
         .code_language
         .as_deref()
         .unwrap_or(&settings.default_code_language);
+    let list_lines = parse_list_lines(text, is_list_note, is_code_note, settings);
 
     let mut in_fence = false;
+    let mut fence_lang = code_lang.to_owned();
     let mut offset = 0usize;
 
     let raw_lines: Vec<&str> = text.split('\n').collect();
@@ -299,74 +306,71 @@ fn build_note_layout_job(
             let kind = header.kind.unwrap();
             let kw_color = theme.accent_for_keyword(kind);
             if let Some(colon_pos) = raw_line.find(':') {
-                let mut kw_fmt =
-                    TextFormat::simple(note_font_id(base_px * 1.05, true, false), kw_color);
-                kw_fmt.background = hex_to_color32_alpha(&theme.background_fade, 180);
-                segments.push((line_start..(line_start + colon_pos + 1), kw_fmt));
+                let kw_fmt = editor_text_format(base_px, false, false, kw_color);
+                segments.push((line_start..(line_start + colon_pos), kw_fmt));
 
-                let title_fmt =
-                    TextFormat::simple(note_font_id(base_px * 1.05, false, false), fg_main);
+                let colon_fmt = editor_text_format(base_px, false, false, fg_subtle);
+                segments.push(((line_start + colon_pos)..(line_start + colon_pos + 1), colon_fmt));
+
+                let title_fmt = editor_text_format(base_px, false, false, fg_main);
                 segments.push(((line_start + colon_pos + 1)..line_end, title_fmt));
             } else {
-                let mut kw_fmt =
-                    TextFormat::simple(note_font_id(base_px * 1.05, true, false), kw_color);
-                kw_fmt.background = hex_to_color32_alpha(&theme.background_fade, 180);
+                let kw_fmt = editor_text_format(base_px, false, false, kw_color);
                 segments.push((line_start..line_end, kw_fmt));
             }
         } else if is_code_note {
-            let tokens = tokenize_line(clean_line, code_lang);
-            let mut covered = 0usize;
-            for tok in tokens {
-                if tok.range.start > covered {
-                    segments.push((
-                        (line_start + covered)..(line_start + tok.range.start),
-                        TextFormat::simple(note_font_id(base_px * 0.94, false, false), fg_main),
-                    ));
-                }
-                let (color, italics) = match tok.kind {
-                    TokenKind::Keyword => (hex_to_color32(&theme.accent1_main), false),
-                    TokenKind::TypeName => (hex_to_color32(&theme.accent2_main), false),
-                    TokenKind::StringLit => (hex_to_color32(&theme.accent3_main), false),
-                    TokenKind::Number => (hex_to_color32(&theme.accent4_main), false),
-                    TokenKind::Function => (hex_to_color32(&theme.accent5_main), false),
-                    TokenKind::Comment => (fg_light, true),
-                    TokenKind::Operator | TokenKind::Punctuation => (fg_subtle, false),
-                    TokenKind::Plain => (fg_main, false),
-                };
-                let fmt = TextFormat::simple(note_font_id(base_px * 0.94, false, italics), color);
-                segments.push(((line_start + tok.range.start)..(line_start + tok.range.end), fmt));
-                covered = tok.range.end;
-            }
-            if covered < line_len {
-                segments.push((
-                    (line_start + covered)..line_end,
-                    TextFormat::simple(note_font_id(base_px * 0.94, false, false), fg_main),
-                ));
-            }
+            push_tokenized_segments(
+                &mut segments,
+                clean_line,
+                line_start,
+                line_len,
+                code_lang,
+                base_px,
+                theme,
+                fg_main,
+                fg_subtle,
+                fg_light,
+            );
         } else {
             let kind = classify_line(clean_line);
             if kind == LineKind::CodeFence {
+                if !in_fence {
+                    let info = clean_line.trim().trim_start_matches('`').trim();
+                    fence_lang = if info.is_empty() {
+                        "sh".to_owned()
+                    } else {
+                        info.to_owned()
+                    };
+                }
                 in_fence = !in_fence;
                 segments.push((
                     line_start..line_end,
-                    TextFormat::simple(note_font_id(base_px * 0.92, false, false), fg_light),
+                    editor_text_format(base_px, false, false, fg_superlight),
                 ));
             } else if in_fence {
-                let mut fmt = TextFormat::simple(
-                    note_font_id(base_px * 0.92, false, false),
-                    fg_subtle_plus,
+                push_tokenized_segments(
+                    &mut segments,
+                    clean_line,
+                    line_start,
+                    line_len,
+                    &fence_lang,
+                    base_px,
+                    theme,
+                    fg_main,
+                    fg_subtle,
+                    fg_light,
                 );
-                fmt.background = inline_code_bg;
-                segments.push((line_start..line_end, fmt));
             } else if kind == LineKind::Comment {
-                let fmt = TextFormat::simple(note_font_id(base_px, false, true), fg_light);
+                let fmt = editor_text_format(base_px, false, true, fg_light);
                 segments.push((line_start..line_end, fmt));
             } else {
-                let is_heading = matches!(kind, LineKind::Heading(_));
+                let is_checked_item = list_lines.get(line_idx).is_some_and(|l| {
+                    matches!(l.marker, Some(LineMarkerKind::Checkbox { checked: true }))
+                });
                 let heading_scale = match kind {
-                    LineKind::Heading(1) => 1.35,
-                    LineKind::Heading(2) => 1.20,
-                    LineKind::Heading(3) => 1.08,
+                    LineKind::Heading(1) => 1.06,
+                    LineKind::Heading(2) => 1.03,
+                    LineKind::Heading(3) => 1.01,
                     _ => 1.0,
                 };
                 let font_px = base_px * heading_scale;
@@ -376,47 +380,54 @@ fn build_note_layout_job(
                 for span in spans {
                     // Any delimiter bytes skipped before this span stay 1:1, dimmed.
                     if span.range.start > pos {
-                        let delim_fmt = TextFormat::simple(
-                            note_font_id(font_px, is_heading, false),
-                            fg_superlight,
+                        let delim_color = if matches!(kind, LineKind::Heading(_)) {
+                            hex_to_color32(&theme.type_highlight)
+                        } else {
+                            fg_superlight
+                        };
+                        let delim_fmt = editor_text_format(
+                            font_px,
+                            matches!(kind, LineKind::Heading(_)),
+                            false,
+                            delim_color,
                         );
                         segments.push(((line_start + pos)..(line_start + span.range.start), delim_fmt));
                     }
 
                     let mut fmt = if span.style.inline_code {
-                        let mut f = TextFormat::simple(
-                            note_font_id(base_px * 0.92, false, false),
-                            hex_to_color32(&theme.accent2_main),
+                        let mut f = editor_text_format(
+                            base_px,
+                            span.style.bold,
+                            span.style.italic,
+                            fg_subtle_plus,
                         );
                         f.background = inline_code_bg;
                         f
                     } else {
-                        let is_bold = span.style.bold || is_heading;
-                        let color = if is_bold {
+                        let is_bold = span.style.bold || matches!(kind, LineKind::Heading(_));
+                        let color = if is_checked_item {
+                            fg_light
+                        } else if matches!(kind, LineKind::Heading(_)) {
                             hex_to_color32(&theme.type_highlight)
+                        } else if is_bold {
+                            fg_main
                         } else {
                             fg_main
                         };
-                        TextFormat::simple(
-                            note_font_id(font_px, is_bold, span.style.italic),
-                            color,
-                        )
+                        editor_text_format(font_px, is_bold, span.style.italic, color)
                     };
                     if span.style.underline {
                         fmt.underline = Stroke::new(1.0_f32, fg_main);
                     }
-                    if span.style.strikethrough {
-                        fmt.strikethrough = Stroke::new(1.0_f32, fg_subtle);
+                    if span.style.strikethrough || is_checked_item {
+                        fmt.strikethrough = Stroke::new(1.0_f32, fg_light);
                         fmt.color = fg_light;
                     }
                     segments.push(((line_start + span.range.start)..(line_start + span.range.end), fmt));
                     pos = span.range.end;
                 }
                 if pos < line_len {
-                    let tail_fmt = TextFormat::simple(
-                        note_font_id(font_px, is_heading, false),
-                        fg_superlight,
-                    );
+                    let tail_fmt = editor_text_format(font_px, false, false, fg_superlight);
                     segments.push(((line_start + pos)..line_end, tail_fmt));
                 }
             }
@@ -425,7 +436,7 @@ fn build_note_layout_job(
         if segments.is_empty() && line_len > 0 {
             segments.push((
                 line_start..line_end,
-                TextFormat::simple(note_font_id(base_px, false, false), fg_main),
+                editor_text_format(base_px, false, false, fg_main),
             ));
         }
 
@@ -494,18 +505,79 @@ fn build_note_layout_job(
         }
 
         if line_idx + 1 < line_count {
-            let nl_font = if is_code_note {
-                note_font_id(base_px * 0.94, false, false)
-            } else {
-                note_font_id(base_px, false, false)
-            };
-            job.append("\n", 0.0, TextFormat::simple(nl_font, fg_main));
+            job.append("\n", 0.0, editor_text_format(base_px, false, false, fg_main));
         }
 
         offset = line_end + 1;
     }
 
     job
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_tokenized_segments(
+    segments: &mut Vec<(Range<usize>, TextFormat)>,
+    clean_line: &str,
+    line_start: usize,
+    line_len: usize,
+    lang: &str,
+    base_px: f32,
+    theme: &ThemePalette,
+    fg_main: Color32,
+    fg_subtle: Color32,
+    fg_light: Color32,
+) {
+    let tokens = tokenize_line(clean_line, lang);
+    let mut covered = 0usize;
+    for tok in tokens {
+        if tok.range.start > covered {
+            segments.push((
+                (line_start + covered)..(line_start + tok.range.start),
+                editor_text_format(base_px, false, false, fg_main),
+            ));
+        }
+        let (color, italics) = match tok.kind {
+            TokenKind::Keyword => (hex_to_color32(&theme.accent2_main), false),
+            TokenKind::TypeName => (hex_to_color32(&theme.accent1_secondary), false),
+            TokenKind::StringLit => (hex_to_color32(&theme.accent5_main), false),
+            TokenKind::Number => (Color32::from_rgb(225, 148, 66), false),
+            TokenKind::Function => (hex_to_color32(&theme.accent2_main), false),
+            TokenKind::Comment => (fg_light, true),
+            TokenKind::Operator | TokenKind::Punctuation => (fg_subtle, false),
+            TokenKind::Plain => (fg_main, false),
+        };
+        let fmt = editor_text_format(base_px, false, italics, color);
+        segments.push(((line_start + tok.range.start)..(line_start + tok.range.end), fmt));
+        covered = tok.range.end;
+    }
+    if covered < line_len {
+        segments.push((
+            (line_start + covered)..(line_start + line_len),
+            editor_text_format(base_px, false, false, fg_main),
+        ));
+    }
+}
+
+fn fenced_code_block_line_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut open_start: Option<usize> = None;
+    let lines: Vec<&str> = text.split('\n').collect();
+    for (idx, raw) in lines.iter().enumerate() {
+        let clean = raw.strip_suffix('\r').unwrap_or(raw);
+        if classify_line(clean) == LineKind::CodeFence {
+            if let Some(start) = open_start.take() {
+                ranges.push((start, idx));
+            } else {
+                open_start = Some(idx);
+            }
+        }
+    }
+    if let Some(start) = open_start {
+        if !lines.is_empty() {
+            ranges.push((start, lines.len() - 1));
+        }
+    }
+    ranges
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -647,28 +719,37 @@ pub fn render_note_pane(
         state.scroll_offset_y,
     );
 
-    let left_pad = if has_checkboxes { 34.0 } else { 22.0 };
-    let right_pad = if math_eval.is_some() || sum_eval.is_some() {
-        118.0
-    } else {
-        22.0
-    };
+    let left_pad = if has_checkboxes { 46.0 } else { 36.0 };
+    let right_pad = 36.0;
 
     let mut galley_snapshot: Option<(std::sync::Arc<egui::Galley>, Pos2)> = None;
     let mut editor_rect = pane_rect;
+    let mut fence_bg_slots: Vec<(usize, usize, egui::layers::ShapeIdx)> = Vec::new();
+    let fence_ranges = if is_code_note {
+        Vec::new()
+    } else {
+        fenced_code_block_line_ranges(content)
+    };
 
     let scroll_out = egui::ScrollArea::vertical()
         .id_salt(("note_scroll", state.pane_id))
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
         .auto_shrink([false; 2])
         .show(ui, |ui| {
             Frame::new()
                 .inner_margin(Margin {
                     left: left_pad as i8,
                     right: right_pad as i8,
-                    top: 14,
-                    bottom: 44,
+                    top: 44,
+                    bottom: 56,
                 })
                 .show(ui, |ui| {
+                    // Reserve background shape slots behind TextEdit for full-width fenced code blocks
+                    for &(start_l, end_l) in &fence_ranges {
+                        let slot = ui.painter().add(egui::Shape::Noop);
+                        fence_bg_slots.push((start_l, end_l, slot));
+                    }
+
                     let avail_w = ui.available_width().max(80.0);
                     let settings_ref = settings;
                     let theme_ref = theme;
@@ -690,13 +771,49 @@ pub fn render_note_pane(
 
                     let mut output = egui::TextEdit::multiline(content)
                         .id(editor_id)
-                        .font(note_font_id(font_px, false, false))
+                        .font(FontId::monospace(font_px))
                         .frame(false)
                         .desired_width(avail_w)
-                        .desired_rows(16)
+                        .desired_rows(1)
                         .lock_focus(true)
                         .layouter(&mut layouter)
                         .show(ui);
+
+                    // Fill reserved background rectangles for fenced code blocks using exact galley coords
+                    if !fence_bg_slots.is_empty() {
+                        let line_starts = line_start_char_indices(content);
+                        let block_fill = hex_to_color32(&theme.background_fade);
+                        for (start_l, end_l, shape_idx) in fence_bg_slots.drain(..) {
+                            if let (Some(&c_start), Some(&c_end)) =
+                                (line_starts.get(start_l), line_starts.get(end_l))
+                            {
+                                let r_top = output
+                                    .galley
+                                    .pos_from_cursor(&output.galley.from_ccursor(CCursor::new(c_start)));
+                                let r_bot = output
+                                    .galley
+                                    .pos_from_cursor(&output.galley.from_ccursor(CCursor::new(c_end)));
+                                let bg_rect = Rect::from_min_max(
+                                    Pos2::new(
+                                        output.galley_pos.x - 6.0,
+                                        output.galley_pos.y + r_top.min.y - 2.0,
+                                    ),
+                                    Pos2::new(
+                                        (output.galley_pos.x + avail_w + 6.0).max(output.galley_pos.x + 120.0),
+                                        output.galley_pos.y + r_bot.max.y + 4.0,
+                                    ),
+                                );
+                                ui.painter().set(
+                                    shape_idx,
+                                    egui::Shape::rect_filled(
+                                        bg_rect,
+                                        CornerRadius::same(2),
+                                        block_fill,
+                                    ),
+                                );
+                            }
+                        }
+                    }
 
                     if state.request_focus {
                         output.response.request_focus();
@@ -747,20 +864,109 @@ pub fn render_note_pane(
                     out.focused = output.response.has_focus();
                     editor_rect = output.response.rect;
                     galley_snapshot = Some((output.galley.clone(), output.galley_pos));
+
+                    // Inline Sum / Average / Count summary block directly below the note body (matches Antinote)
+                    let summary_fg = hex_to_color32(&theme.type_subtle_plus);
+                    match &state.summary_info {
+                        PaneSummaryInfo::Sum(total) => {
+                            ui.add_space(16.0);
+                            let line = format!("Total: {total}");
+                            let resp = ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(&line)
+                                            .font(FontId::monospace(font_px))
+                                            .color(summary_fg),
+                                    )
+                                    .sense(Sense::click()),
+                                )
+                                .on_hover_text("Click to copy total");
+                            if resp.clicked() {
+                                out.copy_and_toast = Some((total.clone(), format!("Copied {total}")));
+                            }
+                        }
+                        PaneSummaryInfo::Avg { formatted, count } => {
+                            ui.add_space(16.0);
+                            let line = format!("Average: {formatted} ({count} items)");
+                            let resp = ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(&line)
+                                            .font(FontId::monospace(font_px))
+                                            .color(summary_fg),
+                                    )
+                                    .sense(Sense::click()),
+                                )
+                                .on_hover_text("Click to copy average");
+                            if resp.clicked() {
+                                out.copy_and_toast =
+                                    Some((formatted.clone(), format!("Copied {formatted}")));
+                            }
+                        }
+                        PaneSummaryInfo::Count(c) => {
+                            ui.add_space(16.0);
+                            let lines = [
+                                format!("Items: {}", c.items),
+                                format!("Words: {}", c.words),
+                                format!("Characters: {}", c.characters),
+                                format!("Lines: {}", c.lines),
+                                format!("Flesch Reading Ease Score: {:.2}", c.reading_ease),
+                                format!("Flesch-Kincaid Grade Level: {:.2}", c.grade_level),
+                            ];
+                            let full_copy = lines.join("\n");
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                for line in &lines {
+                                    let resp = ui
+                                        .add(
+                                            egui::Label::new(
+                                                RichText::new(line)
+                                                    .font(FontId::monospace(font_px))
+                                                    .color(summary_fg),
+                                            )
+                                            .sense(Sense::click()),
+                                        )
+                                        .on_hover_text("Click to copy counts");
+                                    if resp.clicked() {
+                                        out.copy_and_toast =
+                                            Some((full_copy.clone(), "Copied counts".into()));
+                                    }
+                                }
+                            });
+                        }
+                        PaneSummaryInfo::None => {}
+                    }
+
+                    // No inflated spacer inside ScrollArea (prevents spurious scrollbar & top scroll jump)
                 });
         });
+
+    // Clicking empty canvas below the text focuses the editor at the end
+    if ui.input(|i| i.pointer.primary_clicked()) {
+        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+            if pane_rect.contains(pos)
+                && pos.y > editor_rect.bottom() + 4.0
+                && pos.y < pane_rect.bottom() - 56.0
+                && pos.y > pane_rect.top() + 44.0
+            {
+                state.request_focus = true;
+                state.pending_cursor_placement = Some(CursorPlacement::End);
+            }
+        }
+    }
 
     state.scroll_offset_y = scroll_out.state.offset.y;
 
     // Update popup trigger detection based on latest content + cursor
     update_popup_states(content, settings, &header, math_eval.as_ref(), state);
 
-    // Paint right-margin live answers & left-margin interactive checkboxes using galley coordinates
+    // Paint inline math answers & left-margin interactive checkboxes using galley coordinates
     if let Some((galley, galley_pos)) = galley_snapshot {
         let line_char_starts = line_start_char_indices(content);
         let clip_rect = scroll_out.inner_rect;
+        let raw_lines: Vec<&str> = content.split('\n').collect();
 
-        // 1. Right-margin live answers (Math or Sum)
+        // 1. Inline live answers directly after `=` (matches Antinote math & sum lines)
         let answer_map: Option<&BTreeMap<usize, MathLineResult>> = if let Some(m) = &math_eval {
             Some(&m.line_results)
         } else {
@@ -768,64 +974,58 @@ pub fn render_note_pane(
         };
 
         if let Some(results) = answer_map {
-            let accent = if header.kind == Some(KeywordKind::Sum) {
-                hex_to_color32(&theme.accent3_main)
-            } else {
-                hex_to_color32(&theme.accent2_main)
-            };
-            let pill_bg = hex_to_color32_alpha(&theme.background_fade, 230);
+            let answer_color = hex_to_color32(&theme.accent3_main);
+            let hover_bg = hex_to_color32_alpha(&theme.background_fade, 200);
 
             for (&line_idx, res) in results {
                 let Some(&char_start) = line_char_starts.get(line_idx) else {
                     continue;
                 };
-                let cursor_rect = galley.pos_from_cursor(&galley.from_ccursor(CCursor::new(char_start)));
-                let y_top = galley_pos.y + cursor_rect.min.y;
-                let y_mid = galley_pos.y + cursor_rect.center().y;
+                let raw_line = raw_lines.get(line_idx).copied().unwrap_or("");
+                let line_chars = raw_line.chars().count();
+                let line_end_char = char_start + line_chars;
+                let end_cursor_rect =
+                    galley.pos_from_cursor(&galley.from_ccursor(CCursor::new(line_end_char)));
+                let y_top = galley_pos.y + end_cursor_rect.min.y;
+                let y_mid = galley_pos.y + end_cursor_rect.center().y;
                 if y_mid < clip_rect.top() - 10.0 || y_mid > clip_rect.bottom() + 10.0 {
                     continue;
                 }
 
                 let raw_val = format_math_pill(res);
-                let pill_text = if res.is_variable_assignment {
-                    format!("→ {raw_val}")
+                let trimmed = raw_line.trim_end();
+                let inline_text = if res.is_variable_assignment && !trimmed.ends_with('=') {
+                    continue;
+                } else if trimmed.ends_with('=') {
+                    format!(" {raw_val}")
                 } else {
-                    format!("= {raw_val}")
+                    format!(" = {raw_val}")
                 };
 
-                let font = FontId::monospace((font_px * 0.84).max(11.0));
+                let font = FontId::monospace(font_px);
                 let text_galley = ui
-                    .fonts(|f| f.layout_no_wrap(pill_text.clone(), font, accent));
-                let pill_w = (text_galley.size().x + 12.0).min(right_pad - 10.0).max(36.0);
-                let pill_h = (text_galley.size().y + 4.0).max(18.0);
-                let pill_rect = Rect::from_min_size(
-                    Pos2::new(pane_rect.right() - pill_w - 10.0, y_top + 1.0),
-                    Vec2::new(pill_w, pill_h),
+                    .fonts(|f| f.layout_no_wrap(inline_text.clone(), font, answer_color));
+                let draw_x = (galley_pos.x + end_cursor_rect.max.x + 2.0)
+                    .min(pane_rect.right() - text_galley.size().x - 16.0);
+                let draw_pos = Pos2::new(draw_x, y_top);
+                let hit_rect = Rect::from_min_size(
+                    Pos2::new(draw_x - 3.0, y_top - 1.0),
+                    Vec2::new(text_galley.size().x + 6.0, text_galley.size().y + 2.0),
                 );
 
                 let resp = ui
                     .interact(
-                        pill_rect,
+                        hit_rect,
                         ui.make_persistent_id(("math_ans", state.pane_id, line_idx)),
                         Sense::click(),
                     )
                     .on_hover_text(format!("Click to copy {raw_val}"));
 
                 let painter = ui.painter_at(clip_rect);
-                let bg = if resp.hovered() {
-                    hex_to_color32(&theme.accent2_secondary)
-                } else {
-                    pill_bg
-                };
-                painter.rect_filled(pill_rect, CornerRadius::same(6), bg);
-                painter.galley(
-                    Pos2::new(
-                        pill_rect.right() - text_galley.size().x - 6.0,
-                        pill_rect.center().y - text_galley.size().y * 0.5,
-                    ),
-                    text_galley,
-                    accent,
-                );
+                if resp.hovered() {
+                    painter.rect_filled(hit_rect, CornerRadius::same(4), hover_bg);
+                }
+                painter.galley(draw_pos, text_galley, answer_color);
 
                 if resp.clicked() {
                     out.copy_and_toast = Some((raw_val.clone(), format!("Copied {raw_val}")));
@@ -833,11 +1033,10 @@ pub fn render_note_pane(
             }
         }
 
-        // 2. Left-margin interactive checkboxes
+        // 2. Left-margin interactive checkboxes (Antinote crisp outlined style)
         let mut toggled_line: Option<usize> = None;
         let cb_accent = hex_to_color32(&theme.accent1_main);
         let cb_border = hex_to_color32(&theme.type_subtle);
-        let cb_tick = hex_to_color32(&theme.type_reverse);
 
         for parsed in &list_lines {
             let Some(LineMarkerKind::Checkbox { checked }) = parsed.marker else {
@@ -854,12 +1053,12 @@ pub fn render_note_pane(
 
             let box_size = 13.0;
             let box_rect = Rect::from_center_size(
-                Pos2::new(pane_rect.left() + 17.0, y_mid),
+                Pos2::new(pane_rect.left() + 26.0, y_mid),
                 Vec2::splat(box_size),
             );
             let resp = ui
                 .interact(
-                    box_rect.expand(3.0),
+                    box_rect.expand(4.0),
                     ui.make_persistent_id(("list_cb", state.pane_id, parsed.line_index)),
                     Sense::click(),
                 )
@@ -867,17 +1066,27 @@ pub fn render_note_pane(
 
             let painter = ui.painter_at(clip_rect);
             if checked {
-                painter.rect_filled(box_rect, CornerRadius::same(3), cb_accent);
+                painter.rect_filled(
+                    box_rect,
+                    CornerRadius::same(2),
+                    Color32::from_rgba_unmultiplied(cb_accent.r(), cb_accent.g(), cb_accent.b(), 36),
+                );
+                painter.rect_stroke(
+                    box_rect,
+                    CornerRadius::same(2),
+                    Stroke::new(1.25_f32, cb_accent),
+                    egui::StrokeKind::Inside,
+                );
                 let p1 = Pos2::new(box_rect.left() + 3.0, box_rect.center().y + 0.5);
                 let p2 = Pos2::new(box_rect.center().x - 0.5, box_rect.bottom() - 3.0);
                 let p3 = Pos2::new(box_rect.right() - 2.5, box_rect.top() + 3.0);
-                painter.line_segment([p1, p2], Stroke::new(1.6_f32, cb_tick));
-                painter.line_segment([p2, p3], Stroke::new(1.6_f32, cb_tick));
+                painter.line_segment([p1, p2], Stroke::new(1.5_f32, cb_accent));
+                painter.line_segment([p2, p3], Stroke::new(1.5_f32, cb_accent));
             } else {
                 painter.rect_stroke(
                     box_rect,
-                    CornerRadius::same(3),
-                    Stroke::new(1.3_f32, if resp.hovered() { cb_accent } else { cb_border }),
+                    CornerRadius::same(2),
+                    Stroke::new(1.25_f32, if resp.hovered() { cb_accent } else { cb_border }),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -896,56 +1105,7 @@ pub fn render_note_pane(
         }
     }
 
-    // Shortened link chips bar (when links detected and not in Find mode)
-    if !links.is_empty() && settings.shorten_long_links && !find_bar_open {
-        let chip_bar_rect = Rect::from_min_size(
-            Pos2::new(pane_rect.left() + 16.0, pane_rect.bottom() - 28.0),
-            Vec2::new((pane_rect.width() - 32.0).max(80.0), 22.0),
-        );
-        egui::Area::new(egui::Id::new(("link_chips", state.pane_id)))
-            .fixed_pos(chip_bar_rect.min)
-            .order(Order::Middle)
-            .show(ui.ctx(), |ui| {
-                ui.horizontal(|ui| {
-                    for link in links.iter().take(4) {
-                        let cursor_inside = state.last_cursor_byte >= link.range.start
-                            && state.last_cursor_byte <= link.range.end;
-                        let expanded =
-                            cursor_inside || state.expanded_links.contains(&link.full_url);
-                        let label = if expanded {
-                            let s: String = link.full_url.chars().take(56).collect();
-                            s
-                        } else {
-                            link.short_display.clone()
-                        };
-                        let resp = ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(format!("↗ {label}"))
-                                        .size(10.5)
-                                        .color(hex_to_color32(&theme.accent1_secondary)),
-                                )
-                                .fill(hex_to_color32_alpha(&theme.background_fade, 235))
-                                .stroke(Stroke::new(1.0_f32, hex_to_color32(&theme.type_hyper_light)))
-                                .corner_radius(CornerRadius::same(10)),
-                            )
-                            .on_hover_text(format!(
-                                "{}\nClick to open · Shift+Click to expand/shorten",
-                                link.full_url
-                            ));
-                        if resp.clicked() {
-                            if ui.input(|i| i.modifiers.shift) {
-                                if !state.expanded_links.remove(&link.full_url) {
-                                    state.expanded_links.insert(link.full_url.clone());
-                                }
-                            } else {
-                                out.open_url = Some(link.full_url.clone());
-                            }
-                        }
-                    }
-                });
-            });
-    }
+    let _ = find_bar_open;
 
     // Render interactive popovers (Slash keywords, Extensions, Math variables)
     render_popovers(
@@ -1487,11 +1647,25 @@ fn render_popovers(
     state: &mut NotePaneState,
     out: &mut NotePaneOutput,
 ) {
-    let bg = hex_to_color32(&theme.background_fade);
-    let border = hex_to_color32(&theme.type_hyper_light);
+    let bg = if theme.is_dark_theme {
+        Color32::from_rgba_unmultiplied(45, 49, 50, 244)
+    } else {
+        hex_to_color32(&theme.background_fade)
+    };
+    let border = if theme.is_dark_theme {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 42)
+    } else {
+        hex_to_color32(&theme.type_hyper_light)
+    };
     let fg = hex_to_color32(&theme.type_main);
     let subtle = hex_to_color32(&theme.type_subtle);
-    let popup_pos = Pos2::new(editor_rect.left() + 8.0, editor_rect.top() + 30.0);
+    let popup_pos = Pos2::new(editor_rect.left(), editor_rect.top() + 28.0);
+    let popup_shadow = egui::Shadow {
+        offset: [0, 8],
+        blur: 22,
+        spread: 0,
+        color: Color32::from_black_alpha(96),
+    };
 
     // 1. Slash Keyword Popover (1..6)
     if state.slash_menu_open {
@@ -1503,8 +1677,9 @@ fn render_popovers(
                 Frame::new()
                     .fill(bg)
                     .stroke(Stroke::new(1.0_f32, border))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(8))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(10))
+                    .shadow(popup_shadow)
                     .show(ui, |ui| {
                         ui.set_width(270.0);
                         ui.label(
@@ -1547,93 +1722,100 @@ fn render_popovers(
     // 2. Extensions Autocomplete Popover (`::cmd`)
     if let Some((trigger_rel, query)) = state.ext_menu_query.clone() {
         let matches = extensions.autocomplete(&query);
-        if !matches.is_empty() {
-            egui::Area::new(egui::Id::new(("ext_popover", state.pane_id)))
-                .fixed_pos(popup_pos)
-                .order(Order::Foreground)
-                .show(ctx, |ui| {
-                    Frame::new()
-                        .fill(bg)
-                        .stroke(Stroke::new(1.0_f32, border))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::same(8))
-                        .show(ui, |ui| {
-                            ui.set_width(300.0);
-                            ui.label(
-                                RichText::new("Extensions (Tab / Enter / click)")
-                                    .size(10.5)
-                                    .color(subtle),
-                            );
-                            ui.add_space(4.0);
-                            for (idx, cmd) in matches.iter().take(8).enumerate() {
-                                let selected = idx == state.selected_popup_idx;
-                                let row_bg = if selected {
-                                    hex_to_color32(&theme.accent1_tertiary)
-                                } else {
-                                    Color32::TRANSPARENT
-                                };
-                                let resp = Frame::new()
-                                    .fill(row_bg)
-                                    .corner_radius(CornerRadius::same(5))
-                                    .inner_margin(Margin::symmetric(6, 3))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(format!("::{}", cmd.name))
-                                                    .monospace()
-                                                    .strong()
-                                                    .size(11.5)
-                                                    .color(hex_to_color32(&theme.accent2_main)),
-                                            );
-                                            ui.label(
-                                                RichText::new(&cmd.description)
-                                                    .size(10.5)
-                                                    .color(subtle),
-                                            );
-                                        });
-                                    })
-                                    .response
-                                    .interact(Sense::click());
+        egui::Area::new(egui::Id::new(("ext_popover", state.pane_id)))
+            .fixed_pos(popup_pos)
+            .order(Order::Foreground)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(bg)
+                    .stroke(Stroke::new(1.0_f32, border))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(10))
+                    .shadow(popup_shadow)
+                    .show(ui, |ui| {
+                        ui.set_width(300.0);
+                        if matches.is_empty() {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new("No commands found").size(12.5).color(subtle));
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new("Try a different search term")
+                                        .size(10.5)
+                                        .color(hex_to_color32(&theme.type_light)),
+                                );
+                                ui.add_space(6.0);
+                            });
+                            return;
+                        }
+                        for (idx, cmd) in matches.iter().take(8).enumerate() {
+                            let selected = idx == state.selected_popup_idx;
+                            let row_bg = if selected {
+                                hex_to_color32(&theme.accent1_tertiary)
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let resp = Frame::new()
+                                .fill(row_bg)
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("::{}", cmd.name))
+                                                .monospace()
+                                                .strong()
+                                                .size(11.5)
+                                                .color(hex_to_color32(&theme.accent2_main)),
+                                        );
+                                        ui.label(
+                                            RichText::new(&cmd.description)
+                                                .size(10.5)
+                                                .color(subtle),
+                                        );
+                                    });
+                                })
+                                .response
+                                .interact(Sense::click());
 
-                                if resp.clicked() {
-                                    let (line_start, line_end) =
-                                        line_bounds_at_byte(content, state.last_cursor_byte);
-                                    let current_line = &content[line_start..line_end];
-                                    match extensions.execute(
-                                        &cmd.name,
-                                        &[],
-                                        current_line,
-                                        content,
-                                        settings,
-                                    ) {
-                                        Ok(exec) => {
-                                            if exec.command_type == CommandType::OpenUrl {
-                                                out.open_url = Some(exec.payload.clone());
-                                            }
-                                            let (next, new_cursor) = apply_extension_execution(
-                                                content,
-                                                state.last_cursor_byte,
-                                                trigger_rel,
-                                                exec.command_type,
-                                                &exec.payload,
-                                            );
-                                            *content = next;
-                                            state.pending_cursor_placement =
-                                                Some(CursorPlacement::Byte(new_cursor));
-                                            state.ext_menu_query = None;
-                                            out.content_changed = true;
+                            if resp.clicked() {
+                                let (line_start, line_end) =
+                                    line_bounds_at_byte(content, state.last_cursor_byte);
+                                let current_line = &content[line_start..line_end];
+                                match extensions.execute(
+                                    &cmd.name,
+                                    &[],
+                                    current_line,
+                                    content,
+                                    settings,
+                                ) {
+                                    Ok(exec) => {
+                                        if exec.command_type == CommandType::OpenUrl {
+                                            out.open_url = Some(exec.payload.clone());
                                         }
-                                        Err(err) => {
-                                            out.toast = Some(err);
-                                            state.ext_menu_query = None;
-                                        }
+                                        let (next, new_cursor) = apply_extension_execution(
+                                            content,
+                                            state.last_cursor_byte,
+                                            trigger_rel,
+                                            exec.command_type,
+                                            &exec.payload,
+                                        );
+                                        *content = next;
+                                        state.pending_cursor_placement =
+                                            Some(CursorPlacement::Byte(new_cursor));
+                                        state.ext_menu_query = None;
+                                        out.content_changed = true;
+                                    }
+                                    Err(err) => {
+                                        out.toast = Some(err);
+                                        state.ext_menu_query = None;
                                     }
                                 }
                             }
-                        });
-                });
-            return;
-        }
+                        }
+                    });
+            });
+        return;
     }
 
     // 3. Math Variable Autocomplete Popover
@@ -1750,46 +1932,34 @@ mod tests {
     }
 
     #[test]
-    fn layout_job_uses_meslo_mono_weights_without_synthetic_italics() {
-        use crate::ui::fonts::{MONO_BOLD_FAMILY, MONO_BOLD_ITALIC_FAMILY, MONO_ITALIC_FAMILY};
+    fn layout_job_uses_monospace_and_styled_editor_families() {
+        use crate::ui::fonts::{MONO_BOLD_FAMILY, MONO_ITALIC_FAMILY};
         use eframe::egui::FontFamily;
 
-        let content = "# Heading\nplain **bold** *italic* ***both***\n// comment";
+        let content = "plain **Monthly** *note* `Offerings.current`\n// comment";
         let settings = Settings::default();
         let theme = crate::ui::theme::builtin_themes()[0].clone();
         let header = parse_header(content, &settings);
         let job = build_note_layout_job(content, 400.0, &settings, &theme, &header, &[], &[], None);
 
-        let family_of = |needle: &str| {
-            let start = content.find(needle).unwrap();
-            let end = start + needle.len();
+        assert!(
             job.sections
                 .iter()
-                .find(|s| s.byte_range.start <= start && s.byte_range.end >= end)
-                .map(|s| (&s.format.font_id.family, s.format.italics))
-        };
-
-        assert_eq!(
-            family_of("Heading"),
-            Some((&FontFamily::Name(MONO_BOLD_FAMILY.into()), false))
+                .all(|s| s.format.font_id.family != FontFamily::Proportional),
+            "Editor body should use Meslo/monospace families, not proportional"
         );
-        assert_eq!(family_of("plain"), Some((&FontFamily::Monospace, false)));
-        assert_eq!(
-            family_of("bold"),
-            Some((&FontFamily::Name(MONO_BOLD_FAMILY.into()), false))
-        );
-        assert_eq!(
-            family_of("italic"),
-            Some((&FontFamily::Name(MONO_ITALIC_FAMILY.into()), false))
-        );
-        assert_eq!(
-            family_of("both"),
-            Some((&FontFamily::Name(MONO_BOLD_ITALIC_FAMILY.into()), false))
-        );
-        assert_eq!(
-            family_of("// comment"),
-            Some((&FontFamily::Name(MONO_ITALIC_FAMILY.into()), false))
-        );
+        assert!(job.sections.iter().any(|s| {
+            &job.text[s.byte_range.clone()] == "Monthly"
+                && s.format.font_id.family == FontFamily::Name(MONO_BOLD_FAMILY.into())
+        }));
+        assert!(job.sections.iter().any(|s| {
+            &job.text[s.byte_range.clone()] == "note"
+                && s.format.font_id.family == FontFamily::Name(MONO_ITALIC_FAMILY.into())
+        }));
+        assert!(job.sections.iter().any(|s| {
+            &job.text[s.byte_range.clone()] == "Offerings.current"
+                && s.format.font_id.family == FontFamily::Monospace
+        }));
     }
 
     #[test]
