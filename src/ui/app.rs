@@ -4,20 +4,22 @@ use std::process::Command;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Duration as ChronoDuration, Local, Utc};
-use eframe::egui::{
-    self, Align, Color32, CornerRadius, Frame, Key, Layout, Margin, RichText, Stroke, Vec2,
-    ViewportCommand, WindowLevel,
+use chrono::{DateTime, Local, Utc};
+use rune::tok::motion;
+use rune::{
+    col, el, row, text, Color, Cursor, Cx, El, Key, KeyEvent, Tx, WheelHandler, WindowHandle,
 };
 
 use crate::domain::{
-    ExportDestination, KeywordKind, Note, NoteId, NoteSpace, Settings, SlotIndex, VoidNote,
+    ColorMode, ExportDestination, KeywordKind, Note, NoteId, NoteSpace, Settings, SlotIndex,
+    VoidNote,
 };
 use crate::engine::autopaste::AutoPasteState;
 use crate::engine::find::{replace_all, replace_one};
 use crate::engine::keyword::parse_header;
+use crate::engine::math::{evaluate_math_note_with_start, MathContext};
 use crate::engine::timer::{TimerCommand, TimerState, TimerStatus};
-use crate::extensions::ExtensionRegistry;
+use crate::extensions::{CommandType, ExtensionRegistry};
 use crate::integrations::{
     build_bear_url, build_custom_url, build_obsidian_url, execute_url_action, export_all_to_zip,
     export_to_markdown, export_to_pdf, export_to_txt, fetch_daily_rates, is_supported_image_path,
@@ -27,21 +29,22 @@ use crate::storage::{
     create_backup, list_backups, restore_backup, should_auto_backup, NoteStore,
 };
 use crate::ui::editor::{
-    render_note_pane, CursorPlacement, NotePaneOutput, NotePaneState,
+    apply_extension_result, apply_list_check_trigger, apply_slash_keyword_result,
+    line_bounds_at_byte, start_timer_from_cmd, sync_editor_blocks, update_popup_states,
+    view_note_pane, CursorPlacement, NotePaneState, PRIMARY_EDITOR_KEY, SECONDARY_EDITOR_KEY,
 };
-use crate::ui::find_bar::{render_find_bar, FindBarAction, FindBarState};
-use crate::ui::paper::paint_hairline;
-use crate::ui::search_pane::{render_search_pane, SearchPaneAction, SearchPaneState};
-use crate::ui::settings_ui::{
-    render_settings_window, SettingsAction, SettingsRenderCtx, SettingsUiState,
+use crate::ui::find_bar::{view_find_bar, FindBarState, FIND_INPUT_KEY};
+use crate::ui::fonts::ui_text_style;
+use crate::ui::search_pane::{
+    handle_search_pane_key, view_search_pane, SearchPaneState, SEARCH_INPUT_KEY,
 };
-use crate::ui::slot_bar::{render_slot_bar, SlotBarState};
-use crate::ui::theme::{hex_to_color32, hex_to_color32_alpha, ThemePalette, ThemeRegistry};
+use crate::ui::settings_ui::{view_settings_modal, SettingsUiState};
+use crate::ui::slot_bar::{view_slot_bar, SlotBarState};
+use crate::ui::theme::{hex_to_color, hex_to_color_alpha, ThemePalette, ThemeRegistry};
 use crate::ui::timer_view::{
-    fire_timer_alert, render_fullscreen_timer, render_timer_pill, TimerUiState,
+    fire_timer_alert, view_fullscreen_timer, view_timer_pill, TimerUiState,
 };
-use crate::ui::void_modal::{render_void_modal, VoidModalAction, VoidModalState};
-use crate::ui::{pointer_pressed_outside, OverlayDismissCtx};
+use crate::ui::void_modal::{view_void_modal, VoidModalState};
 
 pub struct IpcRequest {
     pub action: UrlAction,
@@ -55,17 +58,6 @@ pub struct AppLaunchConfig {
     pub debug: bool,
     pub exit_after_ms: Option<u64>,
     pub ipc_rx: Option<Receiver<IpcRequest>>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub enum ActiveOverlay {
-    #[default]
-    None,
-    Export,
-    Search,
-    Void,
-    Settings,
-    ConfirmDelete(NoteId),
 }
 
 pub struct RustNotesApp {
@@ -84,7 +76,6 @@ pub struct RustNotesApp {
     pub primary_pane: NotePaneState,
     pub secondary_pane: NotePaneState,
     pub active_pane_is_secondary: bool,
-    pub awaiting_arrow_entry: bool,
 
     pub search_pane: SearchPaneState,
     pub find_bar: FindBarState,
@@ -94,26 +85,27 @@ pub struct RustNotesApp {
     last_autopaste_poll_secs: f64,
 
     pub void_modal: VoidModalState,
-    void_notes_cache: Vec<VoidNote>,
+    pub void_notes_cache: Vec<VoidNote>,
     pub settings_ui: SettingsUiState,
     pub slot_bar: SlotBarState,
 
     pub currency_rates: BTreeMap<String, f64>,
     pub currency_updated_at: Option<DateTime<Utc>>,
 
-    toast: Option<(String, f64)>,
-    pub active_overlay: ActiveOverlay,
-    overlay_opened_this_frame: bool,
-    top_chrome_alpha: f32,
-    bottom_chrome_alpha: f32,
-    window_visible: bool,
-    was_focused: bool,
+    pub toast: Option<(String, f64)>,
+    pub confirm_delete_id: Option<NoteId>,
+    pub top_chrome_hovered: bool,
+    pub bottom_chrome_hovered: bool,
+    pub export_menu_open: bool,
+    pub window_visible: bool,
     pub focus_lost_at: Option<DateTime<Utc>>,
+    pub window_handle: Option<WindowHandle>,
+
     swipe_accum_x: f32,
     last_swipe_secs: f64,
     last_backup_check_secs: f64,
     last_backup_at: Option<DateTime<Utc>>,
-    applied_theme_key: Option<(String, bool, u8)>,
+    last_clock_secs: f64,
 
     ipc_rx: Option<Receiver<IpcRequest>>,
     exit_after_ms: Option<u64>,
@@ -139,7 +131,6 @@ impl RustNotesApp {
             settings.pinned = false;
         }
 
-        // Run startup retention & void auto-empty policies
         let now = Utc::now();
         if let Some(cutoff) = settings.auto_delete_unmodified.cutoff(now) {
             let _ = store.expire_unmodified_before(cutoff);
@@ -185,7 +176,7 @@ impl RustNotesApp {
         let extensions = ExtensionRegistry::new(Some(ext_dir));
 
         let initial_theme = themes.resolve(&settings.light_theme).clone();
-        let mut settings_ui = SettingsUiState::new(initial_theme);
+        let mut settings_ui = SettingsUiState::new(initial_theme, &settings);
         settings_ui.backups = list_backups(&config.data_dir.join("backups")).unwrap_or_default();
         let last_backup_at = settings_ui.backups.first().map(|b| b.modified);
 
@@ -193,7 +184,7 @@ impl RustNotesApp {
         let mut primary_pane = NotePaneState::new("primary");
         primary_pane.request_focus = true;
 
-        let app = Self {
+        let mut app = Self {
             store,
             data_dir: config.data_dir,
             settings,
@@ -207,7 +198,6 @@ impl RustNotesApp {
             primary_pane,
             secondary_pane: NotePaneState::new("secondary"),
             active_pane_is_secondary: false,
-            awaiting_arrow_entry: false,
             search_pane: SearchPaneState::default(),
             find_bar: FindBarState::default(),
             timer: TimerState::default(),
@@ -221,25 +211,55 @@ impl RustNotesApp {
             currency_rates,
             currency_updated_at,
             toast: None,
-            active_overlay: ActiveOverlay::None,
-            overlay_opened_this_frame: false,
-            top_chrome_alpha: 0.0,
-            bottom_chrome_alpha: 0.0,
+            confirm_delete_id: None,
+            top_chrome_hovered: false,
+            bottom_chrome_hovered: false,
+            export_menu_open: false,
             window_visible: true,
-            was_focused: true,
             focus_lost_at: None,
+            window_handle: None,
             swipe_accum_x: 0.0,
-            last_swipe_secs: 0.0,
+            last_swipe_secs: -10.0,
             last_backup_check_secs: 0.0,
             last_backup_at,
-            applied_theme_key: None,
+            last_clock_secs: 0.0,
             ipc_rx: config.ipc_rx,
             exit_after_ms: config.exit_after_ms,
             started_at: Instant::now(),
             debug_log: config.debug,
         };
-
+        app.sync_panes_to_notes();
         Ok(app)
+    }
+
+    pub fn sync_panes_to_notes(&mut self) {
+        if self.settings.split_screen {
+            let eph_id = self.current_ephemeral().id.clone();
+            let eph_content = self.current_ephemeral().content.clone();
+            let slot_id = self.current_slotted().id.clone();
+            let slot_content = self.current_slotted().content.clone();
+            self.primary_pane.bind_note(&eph_id, &eph_content, &self.settings);
+            self.secondary_pane
+                .bind_note(&slot_id, &slot_content, &self.settings);
+        } else {
+            let (id, content) = if self.viewing_slotted {
+                let n = self.current_slotted();
+                (n.id.clone(), n.content.clone())
+            } else {
+                let n = self.current_ephemeral();
+                (n.id.clone(), n.content.clone())
+            };
+            self.primary_pane.bind_note(&id, &content, &self.settings);
+        }
+    }
+
+    pub fn save_settings(&mut self) {
+        if let Err(err) = self.store.save_settings(&self.settings) {
+            if self.debug_log {
+                eprintln!("[rustnotes] save_settings error: {err}");
+            }
+        }
+        self.sync_panes_to_notes();
     }
 
     pub fn reload_notes(&mut self) {
@@ -254,10 +274,13 @@ impl RustNotesApp {
                 self.ephemeral_idx = self.ephemeral.len().saturating_sub(1);
             }
         }
-        if let Ok(slot) = self.store.list_slotted() {
-            self.slotted = slot;
+        if let Ok(sl) = self.store.list_slotted() {
+            self.slotted = sl;
         }
-        self.void_notes_cache = self.store.list_void().unwrap_or_default();
+        if let Ok(v) = self.store.list_void() {
+            self.void_notes_cache = v;
+        }
+        self.sync_panes_to_notes();
     }
 
     pub fn current_ephemeral(&self) -> &Note {
@@ -265,11 +288,39 @@ impl RustNotesApp {
     }
 
     pub fn current_slotted(&self) -> &Note {
-        let idx = (self.active_slot.get() as usize).min(self.slotted.len().saturating_sub(1));
-        &self.slotted[idx]
+        let idx = self.active_slot.get() as usize;
+        &self.slotted[idx.min(self.slotted.len().saturating_sub(1))]
     }
 
-    fn current_focused_note(&self) -> &Note {
+    pub fn pane_note_id(&self, is_secondary: bool) -> NoteId {
+        if self.settings.split_screen {
+            if is_secondary {
+                self.current_slotted().id.clone()
+            } else {
+                self.current_ephemeral().id.clone()
+            }
+        } else if self.viewing_slotted {
+            self.current_slotted().id.clone()
+        } else {
+            self.current_ephemeral().id.clone()
+        }
+    }
+
+    pub fn pane_note_content(&self, is_secondary: bool) -> &str {
+        if self.settings.split_screen {
+            if is_secondary {
+                &self.current_slotted().content
+            } else {
+                &self.current_ephemeral().content
+            }
+        } else if self.viewing_slotted {
+            &self.current_slotted().content
+        } else {
+            &self.current_ephemeral().content
+        }
+    }
+
+    pub fn current_focused_note(&self) -> &Note {
         if self.settings.split_screen {
             if self.active_pane_is_secondary {
                 self.current_slotted()
@@ -283,18 +334,17 @@ impl RustNotesApp {
         }
     }
 
-    fn current_focused_note_mut(&mut self) -> &mut Note {
+    pub fn current_focused_note_mut(&mut self) -> &mut Note {
         if self.settings.split_screen {
             if self.active_pane_is_secondary {
-                let idx =
-                    (self.active_slot.get() as usize).min(self.slotted.len().saturating_sub(1));
+                let idx = self.active_slot.get() as usize;
                 &mut self.slotted[idx]
             } else {
                 let idx = self.ephemeral_idx.min(self.ephemeral.len() - 1);
                 &mut self.ephemeral[idx]
             }
         } else if self.viewing_slotted {
-            let idx = (self.active_slot.get() as usize).min(self.slotted.len().saturating_sub(1));
+            let idx = self.active_slot.get() as usize;
             &mut self.slotted[idx]
         } else {
             let idx = self.ephemeral_idx.min(self.ephemeral.len() - 1);
@@ -302,65 +352,250 @@ impl RustNotesApp {
         }
     }
 
-    fn persist_note_by_id(&self, id: &NoteId, content: &str) {
+    pub fn persist_note_by_id(&mut self, id: &NoteId, content: &str) {
+        if let Some(n) = self.ephemeral.iter_mut().find(|n| &n.id == id) {
+            n.content = content.to_owned();
+            n.updated_at = Utc::now();
+        } else if let Some(n) = self.slotted.iter_mut().find(|n| &n.id == id) {
+            n.content = content.to_owned();
+            n.updated_at = Utc::now();
+        }
         let _ = self.store.update_note_content(id, content);
     }
 
-    fn save_settings(&self) {
-        let _ = self.store.save_settings(&self.settings);
-    }
-
-    fn show_toast(&mut self, msg: impl Into<String>, now_secs: f64) {
+    pub fn show_toast(&mut self, msg: impl Into<String>, now_secs: f64) {
         self.toast = Some((msg.into(), now_secs));
     }
 
-    pub fn open_overlay(&mut self, overlay: ActiveOverlay) {
-        self.search_pane.clear_transient();
-        self.void_modal.confirm_empty = false;
-        match &overlay {
-            ActiveOverlay::None => {
-                self.close_overlay();
-                return;
-            }
-            ActiveOverlay::Void => {
-                self.void_notes_cache = self.store.list_void().unwrap_or_default();
-            }
-            ActiveOverlay::Settings => {
-                self.settings_ui.backups =
-                    list_backups(&self.data_dir.join("backups")).unwrap_or_default();
-            }
-            ActiveOverlay::Search => {
-                self.search_pane.prepare_open(self.viewing_slotted);
-            }
-            ActiveOverlay::Export | ActiveOverlay::ConfirmDelete(_) => {}
-        }
-        self.active_overlay = overlay;
-        self.overlay_opened_this_frame = true;
-    }
-
-    pub fn toggle_overlay(&mut self, overlay: ActiveOverlay) {
-        if self.active_overlay == overlay {
-            self.close_overlay();
+    pub fn focus_active_editor(&mut self, tx: &mut Tx) {
+        let key = if self.settings.split_screen && self.active_pane_is_secondary {
+            SECONDARY_EDITOR_KEY
         } else {
-            self.open_overlay(overlay);
+            PRIMARY_EDITOR_KEY
+        };
+        tx.focus(key, false);
+    }
+
+    pub fn apply_pane_content_edit(&mut self, is_secondary: bool, content: String, cursor_byte: usize) {
+        let note_id = self.pane_note_id(is_secondary);
+        self.persist_note_by_id(&note_id, &content);
+        let pane = if is_secondary {
+            &mut self.secondary_pane
+        } else {
+            &mut self.primary_pane
+        };
+        pane.edit.replace_text_recorded(&content);
+        let clamped = crate::ui::editor::clamp_char_boundary(&pane.edit.text, cursor_byte);
+        pane.edit.set_caret(clamped);
+        sync_editor_blocks(&mut pane.edit, &self.settings);
+        pane.sync_cursor_tracking();
+        self.refresh_pane_popovers(is_secondary);
+        if self.find_bar.open {
+            self.recompute_find_matches();
         }
     }
 
-    pub fn close_overlay(&mut self) {
-        self.active_overlay = ActiveOverlay::None;
-        self.overlay_opened_this_frame = false;
-        self.void_modal.confirm_empty = false;
-        self.search_pane.clear_transient();
+    pub fn on_pane_text_changed(&mut self, is_secondary: bool, _tx: &mut Tx) {
+        self.active_pane_is_secondary = is_secondary;
+        let (mut text, mut cursor) = {
+            let pane = if is_secondary {
+                &mut self.secondary_pane
+            } else {
+                &mut self.primary_pane
+            };
+            pane.sync_cursor_tracking();
+            (pane.edit.text.clone(), pane.last_cursor_byte)
+        };
+
+        // Check `/x` trigger in list mode
+        if let Some((updated, next_cur)) = apply_list_check_trigger(&text, cursor, &self.settings) {
+            text = updated;
+            cursor = next_cur;
+            let pane = if is_secondary {
+                &mut self.secondary_pane
+            } else {
+                &mut self.primary_pane
+            };
+            pane.edit.amend_text(&text);
+            pane.edit.set_caret(cursor);
+        }
+
+        let note_id = self.pane_note_id(is_secondary);
+        self.persist_note_by_id(&note_id, &text);
+        let pane = if is_secondary {
+            &mut self.secondary_pane
+        } else {
+            &mut self.primary_pane
+        };
+        sync_editor_blocks(&mut pane.edit, &self.settings);
+        pane.sync_cursor_tracking();
+        self.refresh_pane_popovers(is_secondary);
+        if self.find_bar.open {
+            self.recompute_find_matches();
+        }
     }
 
-    fn is_modal_open(&self) -> bool {
-        matches!(
-            self.active_overlay,
-            ActiveOverlay::Search
-                | ActiveOverlay::Settings
-                | ActiveOverlay::Void
-                | ActiveOverlay::ConfirmDelete(_)
-        )
+    pub fn on_pane_selection_changed(&mut self, is_secondary: bool) {
+        self.active_pane_is_secondary = is_secondary;
+        let pane = if is_secondary {
+            &mut self.secondary_pane
+        } else {
+            &mut self.primary_pane
+        };
+        pane.sync_cursor_tracking();
+        self.refresh_pane_popovers(is_secondary);
+    }
+
+    fn refresh_pane_popovers(&mut self, is_secondary: bool) {
+        let content = self.pane_note_content(is_secondary).to_owned();
+        let header = parse_header(&content, &self.settings);
+        let math_eval = if header.kind == Some(KeywordKind::Math) {
+            let ctx = MathContext::from_settings(&self.settings, &self.currency_rates);
+            Some(evaluate_math_note_with_start(
+                &content,
+                header.body_start_line,
+                &ctx,
+            ))
+        } else {
+            None
+        };
+        let pane = if is_secondary {
+            &mut self.secondary_pane
+        } else {
+            &mut self.primary_pane
+        };
+        update_popup_states(&content, &self.settings, &header, math_eval.as_ref(), pane);
+    }
+
+    pub fn toggle_checkbox_in_pane(&mut self, is_secondary: bool, line_idx: usize, _tx: &mut Tx) {
+        let content = self.pane_note_content(is_secondary).to_owned();
+        let header = parse_header(&content, &self.settings);
+        let is_list_note = header.kind == Some(KeywordKind::List);
+        let next = crate::engine::checklist::toggle_check_line(
+            &content,
+            line_idx,
+            is_list_note,
+            &self.settings,
+        );
+        if next != content {
+            let cur = if is_secondary {
+                self.secondary_pane.last_cursor_byte
+            } else {
+                self.primary_pane.last_cursor_byte
+            };
+            self.apply_pane_content_edit(is_secondary, next, cur);
+        }
+    }
+
+    pub fn apply_slash_keyword_in_pane(
+        &mut self,
+        is_secondary: bool,
+        kind: KeywordKind,
+        _tx: &mut Tx,
+    ) {
+        let content = self.pane_note_content(is_secondary).to_owned();
+        let (next, cur) = apply_slash_keyword_result(&content, kind, &self.settings);
+        let pane = if is_secondary {
+            &mut self.secondary_pane
+        } else {
+            &mut self.primary_pane
+        };
+        pane.slash_menu_open = false;
+        self.apply_pane_content_edit(is_secondary, next, cur);
+    }
+
+    pub fn execute_extension_in_pane(
+        &mut self,
+        is_secondary: bool,
+        trigger_rel: usize,
+        cmd_name: &str,
+        tx: &mut Tx,
+    ) {
+        let content = self.pane_note_content(is_secondary).to_owned();
+        let cursor_byte = if is_secondary {
+            self.secondary_pane.last_cursor_byte
+        } else {
+            self.primary_pane.last_cursor_byte
+        };
+        let (line_start, line_end) = line_bounds_at_byte(&content, cursor_byte);
+        let current_line = &content[line_start..line_end];
+        match self
+            .extensions
+            .execute(cmd_name, &[], current_line, &content, &self.settings)
+        {
+            Ok(exec) => {
+                if exec.command_type == CommandType::OpenUrl {
+                    let _ = tx.open_url(&exec.payload);
+                }
+                let (next, next_cur) = apply_extension_result(
+                    &content,
+                    cursor_byte,
+                    trigger_rel,
+                    exec.command_type,
+                    &exec.payload,
+                );
+                let pane = if is_secondary {
+                    &mut self.secondary_pane
+                } else {
+                    &mut self.primary_pane
+                };
+                pane.ext_menu_query = None;
+                self.apply_pane_content_edit(is_secondary, next, next_cur);
+            }
+            Err(err) => {
+                self.show_toast(format!("Extension error: {err}"), tx.t());
+            }
+        }
+    }
+
+    pub fn complete_math_var_in_pane(
+        &mut self,
+        is_secondary: bool,
+        rel_start: usize,
+        var_name: &str,
+        _tx: &mut Tx,
+    ) {
+        let content = self.pane_note_content(is_secondary).to_owned();
+        let cursor_byte = if is_secondary {
+            self.secondary_pane.last_cursor_byte
+        } else {
+            self.primary_pane.last_cursor_byte
+        };
+        let (line_start, _) = line_bounds_at_byte(&content, cursor_byte);
+        let replace_start = (line_start + rel_start).min(cursor_byte);
+        let mut next = String::with_capacity(content.len() + var_name.len());
+        next.push_str(&content[..replace_start]);
+        next.push_str(var_name);
+        next.push_str(&content[cursor_byte..]);
+        let next_cur = replace_start + var_name.len();
+        let pane = if is_secondary {
+            &mut self.secondary_pane
+        } else {
+            &mut self.primary_pane
+        };
+        pane.var_autocomplete_prefix = None;
+        self.apply_pane_content_edit(is_secondary, next, next_cur);
+    }
+
+    pub fn start_timer_command(&mut self, cmd: TimerCommand, now_secs: f64) {
+        start_timer_from_cmd(cmd, &mut self.timer);
+        self.timer_ui.last_tick_secs = Some(now_secs);
+        self.timer_ui.alert_banner = None;
+        self.show_toast("Timer started", now_secs);
+    }
+
+    pub fn toggle_autopaste(&mut self, delim: String, now_secs: f64) {
+        if self.autopaste.active {
+            self.autopaste.stop();
+            self.show_toast("AutoPaste stopped", now_secs);
+        } else {
+            let initial_clip = arboard::Clipboard::new()
+                .ok()
+                .and_then(|mut cb| cb.get_text().ok());
+            self.autopaste.activate(delim, initial_clip);
+            self.last_autopaste_poll_secs = now_secs;
+            self.show_toast("AutoPaste active", now_secs);
+        }
     }
 
     /// Clean up the currently viewed ephemeral note if it is empty before leaving it.
@@ -380,13 +615,13 @@ impl RustNotesApp {
         }
     }
 
-    /// Step toward newer notes (`Ctrl+[`). Stepping past index 0 creates a fresh note!
+    /// Step toward newer notes (`Cmd+[`). Stepping past index 0 creates a fresh note if note 0 has text.
     pub fn step_newer_or_create(&mut self) {
         if self.viewing_slotted && !self.settings.split_screen {
             let cur = self.active_slot.get();
             let prev = if cur == 0 { 8 } else { cur - 1 };
             self.active_slot = SlotIndex::new(prev).unwrap();
-            self.awaiting_arrow_entry = true;
+            self.sync_panes_to_notes();
             return;
         }
 
@@ -395,6 +630,7 @@ impl RustNotesApp {
                 if let Ok(fresh) = self.store.create_ephemeral("") {
                     self.ephemeral.insert(0, fresh);
                     self.ephemeral_idx = 0;
+                    self.active_pane_is_secondary = false;
                     self.primary_pane.request_focus = true;
                     self.primary_pane.pending_cursor_placement = Some(CursorPlacement::Start);
                 }
@@ -417,16 +653,20 @@ impl RustNotesApp {
                     }
                 }
             }
-            self.awaiting_arrow_entry = true;
+        }
+        self.sync_panes_to_notes();
+        if self.find_bar.open {
+            self.recompute_find_matches();
         }
     }
 
-    /// Step toward older notes (`Ctrl+]`).
-    pub fn step_older(&mut self) {
+    /// Step toward older notes (`Cmd+]`).
+    /// If already on the last page and it has text, starts a fresh blank ephemeral note at the end.
+    pub fn step_older_or_create(&mut self) {
         if self.viewing_slotted && !self.settings.split_screen {
             let next = (self.active_slot.get() + 1) % 9;
             self.active_slot = SlotIndex::new(next).unwrap();
-            self.awaiting_arrow_entry = true;
+            self.sync_panes_to_notes();
             return;
         }
 
@@ -446,19 +686,31 @@ impl RustNotesApp {
             if let Some(new_idx) = self.ephemeral.iter().position(|n| n.id == target_id) {
                 self.ephemeral_idx = new_idx;
             }
-            self.awaiting_arrow_entry = true;
+        } else if !self.ephemeral[self.ephemeral_idx].is_empty() {
+            if let Ok(fresh) = self.store.create_ephemeral_at_end("") {
+                self.ephemeral.push(fresh);
+                self.ephemeral_idx = self.ephemeral.len() - 1;
+                self.active_pane_is_secondary = false;
+                self.primary_pane.request_focus = true;
+                self.primary_pane.pending_cursor_placement = Some(CursorPlacement::Start);
+            }
+        }
+        self.sync_panes_to_notes();
+        if self.find_bar.open {
+            self.recompute_find_matches();
         }
     }
 
     pub fn jump_to_front(&mut self) {
         if self.viewing_slotted && !self.settings.split_screen {
             self.active_slot = SlotIndex::ALL[0];
+            self.sync_panes_to_notes();
             return;
         }
         if self.ephemeral_idx != 0 {
             self.cleanup_empty_current_ephemeral();
             self.ephemeral_idx = 0;
-            self.awaiting_arrow_entry = true;
+            self.sync_panes_to_notes();
         }
     }
 
@@ -470,6 +722,7 @@ impl RustNotesApp {
         if self.store.promote_to_front(&id).unwrap_or(false) {
             self.reload_notes();
             self.ephemeral_idx = 0;
+            self.sync_panes_to_notes();
             return true;
         }
         false
@@ -480,12 +733,25 @@ impl RustNotesApp {
             self.cleanup_empty_current_ephemeral();
         }
         self.viewing_slotted = !self.viewing_slotted;
-        self.awaiting_arrow_entry = true;
+        self.sync_panes_to_notes();
+    }
+
+    pub fn select_slot(&mut self, slot: SlotIndex, tx: &mut Tx) {
+        self.active_slot = slot;
+        if self.settings.split_screen {
+            self.active_pane_is_secondary = true;
+        } else {
+            self.viewing_slotted = true;
+        }
+        self.slot_bar.touch(tx.t());
+        self.sync_panes_to_notes();
+        self.focus_active_editor(tx);
     }
 
     pub fn toggle_split_screen(&mut self) {
         self.settings.split_screen = !self.settings.split_screen;
         self.save_settings();
+        self.sync_panes_to_notes();
     }
 
     pub fn create_new_note_or_warn(&mut self, now_secs: f64) {
@@ -502,6 +768,7 @@ impl RustNotesApp {
             self.ephemeral_idx = 0;
             self.primary_pane.request_focus = true;
             self.primary_pane.pending_cursor_placement = Some(CursorPlacement::Start);
+            self.sync_panes_to_notes();
             self.show_toast("Don't waste trees. Use this note.", now_secs);
             return;
         }
@@ -512,6 +779,7 @@ impl RustNotesApp {
             self.active_pane_is_secondary = false;
             self.primary_pane.request_focus = true;
             self.primary_pane.pending_cursor_placement = Some(CursorPlacement::Start);
+            self.sync_panes_to_notes();
         }
     }
 
@@ -547,11 +815,172 @@ impl RustNotesApp {
                 }
             }
         }
+        self.sync_panes_to_notes();
     }
 
     pub fn delete_ephemeral_note(&mut self, id: &NoteId) {
         if self.store.delete_to_void(id).unwrap_or(false) {
             self.reload_notes();
+        }
+    }
+
+    pub fn restore_from_void(&mut self, id: &NoteId, now_secs: f64) {
+        if self.store.restore_from_void(id).ok().flatten().is_some() {
+            self.reload_notes();
+            self.open_note_by_id(id);
+            self.void_modal.open = false;
+            self.show_toast("Restored note from The Void", now_secs);
+        }
+    }
+
+    pub fn destroy_void_note(&mut self, id: &NoteId, now_secs: f64) {
+        if self.store.destroy_from_void(id).unwrap_or(false) {
+            self.void_notes_cache = self.store.list_void().unwrap_or_default();
+            self.show_toast("Permanently destroyed note", now_secs);
+        }
+    }
+
+    pub fn empty_void_all(&mut self, now_secs: f64) {
+        let count = self.store.empty_void().unwrap_or(0);
+        self.void_notes_cache.clear();
+        self.void_modal.confirm_empty = false;
+        self.show_toast(format!("Emptied {count} note(s) from The Void"), now_secs);
+    }
+
+    pub fn create_note_from_search(&mut self, content: &str, tx: &mut Tx) {
+        if let Ok(fresh) = self.store.create_ephemeral(content) {
+            self.ephemeral.insert(0, fresh);
+            self.ephemeral_idx = 0;
+            self.viewing_slotted = false;
+            self.active_pane_is_secondary = false;
+            self.search_pane.close();
+            self.sync_panes_to_notes();
+            self.focus_active_editor(tx);
+        }
+    }
+
+    pub fn handle_search_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        handle_search_pane_key(self, ev, tx)
+    }
+
+    pub fn recompute_find_matches(&mut self) {
+        let content = self.current_focused_note().content.clone();
+        self.find_bar.recompute(&content);
+    }
+
+    pub fn find_step_next(&mut self) {
+        if let Some(range) = self.find_bar.step_next() {
+            let is_sec = self.settings.split_screen && self.active_pane_is_secondary;
+            let pane = if is_sec {
+                &mut self.secondary_pane
+            } else {
+                &mut self.primary_pane
+            };
+            pane.edit.set_selection(range.start, range.end);
+            pane.sync_cursor_tracking();
+        }
+    }
+
+    pub fn find_step_prev(&mut self) {
+        if let Some(range) = self.find_bar.step_prev() {
+            let is_sec = self.settings.split_screen && self.active_pane_is_secondary;
+            let pane = if is_sec {
+                &mut self.secondary_pane
+            } else {
+                &mut self.primary_pane
+            };
+            pane.edit.set_selection(range.start, range.end);
+            pane.sync_cursor_tracking();
+        }
+    }
+
+    pub fn find_replace_current(&mut self) {
+        let Some(range) = self.find_bar.active_match() else {
+            return;
+        };
+        let is_sec = self.settings.split_screen && self.active_pane_is_secondary;
+        let content = self.pane_note_content(is_sec).to_owned();
+        let rep = self.find_bar.replacement().to_owned();
+        let next = replace_one(&content, range.clone(), &rep);
+        let cur = range.start + rep.len();
+        self.apply_pane_content_edit(is_sec, next, cur);
+        self.recompute_find_matches();
+    }
+
+    pub fn find_replace_all(&mut self) {
+        let is_sec = self.settings.split_screen && self.active_pane_is_secondary;
+        let content = self.pane_note_content(is_sec).to_owned();
+        let query = self.find_bar.query();
+        let rep = self.find_bar.replacement().to_owned();
+        if let Ok((next, count)) = replace_all(&content, &query, &rep) {
+            if count > 0 {
+                let len = next.len();
+                self.apply_pane_content_edit(is_sec, next, len);
+                self.recompute_find_matches();
+                self.show_toast(format!("Replaced {count} match(es)"), self.last_clock_secs);
+            }
+        }
+    }
+
+    pub fn backup_now(&mut self, now_secs: f64) {
+        let db_path = self.data_dir.join("notes.db");
+        let backups_dir = self.data_dir.join("backups");
+        match create_backup(&db_path, &backups_dir, self.settings.backups_to_keep) {
+            Ok(path) => {
+                self.settings_ui.backups = list_backups(&backups_dir).unwrap_or_default();
+                self.last_backup_at = self.settings_ui.backups.first().map(|b| b.modified);
+                self.show_toast(
+                    format!(
+                        "Backup saved: {}",
+                        path.file_name().and_then(|s| s.to_str()).unwrap_or("ok")
+                    ),
+                    now_secs,
+                );
+            }
+            Err(e) => self.show_toast(format!("Backup failed: {e}"), now_secs),
+        }
+    }
+
+    pub fn restore_backup_path(&mut self, backup_path: &Path, now_secs: f64) {
+        let db_path = self.data_dir.join("notes.db");
+        let backups_dir = self.data_dir.join("backups");
+        match restore_backup(
+            backup_path,
+            &db_path,
+            &backups_dir,
+            self.settings.backups_to_keep,
+        ) {
+            Ok(_) => {
+                if let Ok(reopened) = NoteStore::open(&db_path) {
+                    self.store = reopened;
+                }
+                self.reload_notes();
+                if let Ok(s) = self.store.load_settings() {
+                    self.settings = s;
+                }
+                self.settings_ui.backups = list_backups(&backups_dir).unwrap_or_default();
+                self.show_toast("Restored backup", now_secs);
+            }
+            Err(e) => self.show_toast(format!("Restore failed: {e}"), now_secs),
+        }
+    }
+
+    pub fn refresh_currency_rates(&mut self, now_secs: f64) {
+        match fetch_daily_rates(&self.settings) {
+            Ok(rates) => {
+                let n = rates.len();
+                let now = Utc::now();
+                let _ = self.store.save_currency_rates(&rates, now);
+                self.currency_rates = rates;
+                self.currency_updated_at = Some(now);
+                self.settings_ui.currency_status = Some(format!("Loaded {n} rates"));
+                self.show_toast(format!("Updated {n} currency rates"), now_secs);
+            }
+            Err(e) => {
+                let msg = format!("{e}");
+                self.settings_ui.currency_status = Some(msg.clone());
+                self.show_toast(msg, now_secs);
+            }
         }
     }
 
@@ -573,16 +1002,27 @@ impl RustNotesApp {
             self.viewing_slotted = false;
             self.primary_pane.request_focus = true;
             self.primary_pane.pending_cursor_placement = Some(CursorPlacement::Start);
+            self.sync_panes_to_notes();
             return true;
         }
         false
     }
 
     /// Apply a URL scheme action against live state and return the reply payload for IPC.
-    pub fn apply_url_action(&mut self, action: &UrlAction) -> Result<(UrlActionOutcome, String), String> {
+    pub fn apply_url_action(
+        &mut self,
+        action: &UrlAction,
+    ) -> Result<(UrlActionOutcome, String), String> {
         let outcome = execute_url_action(action, &mut self.store)?;
         match &outcome {
-            UrlActionOutcome::Opened => Ok((outcome, r#"{"status":"opened"}"#.to_owned())),
+            UrlActionOutcome::Opened => {
+                self.window_visible = true;
+                if let Some(wh) = &self.window_handle {
+                    wh.show();
+                    wh.focus();
+                }
+                Ok((outcome, r#"{"status":"opened"}"#.to_owned()))
+            }
             UrlActionOutcome::NoteChanged(id) => {
                 let id_cloned = id.clone();
                 let reply = format!(r#"{{"status":"ok","id":"{}"}}"#, id_cloned.as_str());
@@ -593,6 +1033,9 @@ impl RustNotesApp {
             UrlActionOutcome::TogglePin => {
                 self.settings.pinned = !self.settings.pinned;
                 self.save_settings();
+                if let Some(wh) = &self.window_handle {
+                    wh.set_always_on_top(self.settings.pinned);
+                }
                 Ok((
                     outcome,
                     format!(r#"{{"status":"ok","pinned":{}}}"#, self.settings.pinned),
@@ -600,6 +1043,12 @@ impl RustNotesApp {
             }
             UrlActionOutcome::ToggleVisibility => {
                 self.window_visible = !self.window_visible;
+                if let Some(wh) = &self.window_handle {
+                    wh.set_visible(self.window_visible);
+                    if self.window_visible {
+                        wh.focus();
+                    }
+                }
                 Ok((
                     outcome,
                     format!(r#"{{"status":"ok","visible":{}}}"#, self.window_visible),
@@ -616,7 +1065,7 @@ impl RustNotesApp {
         }
     }
 
-    fn export_current_note(&mut self, dest: ExportDestination, now_secs: f64) {
+    pub fn export_current_note(&mut self, dest: ExportDestination, now_secs: f64) {
         let content = self.current_focused_note().content.clone();
         let exports_dir = self.data_dir.join("exports");
         let stamp = Local::now().format("%Y%m%d-%H%M%S");
@@ -663,31 +1112,31 @@ impl RustNotesApp {
         }
     }
 
-    fn export_all_zip(&mut self, now_secs: f64) {
+    pub fn export_all_zip(&mut self, now_secs: f64) {
         let mut all = self.ephemeral.clone();
         all.extend(self.slotted.clone());
-        let path = self
-            .data_dir
-            .join("exports")
-            .join(format!("rustnotes-all-{}.zip", Local::now().format("%Y%m%d-%H%M%S")));
+        let path = self.data_dir.join("exports").join(format!(
+            "rustnotes-all-{}.zip",
+            Local::now().format("%Y%m%d-%H%M%S")
+        ));
         match export_all_to_zip(&all, &path, &self.settings) {
             Ok(n) => self.show_toast(format!("Exported {n} notes to {}", path.display()), now_secs),
             Err(e) => self.show_toast(format!("ZIP export failed: {e}"), now_secs),
         }
     }
 
-    fn insert_text_into_active_note(&mut self, snippet: &str, delimiter: &str) {
-        let note = self.current_focused_note_mut();
-        if !note.content.is_empty() && !delimiter.is_empty() && !note.content.ends_with(delimiter) {
-            note.content.push_str(delimiter);
+    pub fn insert_text_into_active_note(&mut self, snippet: &str, delimiter: &str) {
+        let is_sec = self.settings.split_screen && self.active_pane_is_secondary;
+        let mut updated = self.pane_note_content(is_sec).to_owned();
+        if !updated.is_empty() && !delimiter.is_empty() && !updated.ends_with(delimiter) {
+            updated.push_str(delimiter);
         }
-        note.content.push_str(snippet);
-        let id = note.id.clone();
-        let updated = note.content.clone();
-        self.persist_note_by_id(&id, &updated);
+        updated.push_str(snippet);
+        let len = updated.len();
+        self.apply_pane_content_edit(is_sec, updated, len);
     }
 
-    fn run_ocr_from_clipboard(&mut self, now_secs: f64) {
+    pub fn run_ocr_from_clipboard(&mut self, now_secs: f64) {
         let Ok(mut cb) = arboard::Clipboard::new() else {
             self.show_toast("Clipboard unavailable", now_secs);
             return;
@@ -707,1984 +1156,1199 @@ impl RustNotesApp {
         }
     }
 
-    fn handle_pane_output(&mut self, out: NotePaneOutput, note_id: &NoteId, content: &str, now_secs: f64) {
-        if out.content_changed {
-            self.persist_note_by_id(note_id, content);
-        }
-        if let Some((text, toast_msg)) = out.copy_and_toast {
-            copy_to_clipboard(&text);
-            self.show_toast(toast_msg, now_secs);
-        }
-        if let Some(url) = out.open_url {
-            open_external_url(&url);
-            self.show_toast("Opened link", now_secs);
-        }
-        if let Some(cmd) = out.timer_command {
-            let label = match &cmd {
-                TimerCommand::Stop => "Timer stopped",
-                TimerCommand::PauseResume => "Timer toggled",
-                TimerCommand::Restart => "Timer restarted",
-                _ => "Timer started",
-            };
-            self.timer.execute(cmd, Local::now());
-            if self.timer.status() == TimerStatus::Idle {
-                self.timer_ui.fullscreen = false;
-                self.timer_ui.alert_banner = None;
-            }
-            self.show_toast(label, now_secs);
-        }
-        if let Some(line) = out.autopaste_toggle {
-            let seed = arboard::Clipboard::new().ok().and_then(|mut c| c.get_text().ok());
-            let active = self.autopaste.toggle_from_line(&line, seed);
-            if active {
-                self.show_toast("AutoPaste active", now_secs);
-            } else {
-                self.show_toast("AutoPaste stopped", now_secs);
+    pub fn handle_dropped_files(&mut self, paths: &[PathBuf], now_secs: f64) {
+        let mut extracted = Vec::new();
+        for path in paths {
+            if is_supported_image_path(path) {
+                match ocr_image_file(path) {
+                    Ok(t) if !t.is_empty() => extracted.push(t),
+                    Ok(_) => {}
+                    Err(e) => self.show_toast(format!("OCR error: {e}"), now_secs),
+                }
             }
         }
-        if out.open_find_bar {
-            self.find_bar.open_bar(None);
-        }
-        if let Some(msg) = out.toast {
-            self.show_toast(msg, now_secs);
+        if !extracted.is_empty() {
+            let joined = extracted.join("\n");
+            self.insert_text_into_active_note(&joined, "\n");
+            self.show_toast(
+                format!("Extracted OCR text from {} image(s)", extracted.len()),
+                now_secs,
+            );
         }
     }
 
-    fn drain_ipc(&mut self, ctx: &egui::Context, now_secs: f64) {
+    fn drain_ipc(&mut self, now_secs: f64) -> bool {
         let mut pending = Vec::new();
         if let Some(rx) = &self.ipc_rx {
             while let Ok(req) = rx.try_recv() {
                 pending.push(req);
             }
         }
+        if pending.is_empty() {
+            return false;
+        }
         for req in pending {
             if req.claimed.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 continue;
             }
-            if self.debug_log {
-                eprintln!("[rustnotes] IPC action: {:?}", req.action);
-            }
-            match self.apply_url_action(&req.action) {
-                Ok((outcome, reply_json)) => {
-                    match outcome {
-                        UrlActionOutcome::Opened | UrlActionOutcome::NoteChanged(_) => {
-                            self.window_visible = true;
-                            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                            ctx.send_viewport_cmd(ViewportCommand::Focus);
-                        }
-                        UrlActionOutcome::TogglePin => {
-                            let lvl = if self.settings.pinned {
-                                WindowLevel::AlwaysOnTop
-                            } else {
-                                WindowLevel::Normal
-                            };
-                            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(lvl));
-                            self.show_toast(
-                                if self.settings.pinned { "Pinned" } else { "Unpinned" },
-                                now_secs,
-                            );
-                        }
-                        UrlActionOutcome::ToggleVisibility => {
-                            ctx.send_viewport_cmd(ViewportCommand::Visible(self.window_visible));
-                            if self.window_visible {
-                                ctx.send_viewport_cmd(ViewportCommand::Focus);
-                            }
-                        }
-                        UrlActionOutcome::Reloaded => {
-                            self.show_toast("Reloaded database", now_secs);
-                        }
-                        UrlActionOutcome::SearchResults { x_success, .. } => {
-                            if let Some(cb_url) = x_success {
-                                open_external_url(&cb_url);
-                            }
-                        }
-                    }
-                    if let Some(tx) = req.reply {
-                        let _ = tx.send(reply_json);
-                    }
-                }
+            let reply_str = match self.apply_url_action(&req.action) {
+                Ok((_, json)) => json,
                 Err(err) => {
-                    if let Some(tx) = req.reply {
-                        let _ = tx.send(format!(r#"{{"error":{}}}"#, serde_json::to_string(&err).unwrap_or_default()));
-                    }
+                    self.show_toast(format!("URL error: {err}"), now_secs);
+                    format!(
+                        r#"{{"error":{}}}"#,
+                        serde_json::to_string(&err).unwrap_or_default()
+                    )
                 }
-            }
-        }
-    }
-
-    fn handle_global_shortcuts(&mut self, ctx: &egui::Context, now_secs: f64) {
-        if self.active_overlay != ActiveOverlay::None {
-            return;
-        }
-
-        // Arrow-key entry into note editor right after navigating notes
-        if self.awaiting_arrow_entry {
-            let enter_start = ctx.input(|i| i.key_pressed(Key::ArrowDown) || i.key_pressed(Key::ArrowRight));
-            let enter_end = ctx.input(|i| i.key_pressed(Key::ArrowUp) || i.key_pressed(Key::ArrowLeft));
-            if enter_start || enter_end {
-                let target_pane = if self.settings.split_screen && self.active_pane_is_secondary {
-                    &mut self.secondary_pane
-                } else {
-                    &mut self.primary_pane
-                };
-                target_pane.request_focus = true;
-                target_pane.pending_cursor_placement = Some(if enter_start {
-                    CursorPlacement::Start
-                } else {
-                    CursorPlacement::End
-                });
-                self.awaiting_arrow_entry = false;
-            }
-        }
-
-        let ctrl = ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
-        let shift = ctx.input(|i| i.modifiers.shift);
-        let alt = ctx.input(|i| i.modifiers.alt);
-
-        // Horizontal scroll swipe gesture for note navigation
-        let scroll_x = ctx.input(|i| i.smooth_scroll_delta.x);
-        if scroll_x.abs() > 2.0 {
-            self.swipe_accum_x += scroll_x;
-            if (now_secs - self.last_swipe_secs) > 0.35 && self.swipe_accum_x.abs() >= 65.0 {
-                if self.swipe_accum_x > 0.0 {
-                    self.step_newer_or_create();
-                } else {
-                    self.step_older();
-                }
-                self.swipe_accum_x = 0.0;
-                self.last_swipe_secs = now_secs;
-            }
-        } else {
-            self.swipe_accum_x *= 0.8;
-        }
-
-        if !ctrl || alt {
-            return;
-        }
-
-        // Cmd/Ctrl+N create new ephemeral note
-        if !shift && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::N)) {
-            self.create_new_note_or_warn(now_secs);
-            return;
-        }
-
-        // Ctrl+[ / Ctrl+] note navigation
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::OpenBracket)) {
-            self.step_newer_or_create();
-            self.slot_bar.touch(now_secs);
-            return;
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::CloseBracket)) {
-            self.step_older();
-            self.slot_bar.touch(now_secs);
-            return;
-        }
-
-        // Ctrl+Shift+1 promote current ephemeral note to front
-        if shift
-            && ctx.input_mut(|i| {
-                i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Num1)
-            })
-        {
-            if self.promote_current_ephemeral() {
-                self.show_toast("Promoted note to front", now_secs);
-            }
-            return;
-        }
-
-        // Ctrl+1..9 slot jump or jump to front
-        if !shift {
-            let num_keys = [
-                Key::Num1,
-                Key::Num2,
-                Key::Num3,
-                Key::Num4,
-                Key::Num5,
-                Key::Num6,
-                Key::Num7,
-                Key::Num8,
-                Key::Num9,
-            ];
-            for (idx, key) in num_keys.iter().enumerate() {
-                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, *key)) {
-                    if idx == 0 && !self.viewing_slotted && !self.settings.split_screen && !self.settings.enable_slot_number_shortcuts {
-                        self.jump_to_front();
-                    } else if self.viewing_slotted || self.settings.split_screen || self.settings.enable_slot_number_shortcuts {
-                        if idx == 0 && !self.viewing_slotted && !self.settings.split_screen && self.ephemeral_idx > 0 {
-                            self.jump_to_front();
-                        } else if let Some(slot) = SlotIndex::new(idx as u8) {
-                            self.active_slot = slot;
-                            if !self.settings.split_screen {
-                                self.viewing_slotted = true;
-                            } else {
-                                self.active_pane_is_secondary = true;
-                                self.secondary_pane.request_focus = true;
-                            }
-                            self.slot_bar.touch(now_secs);
-                        }
-                    }
-                    return;
-                }
-            }
-        }
-
-        // Ctrl+T swap space / Ctrl+Shift+T toggle split screen
-        if shift
-            && ctx.input_mut(|i| {
-                i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::T)
-            })
-        {
-            self.toggle_split_screen();
-            self.slot_bar.touch(now_secs);
-            return;
-        }
-        if !shift && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::T)) {
-            self.swap_space();
-            self.slot_bar.touch(now_secs);
-            return;
-        }
-
-        // Ctrl+Shift+F Find & Replace / Ctrl+F Search pane
-        if shift
-            && ctx.input_mut(|i| {
-                i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::F)
-            })
-        {
-            let selected_text = self.selected_text_in_active_pane();
-            self.find_bar.open_bar(selected_text);
-            return;
-        }
-        if !shift && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F)) {
-            self.open_overlay(ActiveOverlay::Search);
-            return;
-        }
-
-        // Ctrl+D delete current ephemeral note to Void
-        if !shift && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::D)) {
-            if !self.viewing_slotted || (self.settings.split_screen && !self.active_pane_is_secondary) {
-                let id = self.current_ephemeral().id.clone();
-                if self.settings.suppress_delete_warning {
-                    self.delete_ephemeral_note(&id);
-                    self.show_toast("Moved note to The Void", now_secs);
-                } else {
-                    self.open_overlay(ActiveOverlay::ConfirmDelete(id));
-                }
-            }
-            return;
-        }
-
-        // Ctrl+P toggle pin always-on-top
-        if !shift && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::P)) {
-            self.settings.pinned = !self.settings.pinned;
-            self.save_settings();
-            let lvl = if self.settings.pinned {
-                WindowLevel::AlwaysOnTop
-            } else {
-                WindowLevel::Normal
             };
-            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(lvl));
-            self.show_toast(
-                if self.settings.pinned { "Pinned on top" } else { "Unpinned" },
-                now_secs,
-            );
-            return;
+            if let Some(reply_tx) = req.reply {
+                let _ = reply_tx.send(reply_str);
+            }
         }
-
-        // Ctrl++ / Ctrl+- font sizing
-        if ctx.input_mut(|i| {
-            i.consume_key(egui::Modifiers::COMMAND, Key::Plus)
-                || i.consume_key(egui::Modifiers::COMMAND, Key::Equals)
-        }) {
-            self.settings.increase_text_size();
-            self.save_settings();
-            return;
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Minus)) {
-            self.settings.decrease_text_size();
-            self.save_settings();
-            return;
-        }
-
-        // Ctrl+S quick export
-        if !shift && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::S)) {
-            let dest = self
-                .settings
-                .quick_export_destination
-                .unwrap_or(ExportDestination::PlainText);
-            self.export_current_note(dest, now_secs);
-            return;
-        }
-
-        // Ctrl+, open settings
-        if !shift && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Comma)) {
-            self.toggle_overlay(ActiveOverlay::Settings);
-            return;
-        }
-
-        // Ctrl+W close window
-        if !shift && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::W)) {
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-        }
+        true
     }
 
     fn selected_text_in_active_pane(&self) -> Option<String> {
-        let pane = if self.settings.split_screen && self.active_pane_is_secondary {
+        let is_sec = self.settings.split_screen && self.active_pane_is_secondary;
+        let pane = if is_sec {
             &self.secondary_pane
         } else {
             &self.primary_pane
         };
         let (a, b) = pane.last_selection?;
-        let text = &self.current_focused_note().content;
-        if a < b && b <= text.len() && text.is_char_boundary(a) && text.is_char_boundary(b) {
-            Some(text[a..b].to_owned())
-        } else {
-            None
-        }
-    }
-}
-
-impl eframe::App for RustNotesApp {
-    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        if self.settings.translucent_mode {
-            [0.0, 0.0, 0.0, 0.0]
-        } else {
-            let theme = self
-                .themes
-                .resolve_for_space(&self.settings, self.viewing_slotted, visuals.dark_mode);
-            let c = hex_to_color32(&theme.background);
-            egui::Rgba::from(c).to_array()
-        }
+        pane.edit.text.get(a..b).map(str::to_owned)
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.update_ui(ctx);
-    }
-}
-
-impl RustNotesApp {
-    pub fn update_ui(&mut self, ctx: &egui::Context) {
-        let now_secs = ctx.input(|i| i.time);
-        let had_popup_open = ctx.memory(|m| m.any_popup_open());
-
-        // Automated GUI smoke-test exit flag
-        if let Some(limit_ms) = self.exit_after_ms {
-            if self.started_at.elapsed() >= Duration::from_millis(limit_ms) {
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-                return;
-            }
-            ctx.request_repaint_after(Duration::from_millis(50));
-        }
-
-        // 1. Drain IPC requests
-        self.drain_ipc(ctx, now_secs);
-
-        // 2. Track window focus for `new_note_after` and `hide_on_blur`
-        if let Some(focused) = ctx.input(|i| i.viewport().focused) {
-            if self.was_focused && !focused {
-                self.focus_lost_at = Some(Utc::now());
-                if self.settings.hide_on_blur && !self.settings.pinned {
-                    self.window_visible = false;
-                    ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
-                }
-            } else if !self.was_focused && focused {
-                self.window_visible = true;
-                self.check_focus_regained(Utc::now());
-            }
-            self.was_focused = focused;
-        }
-
-        // 3. Tick live Timer
-        if self.timer.status() == TimerStatus::Running {
-            let dt = match self.timer_ui.last_tick_secs {
-                Some(prev) => (now_secs - prev).clamp(0.0, 2.0),
-                None => 0.0,
-            };
-            self.timer_ui.last_tick_secs = Some(now_secs);
-            if let Some(alert) = self.timer.tick(dt) {
-                fire_timer_alert(&alert, &self.settings, &mut self.timer_ui);
-            }
-            ctx.request_repaint_after(Duration::from_millis(200));
-        } else {
-            self.timer_ui.last_tick_secs = Some(now_secs);
-        }
-
-        // 4. Poll clipboard when AutoPaste is active
-        if self.autopaste.active {
-            if (now_secs - self.last_autopaste_poll_secs) >= 0.35 {
-                self.last_autopaste_poll_secs = now_secs;
-                if let Ok(mut cb) = arboard::Clipboard::new() {
-                    if let Ok(raw) = cb.get_text() {
-                        let is_code = parse_header(&self.current_focused_note().content, &self.settings).kind
-                            == Some(KeywordKind::Code);
-                        let delim = self.autopaste.delimiter.clone();
-                        if let Some(piece) = self.autopaste.on_clipboard_text(&raw, is_code, &self.settings) {
-                            self.insert_text_into_active_note(&piece, &delim);
-                            self.show_toast("AutoPasted clipboard item", now_secs);
-                        }
-                    }
-                }
-            }
-            ctx.request_repaint_after(Duration::from_millis(350));
-        }
-
-        // 5. Periodic auto-backup check (every 60s)
-        if (now_secs - self.last_backup_check_secs) >= 60.0 {
-            self.last_backup_check_secs = now_secs;
-            let now_utc = Utc::now();
-            if should_auto_backup(self.last_backup_at, self.settings.backup_interval, now_utc) {
-                if let Some(db_path) = self.store.db_path().map(Path::to_path_buf) {
-                    let backup_dir = self.data_dir.join("backups");
-                    if create_backup(&db_path, &backup_dir, self.settings.clamped_backups_to_keep())
-                        .is_ok()
-                    {
-                        self.last_backup_at = Some(now_utc);
-                        self.settings_ui.backups = list_backups(&backup_dir).unwrap_or_default();
-                    }
-                }
-            }
-        }
-
-        // 6. Drag-and-drop image OCR
-        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        for file in dropped {
-            if let Some(path) = file.path {
-                if is_supported_image_path(&path) {
-                    match ocr_image_file(&path) {
-                        Ok(text) if !text.is_empty() => {
-                            self.insert_text_into_active_note(&text, "\n");
-                            self.show_toast(
-                                format!("OCR inserted from {}", path.file_name().and_then(|n| n.to_str()).unwrap_or("image")),
-                                now_secs,
-                            );
-                        }
-                        Ok(_) => self.show_toast("OCR found no text in dropped image", now_secs),
-                        Err(e) => self.show_toast(format!("OCR error: {e}"), now_secs),
-                    }
-                }
-            }
-        }
-
-        // 7. Apply active stationery theme visuals
-        let system_dark = ctx.style().visuals.dark_mode;
-        let active_theme = self
-            .themes
+    pub fn active_theme(&self, system_dark: bool) -> ThemePalette {
+        self.themes
             .resolve_for_space(&self.settings, self.viewing_slotted, system_dark)
-            .clone();
-        let bar_alpha: u8 = if self.settings.translucent_mode && !self.settings.solid_bars_when_translucent {
-            (self.settings.translucency_opacity.clamp(0.25, 1.0) * 255.0) as u8
-        } else {
-            255
-        };
-        let theme_key = (active_theme.name.clone(), self.settings.translucent_mode, bar_alpha);
-        if self.applied_theme_key.as_ref() != Some(&theme_key) {
-            apply_stationery_visuals(ctx, &active_theme, &self.settings);
-            self.applied_theme_key = Some(theme_key);
+            .clone()
+    }
+
+    pub fn toggle_pin(&mut self, now_secs: f64) {
+        self.settings.pinned = !self.settings.pinned;
+        self.save_settings();
+        if let Some(wh) = &self.window_handle {
+            wh.set_always_on_top(self.settings.pinned);
         }
-
-        // 8. Global shortcuts
-        self.handle_global_shortcuts(ctx, now_secs);
-
-        // 9. Expire toast after 2.4s
-        if let Some((_, shown_at)) = &self.toast {
-            if (now_secs - shown_at) > 2.4 {
-                self.toast = None;
+        self.show_toast(
+            if self.settings.pinned {
+                "Window pinned on top"
             } else {
-                ctx.request_repaint_after(Duration::from_millis(150));
+                "Window unpinned"
+            },
+            now_secs,
+        );
+    }
+}
+
+/// Rune frame poll: drives IPC drain, timer ticks, AutoPaste, toast expiry, backups, and focus requests.
+pub fn poll(s: &mut RustNotesApp, now: f64, tx: &mut Tx) -> bool {
+    s.last_clock_secs = now;
+    let mut dirty = false;
+
+    if let Some(ms) = s.exit_after_ms {
+        let elapsed_ms = s.started_at.elapsed().as_millis() as u64;
+        if elapsed_ms >= ms {
+            tx.quit();
+            return false;
+        }
+        tx.wake_after(Duration::from_millis((ms - elapsed_ms).min(100)));
+    }
+
+    if s.primary_pane.request_focus {
+        s.primary_pane.request_focus = false;
+        tx.focus(PRIMARY_EDITOR_KEY, false);
+        dirty = true;
+    } else if s.secondary_pane.request_focus {
+        s.secondary_pane.request_focus = false;
+        tx.focus(SECONDARY_EDITOR_KEY, false);
+        dirty = true;
+    }
+
+    if s.drain_ipc(now) {
+        dirty = true;
+    }
+
+    // Active timer ticking
+    if s.timer.status() == TimerStatus::Running {
+        let prev = s.timer_ui.last_tick_secs.unwrap_or(now);
+        let dt = (now - prev).clamp(0.0, 2.0);
+        s.timer_ui.last_tick_secs = Some(now);
+        if dt > 0.0 {
+            if let Some(alert) = s.timer.tick(dt) {
+                fire_timer_alert(&alert, &s.settings, &mut s.timer_ui);
             }
+            dirty = true;
         }
+        tx.wake_after(Duration::from_millis(200));
+    } else {
+        s.timer_ui.last_tick_secs = None;
+    }
 
-        // Fullscreen Timer view overrides the main canvas cleanly
-        if self.timer_ui.fullscreen && self.timer.status() != TimerStatus::Idle {
-            egui::CentralPanel::default()
-                .frame(Frame::NONE)
-                .show(ctx, |ui| {
-                    render_fullscreen_timer(ui, &mut self.timer, &active_theme, &mut self.timer_ui);
-                });
-            return;
-        }
-
-        let hairline = hex_to_color32(&active_theme.type_hyper_light);
-        let fg_main = hex_to_color32(&active_theme.type_main);
-        let fg_subtle = hex_to_color32(&active_theme.type_subtle);
-        let accent1 = hex_to_color32(&active_theme.accent1_main);
-
-        // 10. Full-bleed Central Note Canvas (Single or Split Screen)
-        let mut slot_anchor_rect: Option<egui::Rect> = None;
-
-        egui::CentralPanel::default()
-            .frame(Frame::NONE)
-            .show(ctx, |ui| {
-                let find_matches = if self.find_bar.open {
-                    self.find_bar.matches.clone()
-                } else {
-                    Vec::new()
-                };
-                let active_match = if self.find_bar.open {
-                    self.find_bar.active_match()
-                } else {
-                    None
-                };
-
-                if self.settings.split_screen {
-                    let full = ui.available_rect_before_wrap();
-                    let (ephemeral_rect, slotted_rect) = if self.settings.split_horizontally {
-                        let half_h = (full.height() - 1.0) * 0.5;
-                        let top = egui::Rect::from_min_size(full.min, Vec2::new(full.width(), half_h));
-                        let bot = egui::Rect::from_min_size(
-                            egui::Pos2::new(full.left(), full.top() + half_h + 1.0),
-                            Vec2::new(full.width(), half_h),
-                        );
-                        paint_hairline(
-                            ui.painter(),
-                            egui::Pos2::new(full.left(), full.top() + half_h),
-                            egui::Pos2::new(full.right(), full.top() + half_h),
-                            hairline,
-                        );
-                        (top, bot)
-                    } else {
-                        let half_w = (full.width() - 1.0) * 0.5;
-                        let left = egui::Rect::from_min_size(full.min, Vec2::new(half_w, full.height()));
-                        let right = egui::Rect::from_min_size(
-                            egui::Pos2::new(full.left() + half_w + 1.0, full.top()),
-                            Vec2::new(half_w, full.height()),
-                        );
-                        paint_hairline(
-                            ui.painter(),
-                            egui::Pos2::new(full.left() + half_w, full.top()),
-                            egui::Pos2::new(full.left() + half_w, full.bottom()),
-                            hairline,
-                        );
-                        (left, right)
-                    };
-
-                    // Primary pane: Ephemeral
-                    let eph_theme = self
-                        .themes
-                        .resolve_for_space(&self.settings, false, system_dark)
-                        .clone();
-                    let eph_idx = self.ephemeral_idx.min(self.ephemeral.len() - 1);
-                    let eph_id = self.ephemeral[eph_idx].id.clone();
-                    let mut eph_content = self.ephemeral[eph_idx].content.clone();
-                    let eph_fm: &[std::ops::Range<usize>] = if !self.active_pane_is_secondary {
-                        &find_matches
-                    } else {
-                        &[]
-                    };
-                    let eph_am = if !self.active_pane_is_secondary {
-                        active_match.as_ref()
-                    } else {
-                        None
-                    };
-                    let mut eph_ui = ui.new_child(egui::UiBuilder::new().max_rect(ephemeral_rect));
-                    let eph_out = render_note_pane(
-                        &mut eph_ui,
-                        &eph_id,
-                        &mut eph_content,
-                        self.settings.paper_type,
-                        &self.settings,
-                        &eph_theme,
-                        &self.currency_rates,
-                        &self.extensions,
-                        eph_fm,
-                        eph_am,
-                        self.find_bar.open,
-                        &mut self.primary_pane,
-                    );
-                    if eph_out.focused {
-                        self.active_pane_is_secondary = false;
-                    }
-                    if eph_out.content_changed {
-                        self.ephemeral[eph_idx].content = eph_content.clone();
-                    }
-                    self.handle_pane_output(eph_out, &eph_id, &eph_content, now_secs);
-
-                    // Secondary pane: Slotted
-                    let slot_theme = self
-                        .themes
-                        .resolve_for_space(&self.settings, true, system_dark)
-                        .clone();
-                    let slot_paper = self
-                        .settings
-                        .slotted_paper_type
-                        .unwrap_or(self.settings.paper_type);
-                    let slot_idx =
-                        (self.active_slot.get() as usize).min(self.slotted.len().saturating_sub(1));
-                    let slot_id = self.slotted[slot_idx].id.clone();
-                    let mut slot_content = self.slotted[slot_idx].content.clone();
-                    let slot_fm: &[std::ops::Range<usize>] = if self.active_pane_is_secondary {
-                        &find_matches
-                    } else {
-                        &[]
-                    };
-                    let slot_am = if self.active_pane_is_secondary {
-                        active_match.as_ref()
-                    } else {
-                        None
-                    };
-                    let mut slot_ui = ui.new_child(egui::UiBuilder::new().max_rect(slotted_rect));
-                    let slot_out = render_note_pane(
-                        &mut slot_ui,
-                        &slot_id,
-                        &mut slot_content,
-                        slot_paper,
-                        &self.settings,
-                        &slot_theme,
-                        &self.currency_rates,
-                        &self.extensions,
-                        slot_fm,
-                        slot_am,
-                        self.find_bar.open,
-                        &mut self.secondary_pane,
-                    );
-                    if slot_out.focused {
-                        self.active_pane_is_secondary = true;
-                    }
-                    if slot_out.content_changed {
-                        self.slotted[slot_idx].content = slot_content.clone();
-                    }
-                    self.handle_pane_output(slot_out, &slot_id, &slot_content, now_secs);
-
-                    // Antinote mint-green vertical accent stripe along right edge of Slotted pane
-                    let stripe_rect = egui::Rect::from_min_max(
-                        egui::Pos2::new(slotted_rect.right() - 3.0, slotted_rect.top()),
-                        slotted_rect.max,
-                    );
-                    ui.painter().rect_filled(
-                        stripe_rect,
-                        CornerRadius::ZERO,
-                        hex_to_color32(&slot_theme.accent5_main),
-                    );
-
-                    slot_anchor_rect = Some(slotted_rect);
-                } else {
-                    let canvas_rect = ui.available_rect_before_wrap();
-                    let is_slotted = self.viewing_slotted;
-                    let paper = if is_slotted {
-                        self.settings
-                            .slotted_paper_type
-                            .unwrap_or(self.settings.paper_type)
-                    } else {
-                        self.settings.paper_type
-                    };
-                    let (note_id, mut note_content) = if is_slotted {
-                        let idx = (self.active_slot.get() as usize)
-                            .min(self.slotted.len().saturating_sub(1));
-                        (self.slotted[idx].id.clone(), self.slotted[idx].content.clone())
-                    } else {
-                        let idx = self.ephemeral_idx.min(self.ephemeral.len() - 1);
-                        (
-                            self.ephemeral[idx].id.clone(),
-                            self.ephemeral[idx].content.clone(),
-                        )
-                    };
-
-                    let out = render_note_pane(
-                        ui,
-                        &note_id,
-                        &mut note_content,
-                        paper,
-                        &self.settings,
-                        &active_theme,
-                        &self.currency_rates,
-                        &self.extensions,
-                        &find_matches,
-                        active_match.as_ref(),
-                        self.find_bar.open,
-                        &mut self.primary_pane,
-                    );
-                    if out.content_changed {
-                        if is_slotted {
-                            let idx = (self.active_slot.get() as usize)
-                                .min(self.slotted.len().saturating_sub(1));
-                            self.slotted[idx].content = note_content.clone();
-                        } else {
-                            let idx = self.ephemeral_idx.min(self.ephemeral.len() - 1);
-                            self.ephemeral[idx].content = note_content.clone();
-                        }
-                    }
-                    self.handle_pane_output(out, &note_id, &note_content, now_secs);
-
-                    if is_slotted {
-                        slot_anchor_rect = Some(canvas_rect);
-                    }
-                }
-            });
-
-        // 11. Floating Top Hover Controls (invisible at rest, fade in on top-edge hover)
-        let screen = ctx.screen_rect();
-        let hover_pos = ctx.input(|i| i.pointer.hover_pos());
-        let modal_open = self.is_modal_open();
-        let mut settings_btn_rect: Option<egui::Rect> = None;
-
-        let pointer_top = !modal_open
-            && hover_pos.is_some_and(|p| p.y <= screen.top() + 50.0 && screen.contains(p));
-        let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
-        let top_target = if pointer_top { 1.0 } else { 0.0 };
-        let top_step = if pointer_top { dt * 9.0 } else { dt * 6.0 };
-        self.top_chrome_alpha = move_toward(self.top_chrome_alpha, top_target, top_step);
-        if (self.top_chrome_alpha - top_target).abs() > 0.005 {
-            ctx.request_repaint();
-        }
-
-        // Native drag region along top edge between floating button clusters
-        if !modal_open {
-            let drag_rect = egui::Rect::from_min_max(
-                egui::Pos2::new(screen.left() + 150.0, screen.top()),
-                egui::Pos2::new((screen.right() - 88.0).max(screen.left() + 160.0), screen.top() + 34.0),
-            );
-            egui::Area::new(egui::Id::new("rustnotes_window_drag_strip"))
-                .fixed_pos(drag_rect.min)
-                .order(egui::Order::Foreground)
-                .show(ctx, |ui| {
-                    let (_, drag_resp) =
-                        ui.allocate_exact_size(drag_rect.size(), egui::Sense::click_and_drag());
-                    if drag_resp.drag_started_by(egui::PointerButton::Primary) {
-                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                    }
-                });
-        }
-
-        if self.top_chrome_alpha > 0.02 {
-            let alpha = self.top_chrome_alpha;
-            // Left cluster next to traffic lights: Settings + Slotted toggle
-            egui::Area::new(egui::Id::new("rustnotes_top_left_chrome"))
-                .fixed_pos(egui::Pos2::new(screen.left() + 76.0, screen.top() + 5.0))
-                .order(egui::Order::Foreground)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let settings_resp = paint_glass_circle_button(
-                            ui,
-                            "top_btn_settings",
-                            self.active_overlay == ActiveOverlay::Settings,
-                            alpha,
-                            &active_theme,
-                            "Settings (Cmd+,)",
-                            paint_icon_sliders,
-                        );
-                        settings_btn_rect = Some(settings_resp.rect);
-                        if settings_resp.clicked() {
-                            self.toggle_overlay(ActiveOverlay::Settings);
-                        }
-
-                        if paint_glass_circle_button(
-                            ui,
-                            "top_btn_space",
-                            self.viewing_slotted,
-                            alpha,
-                            &active_theme,
-                            "Swap Ephemeral / Slotted (Cmd+T)",
-                            paint_icon_planet,
-                        )
-                        .clicked()
-                        {
-                            self.swap_space();
-                            self.slot_bar.touch(now_secs);
-                        }
-                    });
-                });
-
-            // Right cluster: New Note + Pin to Top
-            egui::Area::new(egui::Id::new("rustnotes_top_right_chrome"))
-                .fixed_pos(egui::Pos2::new(screen.right() - 74.0, screen.top() + 5.0))
-                .order(egui::Order::Foreground)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        if paint_glass_circle_button(
-                            ui,
-                            "top_btn_new_note",
-                            false,
-                            alpha,
-                            &active_theme,
-                            "New Note (Cmd+N)",
-                            paint_icon_compose,
-                        )
-                        .clicked()
-                        {
-                            self.create_new_note_or_warn(now_secs);
-                        }
-
-                        if paint_glass_circle_button(
-                            ui,
-                            "top_btn_pin",
-                            self.settings.pinned,
-                            alpha,
-                            &active_theme,
-                            "Pin Window to Top (Cmd+P)",
-                            paint_icon_pin,
-                        )
-                        .clicked()
-                        {
-                            self.settings.pinned = !self.settings.pinned;
-                            self.save_settings();
-                            let lvl = if self.settings.pinned {
-                                WindowLevel::AlwaysOnTop
-                            } else {
-                                WindowLevel::Normal
-                            };
-                            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(lvl));
-                            self.show_toast(
-                                if self.settings.pinned { "Pinned on top" } else { "Unpinned" },
-                                now_secs,
-                            );
-                        }
-                    });
-                });
-        }
-
-        // 12. Bottom Find & Replace bar (replaces bottom hover bar when open)
-        if self.find_bar.open {
-            let cur_content = self.current_focused_note().content.clone();
-            let find_action = egui::TopBottomPanel::bottom("rustnotes_find_bar_panel")
-                .frame(Frame::NONE)
-                .show(ctx, |ui| {
-                    render_find_bar(ui, &cur_content, &active_theme, &mut self.find_bar)
-                })
-                .inner;
-            match find_action {
-                FindBarAction::None => {}
-                FindBarAction::Closed => {
-                    self.primary_pane.request_focus = true;
-                }
-                FindBarAction::JumpTo(range) => {
-                    let pane = if self.settings.split_screen && self.active_pane_is_secondary {
-                        &mut self.secondary_pane
-                    } else {
-                        &mut self.primary_pane
-                    };
-                    pane.pending_cursor_placement = Some(CursorPlacement::Byte(range.start));
-                }
-                FindBarAction::ReplaceOne { range, replacement } => {
-                    let note = self.current_focused_note_mut();
-                    note.content = replace_one(&note.content, range, &replacement);
-                    let id = note.id.clone();
-                    let updated = note.content.clone();
-                    self.persist_note_by_id(&id, &updated);
-                    self.find_bar.recompute(&updated);
-                }
-                FindBarAction::ReplaceAll { query, replacement } => {
-                    let note = self.current_focused_note_mut();
-                    if let Ok((replaced, count)) =
-                        replace_all(&note.content, &query, &replacement)
+    // AutoPaste clipboard watcher
+    if s.autopaste.active {
+        if now - s.last_autopaste_poll_secs >= 0.45 {
+            s.last_autopaste_poll_secs = now;
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                if let Ok(clip) = cb.get_text() {
+                    let is_code =
+                        parse_header(&s.current_focused_note().content, &s.settings).kind
+                            == Some(KeywordKind::Code);
+                    if let Some(to_append) =
+                        s.autopaste.on_clipboard_text(&clip, is_code, &s.settings)
                     {
-                        note.content = replaced;
-                        let id = note.id.clone();
-                        let updated = note.content.clone();
-                        self.persist_note_by_id(&id, &updated);
-                        self.find_bar.recompute(&updated);
-                        self.show_toast(format!("Replaced {count} match(es)"), now_secs);
+                        let delim = s.autopaste.delimiter.clone();
+                        s.insert_text_into_active_note(&to_append, &delim);
+                        dirty = true;
                     }
                 }
             }
         }
+        tx.wake_after(Duration::from_millis(450));
+    }
 
-        // 13. Floating Bottom Hover Glass Bar (Ephemeral single-pane mode) & subtle corner dot
-        let show_ephemeral_bottom =
-            !self.viewing_slotted && !self.settings.split_screen && !self.find_bar.open;
-        let pointer_bottom = show_ephemeral_bottom
-            && !modal_open
-            && (self.active_overlay == ActiveOverlay::Export
-                || hover_pos.is_some_and(|p| p.y >= screen.bottom() - 56.0 && screen.contains(p)));
-        let bottom_target = if pointer_bottom { 1.0 } else { 0.0 };
-        let bottom_step = if pointer_bottom { dt * 9.0 } else { dt * 6.0 };
-        self.bottom_chrome_alpha = move_toward(self.bottom_chrome_alpha, bottom_target, bottom_step);
-        if (self.bottom_chrome_alpha - bottom_target).abs() > 0.005 {
-            ctx.request_repaint();
+    // Toast expiry
+    if let Some((_, shown_at)) = &s.toast {
+        let elapsed = now - *shown_at;
+        if elapsed >= 2.6 {
+            s.toast = None;
+            dirty = true;
+        } else {
+            tx.wake_after(Duration::from_secs_f64((2.6 - elapsed).max(0.05)));
         }
-        let mut export_btn_rect: Option<egui::Rect> = None;
+    }
 
-        if show_ephemeral_bottom {
-            // Subtle bottom-right dot indicator when bottom bar is hidden
-            if self.bottom_chrome_alpha < 0.25 && self.settings.show_note_count {
-                let dot_alpha = ((1.0 - self.bottom_chrome_alpha * 4.0).clamp(0.0, 1.0) * 230.0) as u8;
-                let dot_base = hex_to_color32(&active_theme.type_highlight);
-                let dot_color = Color32::from_rgba_unmultiplied(
-                    dot_base.r(),
-                    dot_base.g(),
-                    dot_base.b(),
-                    dot_alpha,
-                );
-                egui::Area::new(egui::Id::new("rustnotes_corner_dot"))
-                    .fixed_pos(egui::Pos2::new(screen.right() - 22.0, screen.bottom() - 22.0))
-                    .order(egui::Order::Foreground)
-                    .interactable(false)
-                    .show(ctx, |ui| {
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
-                        ui.painter().circle_filled(r.center(), 2.4, dot_color);
-                    });
-            }
-
-            if self.bottom_chrome_alpha > 0.02 {
-                let alpha = self.bottom_chrome_alpha;
-                let bar_w = (screen.width() - 24.0).max(260.0);
-                let bar_h = 40.0;
-                let bar_pos = egui::Pos2::new(screen.left() + 12.0, screen.bottom() - bar_h - 10.0);
-                let bar_fill = if active_theme.is_dark_theme {
-                    Color32::from_rgba_unmultiplied(56, 61, 61, (230.0 * alpha) as u8)
-                } else {
-                    hex_to_color32_alpha(&active_theme.background_fade, (238.0 * alpha) as u8)
-                };
-                let bar_stroke = if active_theme.is_dark_theme {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, (36.0 * alpha) as u8)
-                } else {
-                    hex_to_color32_alpha(&active_theme.type_hyper_light, (210.0 * alpha) as u8)
-                };
-
-                egui::Area::new(egui::Id::new("rustnotes_bottom_hover_bar"))
-                    .fixed_pos(bar_pos)
-                    .order(egui::Order::Foreground)
-                    .show(ctx, |ui| {
-                        Frame::new()
-                            .fill(bar_fill)
-                            .stroke(Stroke::new(1.0_f32, bar_stroke))
-                            .corner_radius(CornerRadius::same(20))
-                            .inner_margin(Margin::symmetric(6, 5))
-                            .show(ui, |ui| {
-                                ui.set_min_size(Vec2::new(bar_w - 12.0, bar_h - 10.0));
-                                ui.set_max_size(Vec2::new(bar_w - 12.0, bar_h - 10.0));
-
-                                let rect = ui.max_rect();
-                                // Center date label
-                                let date_str = self
-                                    .current_ephemeral()
-                                    .updated_at
-                                    .with_timezone(&Local)
-                                    .format("%b %-d, %Y")
-                                    .to_string();
-                                let date_c = Color32::from_rgba_unmultiplied(
-                                    fg_subtle.r(),
-                                    fg_subtle.g(),
-                                    fg_subtle.b(),
-                                    (210.0 * alpha) as u8,
-                                );
-                                ui.painter().text(
-                                    rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    date_str,
-                                    egui::FontId::proportional(11.5),
-                                    date_c,
-                                );
-
-                                ui.horizontal_centered(|ui| {
-                                    // Left: Trash (click deletes, right-click opens The Void)
-                                    let trash_resp = paint_glass_circle_button(
-                                        ui,
-                                        "bot_btn_trash",
-                                        false,
-                                        alpha,
-                                        &active_theme,
-                                        "Delete Note (Cmd+D) · Right-click for The Void",
-                                        paint_icon_trash,
-                                    );
-                                    if trash_resp.clicked() {
-                                        let id = self.current_ephemeral().id.clone();
-                                        if self.settings.suppress_delete_warning {
-                                            self.delete_ephemeral_note(&id);
-                                            self.show_toast("Moved note to The Void", now_secs);
-                                        } else {
-                                            self.open_overlay(ActiveOverlay::ConfirmDelete(id));
-                                        }
-                                    }
-                                    if trash_resp.secondary_clicked() {
-                                        self.open_overlay(ActiveOverlay::Void);
-                                    }
-
-                                    // Optional running Timer or AutoPaste badge
-                                    if self.timer.status() != TimerStatus::Idle {
-                                        ui.add_space(6.0);
-                                        render_timer_pill(ui, &mut self.timer, &active_theme, &mut self.timer_ui);
-                                    }
-                                    if self.autopaste.active {
-                                        ui.add_space(6.0);
-                                        let blink = ((now_secs * 2.5) as i64) % 2 == 0;
-                                        let badge_bg = if blink {
-                                            accent1
-                                        } else {
-                                            hex_to_color32(&active_theme.accent1_secondary)
-                                        };
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new("AutoPaste")
-                                                        .size(10.5)
-                                                        .strong()
-                                                        .color(hex_to_color32(&active_theme.type_reverse)),
-                                                )
-                                                .fill(badge_bg)
-                                                .corner_radius(CornerRadius::same(10)),
-                                            )
-                                            .on_hover_text("Click to stop AutoPaste")
-                                            .clicked()
-                                        {
-                                            self.autopaste.stop();
-                                            self.show_toast("AutoPaste stopped", now_secs);
-                                        }
-                                    }
-
-                                    // Right cluster matching Antinote's 4 circular icons: Export, Split, Next, Prev
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-
-                                        let export_resp = paint_glass_circle_button(
-                                            ui,
-                                            "bot_btn_export",
-                                            self.active_overlay == ActiveOverlay::Export,
-                                            alpha,
-                                            &active_theme,
-                                            "Export & Actions",
-                                            paint_icon_export,
-                                        );
-                                        export_btn_rect = Some(export_resp.rect);
-                                        if export_resp.clicked() {
-                                            self.toggle_overlay(ActiveOverlay::Export);
-                                        }
-
-                                        if paint_glass_circle_button(
-                                            ui,
-                                            "bot_btn_split",
-                                            self.settings.split_screen,
-                                            alpha,
-                                            &active_theme,
-                                            "Toggle Split Screen (Cmd+Shift+T)",
-                                            paint_icon_split,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.toggle_split_screen();
-                                            self.slot_bar.touch(now_secs);
-                                        }
-
-                                        if paint_glass_circle_button(
-                                            ui,
-                                            "bot_btn_next",
-                                            false,
-                                            alpha,
-                                            &active_theme,
-                                            "Older Note (Cmd+])",
-                                            paint_icon_next_note,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.step_older();
-                                        }
-
-                                        if paint_glass_circle_button(
-                                            ui,
-                                            "bot_btn_prev",
-                                            false,
-                                            alpha,
-                                            &active_theme,
-                                            "Newer / New Note (Cmd+[)",
-                                            paint_icon_prev_note,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.step_newer_or_create();
-                                        }
-                                    });
-                                });
-                            });
-                    });
+    // Periodic auto-backup check (every 60s)
+    if now - s.last_backup_check_secs >= 60.0 {
+        s.last_backup_check_secs = now;
+        if should_auto_backup(s.last_backup_at, s.settings.backup_interval, Utc::now()) {
+            let db_path = s.data_dir.join("notes.db");
+            let backups_dir = s.data_dir.join("backups");
+            if create_backup(&db_path, &backups_dir, s.settings.backups_to_keep).is_ok() {
+                s.settings_ui.backups = list_backups(&backups_dir).unwrap_or_default();
+                s.last_backup_at = s.settings_ui.backups.first().map(|b| b.modified);
             }
         }
+    }
 
-        if self.active_overlay == ActiveOverlay::Export {
-            let opened_this_frame = self.overlay_opened_this_frame;
-            let menu_w = 186.0;
-            let popup_id = egui::Id::new("rustnotes_export_popup");
-            let est_h = ctx
-                .memory(|m| m.area_rect(popup_id))
-                .map_or(310.0, |r| r.height().max(260.0));
-            let anchor_bottom = export_btn_rect.map_or(screen.bottom() - 56.0, |r| r.top() - 8.0);
-            let menu_pos = egui::Pos2::new(
-                (screen.right() - menu_w - 14.0).max(screen.left() + 12.0),
-                (anchor_bottom - est_h).max(screen.top() + 16.0),
-            );
-            let menu_resp = egui::Area::new(popup_id)
-                .fixed_pos(menu_pos)
-                .order(egui::Order::Tooltip)
-                .show(ctx, |ui| {
-                    Frame::new()
-                        .fill(if active_theme.is_dark_theme {
-                            Color32::from_rgb(44, 48, 49)
-                        } else {
-                            hex_to_color32(&active_theme.background_fade)
-                        })
-                        .stroke(Stroke::new(1.0_f32, hairline))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::same(6))
-                        .shadow(egui::Shadow {
-                            offset: [0, 6],
-                            blur: 18,
-                            spread: 0,
-                            color: Color32::from_black_alpha(90),
-                        })
-                        .show(ui, |ui| {
-                            ui.set_width(menu_w);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                if menu_row(ui, "Export .txt", fg_main) {
-                                    self.export_current_note(ExportDestination::PlainText, now_secs);
-                                    self.close_overlay();
-                                }
-                                if menu_row(ui, "Export .md", fg_main) {
-                                    self.export_current_note(ExportDestination::Markdown, now_secs);
-                                    self.close_overlay();
-                                }
-                                if menu_row(ui, "Export .pdf", fg_main) {
-                                    self.export_current_note(ExportDestination::Pdf, now_secs);
-                                    self.close_overlay();
-                                }
-                                ui.separator();
-                                if menu_row(ui, "Send to Obsidian", fg_main) {
-                                    self.export_current_note(ExportDestination::Obsidian, now_secs);
-                                    self.close_overlay();
-                                }
-                                if menu_row(ui, "Send to Bear", fg_main) {
-                                    self.export_current_note(ExportDestination::Bear, now_secs);
-                                    self.close_overlay();
-                                }
-                                if menu_row(ui, "Custom URL Scheme", fg_main) {
-                                    self.export_current_note(ExportDestination::CustomUrl, now_secs);
-                                    self.close_overlay();
-                                }
-                                ui.separator();
-                                if menu_row(ui, "OCR Clipboard Image", fg_main) {
-                                    self.run_ocr_from_clipboard(now_secs);
-                                    self.close_overlay();
-                                }
-                                if menu_row(ui, "Export All (.zip)", fg_main) {
-                                    self.export_all_zip(now_secs);
-                                    self.close_overlay();
-                                }
-                                ui.separator();
-                                if menu_row(ui, "Search All Notes (Cmd+F)", fg_main) {
-                                    self.open_overlay(ActiveOverlay::Search);
-                                }
-                                if menu_row(ui, "Recover from The Void...", fg_main) {
-                                    self.open_overlay(ActiveOverlay::Void);
-                                }
-                            });
-                        });
-                });
-            if self.active_overlay == ActiveOverlay::Export {
-                self.overlay_opened_this_frame = false;
-                if ctx.input(|i| i.key_pressed(Key::Escape))
-                    || (!opened_this_frame
-                        && pointer_pressed_outside(ctx, menu_resp.response.rect, export_btn_rect))
+    dirty
+}
+
+/// Window-wide capture-phase keyboard shortcuts (`App::on_key_capture`).
+pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let now_secs = tx.t();
+
+    // Escape dismisses topmost modal/overlay
+    if ev.key == Key::Escape && ev.mods.is_empty() {
+        if s.settings_ui.open {
+            s.settings_ui.open = false;
+            s.focus_active_editor(tx);
+            return true;
+        }
+        if s.void_modal.open {
+            s.void_modal.open = false;
+            s.void_modal.confirm_empty = false;
+            s.focus_active_editor(tx);
+            return true;
+        }
+        if s.confirm_delete_id.is_some() {
+            s.confirm_delete_id = None;
+            s.focus_active_editor(tx);
+            return true;
+        }
+        if s.export_menu_open {
+            s.export_menu_open = false;
+            return true;
+        }
+        if s.timer_ui.fullscreen {
+            s.timer.stop();
+            s.timer_ui.fullscreen = false;
+            s.timer_ui.alert_banner = None;
+            return true;
+        }
+        if s.search_pane.open {
+            return handle_search_pane_key(s, ev, tx);
+        }
+        if s.find_bar.open {
+            s.find_bar.close();
+            s.focus_active_editor(tx);
+            return true;
+        }
+        return false;
+    }
+
+    // While a full modal or fullscreen timer is open, block global note shortcuts
+    if s.settings_ui.open
+        || s.void_modal.open
+        || s.confirm_delete_id.is_some()
+        || s.timer_ui.fullscreen
+    {
+        return false;
+    }
+    if s.search_pane.open {
+        if ev.is_command('f') && !ev.mods.shift {
+            s.search_pane.close();
+            s.focus_active_editor(tx);
+            return true;
+        }
+        return false;
+    }
+
+    if ev.mods.alt {
+        return false;
+    }
+
+    // Cmd/Ctrl+N create new ephemeral note
+    if ev.is_command('n') && !ev.mods.shift {
+        s.create_new_note_or_warn(now_secs);
+        s.focus_active_editor(tx);
+        return true;
+    }
+
+    // Cmd/Ctrl+[ previous (newer or create at front)
+    if ev.is_command('[') {
+        s.step_newer_or_create();
+        s.slot_bar.touch(now_secs);
+        s.focus_active_editor(tx);
+        return true;
+    }
+
+    // Cmd/Ctrl+] next (older, OR start a new note when at the end and current page has text)
+    if ev.is_command(']') {
+        s.step_older_or_create();
+        s.slot_bar.touch(now_secs);
+        s.focus_active_editor(tx);
+        return true;
+    }
+
+    // Cmd/Ctrl+Shift+1 promote current ephemeral note to front
+    if ev.is_command('1') && ev.mods.shift {
+        if s.promote_current_ephemeral() {
+            s.show_toast("Promoted note to front", now_secs);
+        }
+        return true;
+    }
+
+    // Cmd/Ctrl+1..9 jump to front or slotted note
+    if !ev.mods.shift {
+        for digit in '1'..='9' {
+            if ev.is_command(digit) {
+                let idx = (digit as u8 - b'1') as usize;
+                if idx == 0
+                    && !s.viewing_slotted
+                    && !s.settings.split_screen
+                    && (!s.settings.enable_slot_number_shortcuts || s.ephemeral_idx > 0)
                 {
-                    self.close_overlay();
-                    ctx.request_repaint();
+                    s.jump_to_front();
+                } else if s.viewing_slotted
+                    || s.settings.split_screen
+                    || s.settings.enable_slot_number_shortcuts
+                {
+                    if let Some(slot) = SlotIndex::new(idx as u8) {
+                        s.select_slot(slot, tx);
+                    }
                 }
+                return true;
             }
         }
+    }
 
-        // Floating Toast Pill (centered near bottom, matching Antinote)
-        if let Some((msg, shown_at)) = &self.toast {
-            let elapsed = (now_secs - shown_at).max(0.0);
-            let fade_out = if elapsed > 1.9 {
-                (1.0 - ((elapsed - 1.9) / 0.5) as f32).clamp(0.0, 1.0)
+    // Cmd+Shift+T toggle split screen / Cmd+T swap space
+    if ev.is_command('t') {
+        if ev.mods.shift {
+            s.toggle_split_screen();
+        } else {
+            s.swap_space();
+        }
+        s.slot_bar.touch(now_secs);
+        s.focus_active_editor(tx);
+        return true;
+    }
+
+    // Cmd+Shift+F Find & Replace / Cmd+F Search pane
+    if ev.is_command('f') {
+        s.export_menu_open = false;
+        if ev.mods.shift {
+            let sel = s.selected_text_in_active_pane();
+            s.find_bar.open_bar(sel);
+            s.recompute_find_matches();
+            tx.focus(FIND_INPUT_KEY, false);
+        } else {
+            s.search_pane.open_pane(s.viewing_slotted);
+            tx.focus(SEARCH_INPUT_KEY, false);
+        }
+        return true;
+    }
+
+    // Cmd+D delete current ephemeral note to The Void
+    if ev.is_command('d') && !ev.mods.shift {
+        if !s.viewing_slotted || (s.settings.split_screen && !s.active_pane_is_secondary) {
+            s.export_menu_open = false;
+            let id = s.current_ephemeral().id.clone();
+            if s.settings.suppress_delete_warning {
+                s.delete_ephemeral_note(&id);
+                s.show_toast("Moved note to The Void", now_secs);
             } else {
-                1.0
-            };
-            let toast_y_offset = if slot_anchor_rect.is_some() { -64.0 } else { -24.0 };
-            egui::Area::new(egui::Id::new("rustnotes_toast_pill"))
-                .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, toast_y_offset))
-                .order(egui::Order::Tooltip)
-                .interactable(false)
-                .show(ctx, |ui| {
-                    let pill_fill = if active_theme.is_dark_theme {
-                        Color32::from_rgba_unmultiplied(150, 152, 148, (220.0 * fade_out) as u8)
-                    } else {
-                        Color32::from_rgba_unmultiplied(45, 45, 45, (225.0 * fade_out) as u8)
-                    };
-                    let pill_fg = if active_theme.is_dark_theme {
-                        Color32::from_rgba_unmultiplied(22, 24, 24, (245.0 * fade_out) as u8)
-                    } else {
-                        Color32::from_rgba_unmultiplied(245, 245, 245, (245.0 * fade_out) as u8)
-                    };
-                    let pill_stroke = Color32::from_rgba_unmultiplied(255, 255, 255, (70.0 * fade_out) as u8);
-                    Frame::new()
-                        .fill(pill_fill)
-                        .stroke(Stroke::new(1.0_f32, pill_stroke))
-                        .corner_radius(CornerRadius::same(13))
-                        .inner_margin(Margin::symmetric(14, 5))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(msg)
-                                    .font(egui::FontId::monospace(11.5))
-                                    .color(pill_fg),
-                            );
-                        });
-                });
-        }
-
-        if !self.is_modal_open() {
-            if let Some(anchor) = slot_anchor_rect {
-                if let Some(chosen) = render_slot_bar(
-                    ctx,
-                    anchor,
-                    self.active_slot,
-                    &self.slotted,
-                    &self.settings,
-                    &active_theme,
-                    &mut self.slot_bar,
-                ) {
-                    self.active_slot = chosen;
-                }
+                s.confirm_delete_id = Some(id);
             }
         }
-
-        if self.active_overlay == ActiveOverlay::Settings {
-            let opened_this_frame = self.overlay_opened_this_frame;
-            let (settings_actions, closed) = render_settings_window(
-                ctx,
-                &mut self.settings_ui,
-                SettingsRenderCtx {
-                    settings: &mut self.settings,
-                    themes: &self.themes,
-                    extensions: &self.extensions,
-                    data_dir: &self.data_dir,
-                    active_theme: &active_theme,
-                    dismiss: OverlayDismissCtx {
-                        opened_this_frame,
-                        had_popup_open,
-                        trigger_rect: settings_btn_rect,
-                    },
-                },
-            );
-            self.overlay_opened_this_frame = false;
-            for act in settings_actions {
-                match act {
-                    SettingsAction::SettingsChanged => {
-                        self.save_settings();
-                        self.applied_theme_key = None;
-                    }
-                    SettingsAction::RefreshCurrencyRates => {
-                        match fetch_daily_rates(&self.settings) {
-                            Ok(rates) => {
-                                let now_utc = Utc::now();
-                                let count = rates.len();
-                                let _ = self.store.save_currency_rates(&rates, now_utc);
-                                self.currency_rates = rates;
-                                self.currency_updated_at = Some(now_utc);
-                                self.settings_ui.currency_status =
-                                    Some(format!("Updated {count} rates"));
-                                self.show_toast(
-                                    format!("Refreshed {count} currency rates"),
-                                    now_secs,
-                                );
-                            }
-                            Err(err) => {
-                                self.settings_ui.currency_status = Some(err.to_string());
-                            }
-                        }
-                    }
-                    SettingsAction::SaveCustomTheme(palette) => {
-                        match self.themes.save_custom_theme(palette.clone()) {
-                            Ok(path) => {
-                                if palette.is_dark_theme {
-                                    self.settings.dark_theme = palette.name.clone();
-                                } else {
-                                    self.settings.light_theme = palette.name.clone();
-                                }
-                                self.save_settings();
-                                self.applied_theme_key = None;
-                                self.show_toast(
-                                    format!("Saved theme to {}", path.display()),
-                                    now_secs,
-                                );
-                            }
-                            Err(err) => {
-                                self.show_toast(format!("Theme save failed: {err}"), now_secs)
-                            }
-                        }
-                    }
-                    SettingsAction::ReloadCustomThemes => {
-                        let warnings = self.themes.reload_custom_themes();
-                        self.applied_theme_key = None;
-                        if warnings.is_empty() {
-                            self.show_toast("Reloaded custom themes", now_secs);
-                        } else {
-                            self.show_toast(
-                                format!("Reloaded with {} warning(s)", warnings.len()),
-                                now_secs,
-                            );
-                        }
-                    }
-                    SettingsAction::BulkDeleteOlderThanDays(days) => {
-                        let cutoff = Utc::now() - ChronoDuration::days(days as i64);
-                        if let Ok(n) = self.store.expire_unmodified_before(cutoff) {
-                            self.reload_notes();
-                            self.show_toast(
-                                format!("Moved {n} old note(s) to The Void"),
-                                now_secs,
-                            );
-                        }
-                    }
-                    SettingsAction::OpenVoid => {
-                        self.open_overlay(ActiveOverlay::Void);
-                    }
-                    SettingsAction::EmptyVoid => {
-                        if let Ok(n) = self.store.empty_void() {
-                            self.void_notes_cache.clear();
-                            self.show_toast(
-                                format!("Emptied {n} note(s) from The Void"),
-                                now_secs,
-                            );
-                        }
-                    }
-                    SettingsAction::BackupNow => {
-                        if let Some(db_path) = self.store.db_path().map(Path::to_path_buf) {
-                            let backup_dir = self.data_dir.join("backups");
-                            match create_backup(
-                                &db_path,
-                                &backup_dir,
-                                self.settings.clamped_backups_to_keep(),
-                            ) {
-                                Ok(path) => {
-                                    self.last_backup_at = Some(Utc::now());
-                                    self.settings_ui.backups =
-                                        list_backups(&backup_dir).unwrap_or_default();
-                                    self.show_toast(
-                                        format!(
-                                            "Backup created: {}",
-                                            path.file_name()
-                                                .and_then(|n| n.to_str())
-                                                .unwrap_or("backup")
-                                        ),
-                                        now_secs,
-                                    );
-                                }
-                                Err(err) => {
-                                    self.show_toast(format!("Backup failed: {err}"), now_secs)
-                                }
-                            }
-                        }
-                    }
-                    SettingsAction::RestoreBackup(backup_path) => {
-                        if let Some(db_path) = self.store.db_path().map(Path::to_path_buf) {
-                            let backup_dir = self.data_dir.join("backups");
-                            match restore_backup(
-                                &backup_path,
-                                &db_path,
-                                &backup_dir,
-                                self.settings.clamped_backups_to_keep(),
-                            ) {
-                                Ok(_) => {
-                                    if let Ok(new_store) = NoteStore::open(&db_path) {
-                                        self.store = new_store;
-                                        self.reload_notes();
-                                        self.settings_ui.backups =
-                                            list_backups(&backup_dir).unwrap_or_default();
-                                        self.show_toast("Restored database from backup", now_secs);
-                                    }
-                                }
-                                Err(err) => {
-                                    self.show_toast(format!("Restore failed: {err}"), now_secs)
-                                }
-                            }
-                        }
-                    }
-                    SettingsAction::OpenFolder(path) => {
-                        let _ = std::fs::create_dir_all(&path);
-                        open_external_target(path.as_os_str());
-                    }
-                    SettingsAction::ReloadExtensions => {
-                        self.extensions.reload();
-                        self.show_toast("Reloaded extensions", now_secs);
-                    }
-                    SettingsAction::ExportNote(dest) => self.export_current_note(dest, now_secs),
-                    SettingsAction::ExportAllZip => self.export_all_zip(now_secs),
-                    SettingsAction::CopyText { text, label } => {
-                        copy_to_clipboard(&text);
-                        self.show_toast(format!("Copied {label}"), now_secs);
-                    }
-                }
-            }
-            if closed && self.active_overlay == ActiveOverlay::Settings {
-                self.close_overlay();
-                ctx.request_repaint();
-            }
-        }
-
-        if self.active_overlay == ActiveOverlay::Search {
-            let opened_this_frame = self.overlay_opened_this_frame;
-            let (search_action, closed) = render_search_pane(
-                ctx,
-                &self.ephemeral,
-                &self.slotted,
-                &self.settings,
-                &active_theme,
-                &mut self.search_pane,
-                opened_this_frame,
-            );
-            self.overlay_opened_this_frame = false;
-            match search_action {
-                SearchPaneAction::None => {}
-                SearchPaneAction::OpenNote(id) => self.open_note_by_id(&id),
-                SearchPaneAction::CreateFromQuery(text) => {
-                    if let Ok(note) = self.store.create_ephemeral(&text) {
-                        self.reload_notes();
-                        self.open_note_by_id(&note.id);
-                    }
-                }
-                SearchPaneAction::PromoteNote(id) => {
-                    if self.store.promote_to_front(&id).unwrap_or(false) {
-                        self.reload_notes();
-                        self.show_toast("Promoted note to front", now_secs);
-                    }
-                }
-                SearchPaneAction::DeleteNote(id) => {
-                    self.delete_ephemeral_note(&id);
-                    self.show_toast("Moved note to The Void", now_secs);
-                }
-                SearchPaneAction::PromoteSelected(ids) => {
-                    if let Ok(n) = self.store.promote_many_to_front(&ids) {
-                        self.reload_notes();
-                        self.show_toast(format!("Promoted {n} note(s)"), now_secs);
-                    }
-                }
-                SearchPaneAction::DeleteSelected(ids) => {
-                    if let Ok(n) = self.store.delete_many_to_void(&ids) {
-                        self.reload_notes();
-                        self.show_toast(format!("Moved {n} note(s) to The Void"), now_secs);
-                    }
-                }
-                SearchPaneAction::ReorderEphemeral(ordered) => {
-                    if self.store.reorder_ephemeral(&ordered).is_ok() {
-                        self.reload_notes();
-                    }
-                }
-                SearchPaneAction::ToggleCardView => {
-                    self.settings.search_card_view = !self.settings.search_card_view;
-                    self.save_settings();
-                }
-            }
-            if closed && self.active_overlay == ActiveOverlay::Search {
-                self.close_overlay();
-                ctx.request_repaint();
-            }
-        }
-
-        if self.active_overlay == ActiveOverlay::Void {
-            let opened_this_frame = self.overlay_opened_this_frame;
-            let (void_action, closed) = render_void_modal(
-                ctx,
-                &self.void_notes_cache,
-                &active_theme,
-                &mut self.void_modal,
-                opened_this_frame,
-            );
-            self.overlay_opened_this_frame = false;
-            match void_action {
-                VoidModalAction::None => {}
-                VoidModalAction::Restore(id) => {
-                    if let Ok(Some(restored)) = self.store.restore_from_void(&id) {
-                        self.reload_notes();
-                        self.open_note_by_id(&restored.id);
-                        self.show_toast("Restored note from The Void", now_secs);
-                    }
-                }
-                VoidModalAction::Destroy(id) => {
-                    if self.store.destroy_from_void(&id).unwrap_or(false) {
-                        self.void_notes_cache = self.store.list_void().unwrap_or_default();
-                        self.show_toast("Permanently destroyed note", now_secs);
-                    }
-                }
-                VoidModalAction::EmptyAll => {
-                    if let Ok(n) = self.store.empty_void() {
-                        self.void_notes_cache.clear();
-                        self.show_toast(format!("Emptied {n} note(s) from The Void"), now_secs);
-                    }
-                }
-            }
-            if closed && self.active_overlay == ActiveOverlay::Void {
-                self.close_overlay();
-                ctx.request_repaint();
-            }
-        }
-
-        if let ActiveOverlay::ConfirmDelete(pending_id) = self.active_overlay.clone() {
-            let opened_this_frame = self.overlay_opened_this_frame;
-            let mut suppress = self.settings.suppress_delete_warning;
-            egui::Area::new(egui::Id::new("rustnotes_delete_scrim"))
-                .fixed_pos(screen.min)
-                .order(egui::Order::Foreground)
-                .show(ctx, |ui| {
-                    let (r, _) =
-                        ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
-                    ui.painter()
-                        .rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(120));
-                });
-
-            let dialog_resp = egui::Area::new(egui::Id::new("rustnotes_delete_dialog"))
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .order(egui::Order::Tooltip)
-                .show(ctx, |ui| {
-                    Frame::new()
-                        .fill(if active_theme.is_dark_theme {
-                            Color32::from_rgb(38, 40, 41)
-                        } else {
-                            hex_to_color32(&active_theme.background)
-                        })
-                        .stroke(Stroke::new(1.0_f32, hairline))
-                        .corner_radius(CornerRadius::same(14))
-                        .inner_margin(Margin::same(20))
-                        .shadow(egui::Shadow {
-                            offset: [0, 12],
-                            blur: 32,
-                            spread: 0,
-                            color: Color32::from_black_alpha(110),
-                        })
-                        .show(ui, |ui| {
-                            ui.set_width(260.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    RichText::new("Delete Note").size(15.0).strong().color(fg_main),
-                                );
-                                ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new("Impermanence will set you free.")
-                                        .size(12.5)
-                                        .color(fg_subtle),
-                                );
-                                ui.add_space(12.0);
-                                if ui.checkbox(&mut suppress, "Don't ask again.").changed() {
-                                    self.settings.suppress_delete_warning = suppress;
-                                    self.save_settings();
-                                }
-                                ui.add_space(14.0);
-                                ui.horizontal(|ui| {
-                                    let btn_w = 124.0;
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("Cancel").size(12.5).color(fg_main),
-                                            )
-                                            .fill(if active_theme.is_dark_theme {
-                                                Color32::from_rgb(58, 60, 62)
-                                            } else {
-                                                hex_to_color32(&active_theme.background_fade)
-                                            })
-                                            .corner_radius(CornerRadius::same(8))
-                                            .min_size(Vec2::new(btn_w, 30.0)),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.close_overlay();
-                                    }
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("Send to The Void")
-                                                    .size(12.5)
-                                                    .strong()
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(Color32::from_rgb(10, 132, 255))
-                                            .corner_radius(CornerRadius::same(8))
-                                            .min_size(Vec2::new(btn_w, 30.0)),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.delete_ephemeral_note(&pending_id);
-                                        self.close_overlay();
-                                        self.show_toast("Sent to The Void", now_secs);
-                                    }
-                                });
-                            });
-                        });
-                });
-            self.overlay_opened_this_frame = false;
-            if matches!(self.active_overlay, ActiveOverlay::ConfirmDelete(_))
-                && (ctx.input(|i| i.key_pressed(Key::Escape))
-                    || (!opened_this_frame
-                        && pointer_pressed_outside(ctx, dialog_resp.response.rect, None)))
-            {
-                self.close_overlay();
-                ctx.request_repaint();
-            }
-        }
+        return true;
     }
-}
 
-fn move_toward(current: f32, target: f32, max_delta: f32) -> f32 {
-    if (target - current).abs() <= max_delta {
-        target
-    } else if target > current {
-        current + max_delta
-    } else {
-        current - max_delta
+    // Cmd+P toggle always-on-top pin
+    if ev.is_command('p') && !ev.mods.shift {
+        s.toggle_pin(now_secs);
+        return true;
     }
-}
 
-fn menu_row(ui: &mut egui::Ui, label: &str, fg: Color32) -> bool {
-    ui.add(
-        egui::Button::new(RichText::new(label).size(12.5).color(fg))
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(6))
-            .min_size(Vec2::new(ui.available_width(), 24.0)),
-    )
-    .clicked()
-}
-
-fn paint_glass_circle_button(
-    ui: &mut egui::Ui,
-    id_salt: &str,
-    active: bool,
-    alpha: f32,
-    theme: &ThemePalette,
-    tooltip: &str,
-    draw_icon: fn(&egui::Painter, egui::Pos2, Color32),
-) -> egui::Response {
-    let size = Vec2::splat(28.0);
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    let hovered = resp.hovered();
-
-    let (fill, rim, icon_c) = if active {
-        let hi = hex_to_color32(&theme.type_highlight);
-        let fill_c = Color32::from_rgba_unmultiplied(hi.r(), hi.g(), hi.b(), (62.0 * alpha) as u8);
-        let rim_c = Color32::from_rgba_unmultiplied(hi.r(), hi.g(), hi.b(), (180.0 * alpha) as u8);
-        let ic = Color32::from_rgba_unmultiplied(hi.r(), hi.g(), hi.b(), (245.0 * alpha) as u8);
-        (fill_c, rim_c, ic)
-    } else if theme.is_dark_theme {
-        let base_a = if hovered { 215.0 } else { 175.0 };
-        let fill_c = Color32::from_rgba_unmultiplied(72, 77, 77, (base_a * alpha) as u8);
-        let rim_c = Color32::from_rgba_unmultiplied(
-            255,
-            255,
-            255,
-            (if hovered { 75.0 } else { 40.0 } * alpha) as u8,
-        );
-        let ic = Color32::from_rgba_unmultiplied(
-            232,
-            236,
-            238,
-            (if hovered { 245.0 } else { 195.0 } * alpha) as u8,
-        );
-        (fill_c, rim_c, ic)
-    } else {
-        let bg = hex_to_color32(&theme.background_fade);
-        let fg = hex_to_color32(&theme.type_main);
-        let br = hex_to_color32(&theme.type_hyper_light);
-        let fill_c = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), (230.0 * alpha) as u8);
-        let rim_c = Color32::from_rgba_unmultiplied(br.r(), br.g(), br.b(), (210.0 * alpha) as u8);
-        let ic = Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), (215.0 * alpha) as u8);
-        (fill_c, rim_c, ic)
-    };
-
-    let painter = ui.painter();
-    let c = rect.center();
-    let r = size.x * 0.5;
-    painter.circle_filled(c, r, fill);
-    painter.circle_stroke(c, r - 0.5, Stroke::new(1.0_f32, rim));
-    draw_icon(painter, c, icon_c);
-    let _ = id_salt;
-    resp.on_hover_text(tooltip)
-}
-
-fn paint_icon_sliders(p: &egui::Painter, c: egui::Pos2, color: Color32) {
-    let st = Stroke::new(1.25_f32, color);
-    for (dy, knob_x) in [(-4.0, -2.5), (0.0, 2.5), (4.0, -1.0)] {
-        let y = c.y + dy;
-        p.line_segment([egui::Pos2::new(c.x - 6.0, y), egui::Pos2::new(c.x + 6.0, y)], st);
-        p.circle_filled(egui::Pos2::new(c.x + knob_x, y), 1.9, color);
+    // Cmd++ / Cmd+= / Cmd+- adjust font size
+    if ev.is_command('+') || ev.is_command('=') {
+        s.settings.increase_text_size();
+        s.save_settings();
+        return true;
     }
+    if ev.is_command('-') {
+        s.settings.decrease_text_size();
+        s.save_settings();
+        return true;
+    }
+
+    // Cmd+S quick export
+    if ev.is_command('s') && !ev.mods.shift {
+        let dest = s
+            .settings
+            .quick_export_destination
+            .unwrap_or(ExportDestination::Markdown);
+        s.export_current_note(dest, now_secs);
+        return true;
+    }
+
+    // Cmd+, Settings
+    if ev.is_command(',') && !ev.mods.shift {
+        s.export_menu_open = false;
+        s.settings_ui.open = !s.settings_ui.open;
+        if s.settings_ui.open {
+            s.settings_ui.backups =
+                list_backups(&s.data_dir.join("backups")).unwrap_or_default();
+        }
+        return true;
+    }
+
+    // Cmd+W close window
+    if ev.is_command('w') && !ev.mods.shift {
+        tx.close_window();
+        return true;
+    }
+
+    false
 }
 
-fn paint_icon_planet(p: &egui::Painter, c: egui::Pos2, color: Color32) {
-    let st = Stroke::new(1.25_f32, color);
-    p.circle_stroke(c, 4.3, st);
-    p.line_segment(
-        [
-            egui::Pos2::new(c.x - 7.0, c.y + 3.2),
-            egui::Pos2::new(c.x + 7.0, c.y - 3.2),
-        ],
-        st,
-    );
-}
+/// Root Rune view function.
+pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
+    let system_dark = cx.system_dark();
+    let chrome_insets = cx.chrome_insets();
+    let titlebar_leading = chrome_insets.leading.max(cx.titlebar_inset());
+    let active_theme = s.active_theme(system_dark);
 
-fn paint_icon_compose(p: &egui::Painter, c: egui::Pos2, color: Color32) {
-    let st = Stroke::new(1.25_f32, color);
-    let r = egui::Rect::from_center_size(egui::Pos2::new(c.x - 0.5, c.y + 0.5), Vec2::splat(11.0));
-    p.line_segment([r.left_top(), r.left_bottom()], st);
-    p.line_segment([r.left_bottom(), r.right_bottom()], st);
-    p.line_segment([r.right_bottom(), egui::Pos2::new(r.right(), r.center().y)], st);
-    p.line_segment([r.left_top(), egui::Pos2::new(r.center().x, r.top())], st);
-    p.line_segment(
-        [
-            egui::Pos2::new(c.x - 1.5, c.y + 1.5),
-            egui::Pos2::new(c.x + 5.8, c.y - 5.8),
-        ],
-        Stroke::new(1.4_f32, color),
-    );
-}
+    // Fullscreen timer mode takes over the canvas
+    if s.timer_ui.fullscreen && s.timer.status() != TimerStatus::Idle {
+        return view_fullscreen_timer(&s.timer, &active_theme, &s.timer_ui);
+    }
 
-fn paint_icon_pin(p: &egui::Painter, c: egui::Pos2, color: Color32) {
-    let st = Stroke::new(1.25_f32, color);
-    p.circle_stroke(egui::Pos2::new(c.x, c.y - 3.2), 2.8, st);
-    p.line_segment(
-        [
-            egui::Pos2::new(c.x, c.y - 0.4),
-            egui::Pos2::new(c.x, c.y + 6.2),
-        ],
-        st,
-    );
-    p.line_segment(
-        [
-            egui::Pos2::new(c.x - 3.2, c.y + 1.5),
-            egui::Pos2::new(c.x + 3.2, c.y + 1.5),
-        ],
-        st,
-    );
-}
-
-fn paint_icon_trash(p: &egui::Painter, c: egui::Pos2, color: Color32) {
-    let st = Stroke::new(1.2_f32, color);
-    p.line_segment(
-        [
-            egui::Pos2::new(c.x - 5.5, c.y - 3.5),
-            egui::Pos2::new(c.x + 5.5, c.y - 3.5),
-        ],
-        st,
-    );
-    p.line_segment(
-        [
-            egui::Pos2::new(c.x - 2.0, c.y - 5.5),
-            egui::Pos2::new(c.x + 2.0, c.y - 5.5),
-        ],
-        st,
-    );
-    let body = egui::Rect::from_min_max(
-        egui::Pos2::new(c.x - 4.2, c.y - 3.2),
-        egui::Pos2::new(c.x + 4.2, c.y + 5.5),
-    );
-    p.rect_stroke(body, CornerRadius::same(1), st, egui::StrokeKind::Inside);
-    p.line_segment(
-        [
-            egui::Pos2::new(c.x - 1.5, c.y - 1.2),
-            egui::Pos2::new(c.x - 1.5, c.y + 3.6),
-        ],
-        Stroke::new(1.0_f32, color),
-    );
-    p.line_segment(
-        [
-            egui::Pos2::new(c.x + 1.5, c.y - 1.2),
-            egui::Pos2::new(c.x + 1.5, c.y + 3.6),
-        ],
-        Stroke::new(1.0_f32, color),
-    );
-}
-
-fn paint_icon_prev_note(p: &egui::Painter, c: egui::Pos2, color: Color32) {
-    let st = Stroke::new(1.25_f32, color);
-    p.line_segment(
-        [
-            egui::Pos2::new(c.x - 4.2, c.y - 4.5),
-            egui::Pos2::new(c.x - 4.2, c.y + 4.5),
-        ],
-        st,
-    );
-    let pts = vec![
-        egui::Pos2::new(c.x + 4.2, c.y - 4.0),
-        egui::Pos2::new(c.x - 1.8, c.y),
-        egui::Pos2::new(c.x + 4.2, c.y + 4.0),
-    ];
-    p.add(egui::Shape::closed_line(pts, st));
-}
-
-fn paint_icon_next_note(p: &egui::Painter, c: egui::Pos2, color: Color32) {
-    let st = Stroke::new(1.25_f32, color);
-    p.line_segment(
-        [
-            egui::Pos2::new(c.x + 4.2, c.y - 4.5),
-            egui::Pos2::new(c.x + 4.2, c.y + 4.5),
-        ],
-        st,
-    );
-    let pts = vec![
-        egui::Pos2::new(c.x - 4.2, c.y - 4.0),
-        egui::Pos2::new(c.x + 1.8, c.y),
-        egui::Pos2::new(c.x - 4.2, c.y + 4.0),
-    ];
-    p.add(egui::Shape::closed_line(pts, st));
-}
-
-fn paint_icon_split(p: &egui::Painter, c: egui::Pos2, color: Color32) {
-    let st = Stroke::new(1.2_f32, color);
-    let box_r = egui::Rect::from_center_size(c, Vec2::new(11.0, 10.0));
-    p.rect_stroke(box_r, CornerRadius::same(2), st, egui::StrokeKind::Inside);
-    p.line_segment(
-        [
-            egui::Pos2::new(box_r.left(), c.y),
-            egui::Pos2::new(box_r.right(), c.y),
-        ],
-        st,
-    );
-}
-
-fn paint_icon_export(p: &egui::Painter, c: egui::Pos2, color: Color32) {
-    let st = Stroke::new(1.25_f32, color);
-    let r = egui::Rect::from_min_max(
-        egui::Pos2::new(c.x - 5.0, c.y - 1.5),
-        egui::Pos2::new(c.x + 5.0, c.y + 5.5),
-    );
-    p.line_segment([r.left_top(), r.left_bottom()], st);
-    p.line_segment([r.left_bottom(), r.right_bottom()], st);
-    p.line_segment([r.right_bottom(), r.right_top()], st);
-    p.line_segment(
-        [
-            egui::Pos2::new(c.x, c.y + 2.0),
-            egui::Pos2::new(c.x, c.y - 5.5),
-        ],
-        st,
-    );
-    p.line_segment(
-        [
-            egui::Pos2::new(c.x - 3.0, c.y - 2.5),
-            egui::Pos2::new(c.x, c.y - 5.5),
-        ],
-        st,
-    );
-    p.line_segment(
-        [
-            egui::Pos2::new(c.x + 3.0, c.y - 2.5),
-            egui::Pos2::new(c.x, c.y - 5.5),
-        ],
-        st,
-    );
-}
-
-pub fn apply_stationery_visuals(
-    ctx: &egui::Context,
-    theme: &ThemePalette,
-    settings: &Settings,
-) {
-    let mut visuals = if theme.is_dark_theme {
-        egui::Visuals::dark()
-    } else {
-        egui::Visuals::light()
-    };
-
-    let bg = hex_to_color32(&theme.background);
-    let fade = hex_to_color32(&theme.background_fade);
-    let fg = hex_to_color32(&theme.type_main);
-    let subtle = hex_to_color32(&theme.type_subtle);
-    let border = hex_to_color32(&theme.type_hyper_light);
-    let focus_accent = hex_to_color32(&theme.accent2_main);
-    let sel_bg = hex_to_color32_alpha(&theme.accent2_main, 68);
-
-    let panel_alpha = if settings.translucent_mode {
-        (settings.translucency_opacity.clamp(0.25, 1.0) * 255.0) as u8
+    let bg_alpha = if s.settings.translucent_mode {
+        (s.settings.translucency_opacity.clamp(0.25, 1.0) * 255.0) as u8
     } else {
         255
     };
-    visuals.panel_fill = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), panel_alpha);
-    visuals.window_fill = bg;
-    visuals.extreme_bg_color = fade;
-    visuals.faint_bg_color = fade;
-    visuals.override_text_color = Some(fg);
-    visuals.window_stroke = Stroke::new(1.0_f32, border);
-    visuals.window_corner_radius = CornerRadius::same(10);
-    visuals.selection.bg_fill = sel_bg;
-    visuals.selection.stroke = Stroke::new(1.0_f32, focus_accent);
+    let root_bg = hex_to_color_alpha(&active_theme.background, bg_alpha);
+    let hairline = if active_theme.is_dark_theme {
+        Color::srgba_u8(255, 255, 255, 26)
+    } else {
+        hex_to_color(&active_theme.type_hyper_light)
+    };
+    let active_find = s.find_bar.active_match();
 
-    visuals.widgets.noninteractive.bg_fill = fade;
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, fg);
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, border);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+    // Main editor canvas (single or split screen)
+    let workspace = if s.settings.split_screen {
+        let eph_theme = s.themes.resolve_for_space(&s.settings, false, system_dark);
+        let slot_theme = s.themes.resolve_for_space(&s.settings, true, system_dark);
+        let eph_note = s.current_ephemeral();
+        let slot_note = s.current_slotted();
+        let slot_paper = s.settings.slotted_paper_type.unwrap_or(s.settings.paper_type);
 
-    visuals.widgets.inactive.bg_fill = fade;
-    visuals.widgets.inactive.weak_bg_fill = fade;
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, fg);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, border);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(7);
+        let eph_pane = view_note_pane(
+            false,
+            &eph_note.id,
+            &eph_note.content,
+            s.settings.paper_type,
+            &s.settings,
+            eph_theme,
+            &s.currency_rates,
+            &s.extensions,
+            if !s.active_pane_is_secondary {
+                &s.find_bar.matches
+            } else {
+                &[]
+            },
+            if !s.active_pane_is_secondary {
+                active_find.as_ref()
+            } else {
+                None
+            },
+            &s.primary_pane,
+        );
 
-    visuals.widgets.hovered.bg_fill = hex_to_color32(&theme.accent1_tertiary);
-    visuals.widgets.hovered.weak_bg_fill = hex_to_color32(&theme.accent1_tertiary);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, fg);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, focus_accent);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(7);
+        let slot_pane = view_note_pane(
+            true,
+            &slot_note.id,
+            &slot_note.content,
+            slot_paper,
+            &s.settings,
+            slot_theme,
+            &s.currency_rates,
+            &s.extensions,
+            if s.active_pane_is_secondary {
+                &s.find_bar.matches
+            } else {
+                &[]
+            },
+            if s.active_pane_is_secondary {
+                active_find.as_ref()
+            } else {
+                None
+            },
+            &s.secondary_pane,
+        );
 
-    visuals.widgets.active.bg_fill = focus_accent;
-    visuals.widgets.active.weak_bg_fill = focus_accent;
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, hex_to_color32(&theme.type_reverse));
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, focus_accent);
-    visuals.widgets.active.corner_radius = CornerRadius::same(7);
+        let slot_wrapped = el()
+            .key("split-slot-wrap")
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .child(slot_pane)
+            .child(
+                el()
+                    .key("split-slot-stripe")
+                    .pin(None, Some(0.0), Some(0.0), Some(0.0))
+                    .w(3.0)
+                    .fill(hex_to_color(&slot_theme.accent1_main).alpha(0.6)),
+            );
 
-    visuals.hyperlink_color = focus_accent;
-    visuals.warn_fg_color = hex_to_color32(&theme.accent5_main);
-    visuals.error_fg_color = hex_to_color32(&theme.accent1_main);
-    visuals.text_cursor.stroke = Stroke::new(1.5_f32, hex_to_color32(&theme.type_highlight));
+        if s.settings.split_horizontally {
+            row()
+                .key("split-horiz")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(el().grow(1.0).min_w(0.0).min_h(0.0).child(eph_pane))
+                .child(el().w(1.0).h_full().fill(hairline))
+                .child(slot_wrapped)
+        } else {
+            col()
+                .key("split-vert")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(el().w_full().grow(1.0).min_h(0.0).child(eph_pane))
+                .child(el().w_full().h(1.0).fill(hairline))
+                .child(slot_wrapped)
+        }
+    } else {
+        let note = if s.viewing_slotted {
+            s.current_slotted()
+        } else {
+            s.current_ephemeral()
+        };
+        let paper = if s.viewing_slotted {
+            s.settings.slotted_paper_type.unwrap_or(s.settings.paper_type)
+        } else {
+            s.settings.paper_type
+        };
+        let mut pane_wrap = el()
+            .key("single-pane-wrap")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(view_note_pane(
+                false,
+                &note.id,
+                &note.content,
+                paper,
+                &s.settings,
+                &active_theme,
+                &s.currency_rates,
+                &s.extensions,
+                &s.find_bar.matches,
+                active_find.as_ref(),
+                &s.primary_pane,
+            ));
+        if s.viewing_slotted {
+            pane_wrap = pane_wrap.child(
+                el()
+                    .key("slotted-edge-stripe")
+                    .pin(None, Some(0.0), Some(0.0), Some(0.0))
+                    .w(3.0)
+                    .fill(hex_to_color(&active_theme.accent1_main).alpha(0.6)),
+            );
+        }
+        pane_wrap
+    };
 
-    let mut style = (*ctx.style()).clone();
-    style.visuals = visuals;
-    style.spacing.item_spacing = Vec2::new(7.0, 5.0);
-    style.spacing.button_padding = Vec2::new(7.0, 3.0);
-    style.interaction.tooltip_delay = 0.35;
-    let _ = subtle;
-    ctx.set_style(style);
+    let mut main_stack = col()
+        .key("main-stack")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .fill(root_bg)
+        .on_window_focus(|s: &mut RustNotesApp, focused, _| {
+            if focused {
+                s.check_focus_regained(Utc::now());
+            } else {
+                s.export_menu_open = false;
+                s.primary_pane.dismiss_popovers();
+                s.secondary_pane.dismiss_popovers();
+                s.focus_lost_at = Some(Utc::now());
+                if s.settings.hide_on_blur {
+                    s.window_visible = false;
+                    if let Some(wh) = &s.window_handle {
+                        wh.hide();
+                    }
+                }
+            }
+        })
+        .on_drop_files(|s: &mut RustNotesApp, paths, tx| {
+            s.handle_dropped_files(paths, tx.t());
+        })
+        .on_wheel_handler(WheelHandler::new(|s: &mut RustNotesApp, ev, tx| {
+            let dx = ev.dx;
+            let dy = ev.dy;
+            if dx.abs() > dy.abs() * 1.35 && dx.abs() > 2.5 {
+                let now = tx.t();
+                s.swipe_accum_x += dx;
+                if (now - s.last_swipe_secs) > 0.35 && s.swipe_accum_x.abs() >= 65.0 {
+                    if s.swipe_accum_x > 0.0 {
+                        s.step_newer_or_create();
+                    } else {
+                        s.step_older_or_create();
+                    }
+                    s.slot_bar.touch(now);
+                    s.swipe_accum_x = 0.0;
+                    s.last_swipe_secs = now;
+                }
+                return true;
+            }
+            s.swipe_accum_x *= 0.8;
+            false
+        }))
+        .child(workspace);
+
+    // Bottom Find & Replace bar (docked below workspace)
+    if let Some(find_el) = view_find_bar(&s.find_bar, &active_theme) {
+        main_stack = main_stack.child(find_el);
+    }
+
+    // Floating top chrome bar (hover-revealed + always accessible)
+    main_stack = main_stack.child(view_top_chrome(
+        s,
+        &active_theme,
+        chrome_insets,
+        titlebar_leading,
+    ));
+
+    // Floating bottom chrome bar (when Find bar is closed)
+    if !s.find_bar.open {
+        main_stack = main_stack.child(view_bottom_chrome(s, &active_theme));
+    }
+
+    // Floating planet slot bar (when Slotted or split screen)
+    if (s.viewing_slotted || s.settings.split_screen) && !s.find_bar.open {
+        if let Some(sb) = view_slot_bar(
+            s.active_slot,
+            &s.slotted,
+            &s.settings,
+            &active_theme,
+            &s.slot_bar,
+            s.last_clock_secs,
+        ) {
+            main_stack = main_stack.child(sb);
+        }
+    }
+
+    // Export popup menu
+    if s.export_menu_open {
+        main_stack = main_stack.child(view_export_popup(s, &active_theme, hairline));
+    }
+
+    // Delete confirmation modal
+    if let Some(del_id) = &s.confirm_delete_id {
+        main_stack = main_stack.child(view_delete_confirm_modal(del_id.clone(), &active_theme));
+    }
+
+    // Search modal
+    if let Some(sp) = view_search_pane(
+        &s.ephemeral,
+        &s.slotted,
+        &s.settings,
+        &active_theme,
+        &s.search_pane,
+    ) {
+        main_stack = main_stack.child(sp);
+    }
+
+    // Void recovery modal
+    if let Some(vm) = view_void_modal(&s.void_notes_cache, &s.void_modal) {
+        main_stack = main_stack.child(vm);
+    }
+
+    // Settings modal
+    if let Some(sm) = view_settings_modal(
+        &s.settings,
+        &s.themes,
+        &s.extensions,
+        &s.data_dir,
+        &active_theme,
+        &s.settings_ui,
+    ) {
+        main_stack = main_stack.child(sm);
+    }
+
+    // Toast notification pill
+    if let Some((msg, _)) = &s.toast {
+        let toast_bg = if active_theme.is_dark_theme {
+            Color::srgba_u8(46, 50, 52, 240)
+        } else {
+            hex_to_color(&active_theme.type_main).alpha(0.92)
+        };
+        let toast_fg = if active_theme.is_dark_theme {
+            hex_to_color(&active_theme.type_highlight)
+        } else {
+            hex_to_color(&active_theme.background)
+        };
+        main_stack = main_stack.child(
+            row()
+                .key("toast-anchor")
+                .pin(Some(0.0), None, Some(0.0), Some(56.0))
+                .justify_center()
+                .child(
+                    el()
+                        .key("toast-pill")
+                        .px(14.0)
+                        .py(6.0)
+                        .radius(14.0)
+                        .fill(toast_bg)
+                        .shadow(4.0, 14.0, Color::srgba_u8(0, 0, 0, 90))
+                        .child(text(msg.clone()).font(ui_text_style(11.5, true)).color(toast_fg)),
+                ),
+        );
+    }
+
+    main_stack
 }
 
-fn copy_to_clipboard(text: &str) {
-    if let Ok(mut cb) = arboard::Clipboard::new() {
-        let _ = cb.set_text(text.to_owned());
+fn view_top_chrome(
+    s: &RustNotesApp,
+    theme: &ThemePalette,
+    insets: rune::ChromeInsets,
+    titlebar_leading: f32,
+) -> El {
+    let fg = hex_to_color(&theme.type_main);
+    let subtle = hex_to_color(&theme.type_subtle);
+    let accent = hex_to_color(&theme.accent1_main);
+    let pill_bg = if theme.is_dark_theme {
+        Color::srgba_u8(46, 50, 52, 200)
+    } else {
+        hex_to_color(&theme.background_fade).alpha(0.92)
+    };
+    let border = if theme.is_dark_theme {
+        Color::srgba_u8(255, 255, 255, 24)
+    } else {
+        hex_to_color(&theme.type_hyper_light)
+    };
+    let active_alpha = if s.top_chrome_hovered || s.settings.pinned || s.timer.status() != TimerStatus::Idle {
+        1.0
+    } else {
+        0.55
+    };
+
+    let space_label = if s.settings.split_screen {
+        "Split"
+    } else if s.viewing_slotted {
+        s.active_slot.planet_name()
+    } else {
+        "Notes"
+    };
+
+    let top_btn = |key: &str, label: &str, active: bool| {
+        el()
+            .key(key)
+            .role("button")
+            .label(label)
+            .h(24.0)
+            .px(8.0)
+            .center()
+            .radius(12.0)
+            .fill(if active { accent.alpha(0.22) } else { pill_bg })
+            .border(1.0, if active { accent } else { border })
+            .hover(accent.alpha(0.16))
+            .cursor(Cursor::Pointer)
+            .child(
+                text(label)
+                    .font(ui_text_style(11.0, active))
+                    .color(if active { accent } else { fg }),
+            )
+    };
+
+    let left = row()
+        .gap(5.0)
+        .items_center()
+        .child(
+            top_btn("top-btn-space", space_label, s.viewing_slotted).on_press(
+                |s: &mut RustNotesApp, tx: &mut Tx| {
+                    s.swap_space();
+                    s.slot_bar.touch(tx.t());
+                },
+            ),
+        )
+        .child(top_btn("top-btn-search", "Search", false).on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+            s.search_pane.open_pane(s.viewing_slotted);
+            tx.focus(SEARCH_INPUT_KEY, false);
+        }));
+
+    let center = if let Some(tp) = view_timer_pill(&s.timer, theme) {
+        tp
+    } else {
+        el().grow(1.0).h(24.0).window_drag()
+    };
+
+    let right = row()
+        .gap(5.0)
+        .items_center()
+        .child(top_btn("top-btn-void", "Void", false).on_press(|s: &mut RustNotesApp| {
+            s.void_notes_cache = s.store.list_void().unwrap_or_default();
+            s.void_modal.open = true;
+        }))
+        .child(top_btn("top-btn-settings", "Settings", false).on_press(|s: &mut RustNotesApp| {
+            s.settings_ui.open = true;
+            s.settings_ui.backups = list_backups(&s.data_dir.join("backups")).unwrap_or_default();
+        }))
+        .child(
+            top_btn(
+                "top-btn-pin",
+                if s.settings.pinned { "Pinned" } else { "Pin" },
+                s.settings.pinned,
+            )
+            .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+                s.toggle_pin(tx.t());
+            }),
+        );
+
+    let _ = subtle;
+
+    let bar_h = insets.height.max(36.0);
+    let pad_left = if titlebar_leading > 0.0 {
+        titlebar_leading + 10.0
+    } else {
+        12.0
+    };
+    let pad_right = if insets.trailing > 0.0 {
+        insets.trailing + 10.0
+    } else {
+        12.0
+    };
+
+    row()
+        .key("top-chrome-bar")
+        .pin(Some(0.0), Some(insets.top), Some(0.0), None)
+        .h(bar_h)
+        .pl(pad_left)
+        .pr(pad_right)
+        .gap(6.0)
+        .items_center()
+        .justify_between()
+        .window_drag()
+        .opacity(active_alpha)
+        .motion(motion::SNAPPY)
+        .on_hover_change(|s: &mut RustNotesApp, h, _| {
+            s.top_chrome_hovered = h;
+        })
+        .child(left)
+        .child(center)
+        .child(right)
+}
+
+fn view_bottom_chrome(s: &RustNotesApp, theme: &ThemePalette) -> El {
+    let fg = hex_to_color(&theme.type_main);
+    let subtle = hex_to_color(&theme.type_subtle);
+    let accent = hex_to_color(&theme.accent1_main);
+    let pill_bg = if theme.is_dark_theme {
+        Color::srgba_u8(46, 50, 52, 210)
+    } else {
+        hex_to_color(&theme.background_fade).alpha(0.92)
+    };
+    let border = if theme.is_dark_theme {
+        Color::srgba_u8(255, 255, 255, 24)
+    } else {
+        hex_to_color(&theme.type_hyper_light)
+    };
+    let alpha = if s.bottom_chrome_hovered || s.export_menu_open || s.autopaste.active {
+        1.0
+    } else {
+        0.62
+    };
+
+    let counter_text = if s.viewing_slotted && !s.settings.split_screen {
+        format!("Slot {} / 9 · {}", s.active_slot.get() + 1, s.active_slot.planet_name())
+    } else if s.settings.show_note_count {
+        format!("{} / {}", s.ephemeral_idx + 1, s.ephemeral.len())
+    } else {
+        String::new()
+    };
+
+    let mut left = row().gap(8.0).items_center();
+    if !counter_text.is_empty() {
+        left = left.child(
+            text(counter_text)
+                .font(ui_text_style(11.0, false).mono())
+                .color(subtle),
+        );
+    }
+    if s.autopaste.active {
+        left = left.child(
+            el()
+                .key("bot-autopaste-pill")
+                .role("button")
+                .label("Stop AutoPaste")
+                .px(8.0)
+                .py(2.0)
+                .radius(10.0)
+                .fill(accent.alpha(0.22))
+                .border(1.0, accent)
+                .cursor(Cursor::Pointer)
+                .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+                    s.autopaste.stop();
+                    s.show_toast("AutoPaste stopped", tx.t());
+                })
+                .child(
+                    text("AutoPaste ON ×")
+                        .font(ui_text_style(10.5, true))
+                        .color(accent),
+                ),
+        );
+    }
+
+    let circle_btn = |key: &str, glyph: &str, label: &str, active: bool| {
+        el()
+            .key(key)
+            .role("button")
+            .label(label)
+            .size(26.0, 26.0)
+            .radius(13.0)
+            .center()
+            .fill(if active { accent.alpha(0.24) } else { pill_bg })
+            .border(1.0, if active { accent } else { border })
+            .hover(accent.alpha(0.18))
+            .cursor(Cursor::Pointer)
+            .child(
+                text(glyph)
+                    .font(ui_text_style(12.0, true).mono())
+                    .color(if active { accent } else { fg }),
+            )
+    };
+
+    let right = row()
+        .gap(6.0)
+        .items_center()
+        .child(
+            circle_btn("bot-btn-prev", "<", "Previous / Newer Note (Cmd+[)", false).on_press(
+                |s: &mut RustNotesApp, tx: &mut Tx| {
+                    s.step_newer_or_create();
+                    s.slot_bar.touch(tx.t());
+                    s.focus_active_editor(tx);
+                },
+            ),
+        )
+        .child(
+            circle_btn(
+                "bot-btn-next",
+                ">",
+                "Next / New Note at End (Cmd+])",
+                false,
+            )
+            .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+                s.step_older_or_create();
+                s.slot_bar.touch(tx.t());
+                s.focus_active_editor(tx);
+            }),
+        )
+        .child(
+            circle_btn(
+                "bot-btn-split",
+                "||",
+                "Toggle Split Screen (Cmd+Shift+T)",
+                s.settings.split_screen,
+            )
+            .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+                s.toggle_split_screen();
+                s.slot_bar.touch(tx.t());
+            }),
+        )
+        .child(
+            circle_btn("bot-btn-export", "^", "Export & Actions", s.export_menu_open).on_press(
+                |s: &mut RustNotesApp| {
+                    s.export_menu_open = !s.export_menu_open;
+                },
+            ),
+        );
+
+    row()
+        .key("bottom-chrome-bar")
+        .pin(Some(0.0), None, Some(0.0), Some(0.0))
+        .h(38.0)
+        .px(14.0)
+        .items_center()
+        .justify_between()
+        .opacity(alpha)
+        .motion(motion::SNAPPY)
+        .on_hover_change(|s: &mut RustNotesApp, h, _| {
+            s.bottom_chrome_hovered = h;
+        })
+        .child(left)
+        .child(right)
+}
+
+fn view_export_popup(_s: &RustNotesApp, theme: &ThemePalette, hairline: Color) -> El {
+    let bg = if theme.is_dark_theme {
+        Color::srgb_u8(44, 48, 49)
+    } else {
+        hex_to_color(&theme.background_fade)
+    };
+    let fg = hex_to_color(&theme.type_main);
+    let accent = hex_to_color(&theme.accent2_main);
+
+    let item = |key: &str, label: &str| {
+        el()
+            .key(key)
+            .role("button")
+            .label(label)
+            .w_full()
+            .px(10.0)
+            .py(6.0)
+            .radius(6.0)
+            .hover(accent.alpha(0.16))
+            .cursor(Cursor::Pointer)
+            .child(text(label).font(ui_text_style(12.0, false)).color(fg))
+    };
+
+    let menu = col()
+        .key("export-popup-menu")
+        .pin(None, None, Some(14.0), Some(44.0))
+        .w(196.0)
+        .padding(6.0)
+        .gap(2.0)
+        .radius(10.0)
+        .fill(bg)
+        .border(1.0, hairline)
+        .shadow(6.0, 18.0, Color::srgba_u8(0, 0, 0, 95))
+        .no_window_drag()
+        .child(item("exp-m-txt", "Export Plain Text (.txt)").on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+            s.export_menu_open = false;
+            s.export_current_note(ExportDestination::PlainText, tx.t());
+        }))
+        .child(item("exp-m-md", "Export Markdown (.md)").on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+            s.export_menu_open = false;
+            s.export_current_note(ExportDestination::Markdown, tx.t());
+        }))
+        .child(item("exp-m-pdf", "Export PDF (.pdf)").on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+            s.export_menu_open = false;
+            s.export_current_note(ExportDestination::Pdf, tx.t());
+        }))
+        .child(item("exp-m-obs", "Send to Obsidian").on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+            s.export_menu_open = false;
+            s.export_current_note(ExportDestination::Obsidian, tx.t());
+        }))
+        .child(item("exp-m-bear", "Send to Bear").on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+            s.export_menu_open = false;
+            s.export_current_note(ExportDestination::Bear, tx.t());
+        }))
+        .child(item("exp-m-zip", "Export All Notes (.zip)").on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+            s.export_menu_open = false;
+            s.export_all_zip(tx.t());
+        }))
+        .child(el().w_full().h(1.0).my(3.0).fill(hairline))
+        .child(item("exp-m-ocr", "OCR Image from Clipboard").on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+            s.export_menu_open = false;
+            s.run_ocr_from_clipboard(tx.t());
+        }));
+
+    el()
+        .key("export-popup-layer")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .child(
+            el()
+                .key("export-popup-backdrop")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .on_background_press(|s: &mut RustNotesApp| {
+                    s.export_menu_open = false;
+                })
+                .on_secondary_press(|s: &mut RustNotesApp, _, _| {
+                    s.export_menu_open = false;
+                }),
+        )
+        .child(menu)
+}
+
+fn view_delete_confirm_modal(del_id: NoteId, theme: &ThemePalette) -> El {
+    let bg = hex_to_color(&theme.background);
+    let border = hex_to_color(&theme.type_hyper_light);
+    let fg = hex_to_color(&theme.type_main);
+    let subtle = hex_to_color(&theme.type_subtle);
+    let danger = Color::srgb_u8(215, 68, 76);
+
+    let panel = col()
+        .key("delete-confirm-panel")
+        .w(320.0)
+        .padding(16.0)
+        .gap(12.0)
+        .radius(12.0)
+        .fill(bg)
+        .border(1.0, border)
+        .shadow(8.0, 24.0, Color::srgba_u8(0, 0, 0, 120))
+        .on_press(|_: &mut RustNotesApp| {})
+        .child(text("Move note to The Void?").font(ui_text_style(14.0, true)).color(fg))
+        .child(
+            text("You can restore deleted notes from The Void later.")
+                .font(ui_text_style(12.0, false))
+                .color(subtle)
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .justify_end()
+                .child(
+                    el()
+                        .key("del-cancel")
+                        .role("button")
+                        .label("Cancel")
+                        .px(12.0)
+                        .py(6.0)
+                        .radius(7.0)
+                        .fill(hex_to_color(&theme.background_fade))
+                        .cursor(Cursor::Pointer)
+                        .on_press(|s: &mut RustNotesApp| {
+                            s.confirm_delete_id = None;
+                        })
+                        .child(text("Cancel").font(ui_text_style(12.0, false)).color(fg)),
+                )
+                .child(
+                    el()
+                        .key("del-confirm")
+                        .role("button")
+                        .label("Move to Void")
+                        .px(12.0)
+                        .py(6.0)
+                        .radius(7.0)
+                        .fill(danger)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                            s.delete_ephemeral_note(&del_id);
+                            s.confirm_delete_id = None;
+                            s.show_toast("Moved note to The Void", tx.t());
+                        })
+                        .child(
+                            text("Move to Void")
+                                .font(ui_text_style(12.0, true))
+                                .color(Color::WHITE),
+                        ),
+                ),
+        );
+
+    el()
+        .key("delete-confirm-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .fill(Color::srgba_u8(0, 0, 0, 125))
+        .on_press(|s: &mut RustNotesApp| {
+            s.confirm_delete_id = None;
+        })
+        .child(panel)
+}
+
+/// Apply named Rune headless snapshot scenes (`--scene bullets`, `--scene math`, etc.).
+pub fn scene_bullets(s: &mut RustNotesApp) {
+    s.settings.color_mode = ColorMode::Dark;
+    s.settings.dark_theme = "Shadow Moss".into();
+    let sample = "Lesly\n- I would consider her one of the strongest engineers on the team\n- A little power play during design review\n- She is really strong on security and curiosity. I would hire her again in a heartbeat.";
+    let id = s.ephemeral[0].id.clone();
+    s.persist_note_by_id(&id, sample);
+    s.sync_panes_to_notes();
+}
+
+pub fn scene_math(s: &mut RustNotesApp) {
+    s.settings.color_mode = ColorMode::Dark;
+    let sample = "math: Trip Budget\nflights: $420\nhotel: $185 * 3 =\nflights + hotel =\n100 + 15% =\n10 miles in km =";
+    let id = s.ephemeral[0].id.clone();
+    s.persist_note_by_id(&id, sample);
+    s.sync_panes_to_notes();
+}
+
+pub fn scene_settings(s: &mut RustNotesApp) {
+    scene_bullets(s);
+    s.settings_ui.open = true;
+}
+
+pub fn scene_search(s: &mut RustNotesApp) {
+    scene_bullets(s);
+    s.search_pane.open_pane(false);
+}
+
+pub fn scene_void(s: &mut RustNotesApp) {
+    scene_bullets(s);
+    s.void_modal.open = true;
+}
+
+pub fn open_external_url(url: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = Command::new("xdg-open").arg(url).spawn();
     }
 }
 
-fn open_external_target(target: &std::ffi::OsStr) {
-    #[cfg(target_os = "macos")]
-    let _ = Command::new("open").arg(target).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = Command::new("xdg-open").arg(target).spawn();
-    #[cfg(target_os = "windows")]
-    let _ = Command::new("cmd").args(["/C", "start", ""]).arg(target).spawn();
-}
-
-fn open_external_url(url: &str) {
-    open_external_target(std::ffi::OsStr::new(url));
-}
-
-/// Seed showcase AntiNote demo notes if the store only contains the initial blank ephemeral note.
 pub fn seed_demo_notes_if_fresh(store: &NoteStore) {
     let Ok(existing) = store.list_ephemeral() else {
         return;
     };
-    if existing.len() > 1 || (existing.len() == 1 && !existing[0].is_empty()) {
+    if existing.len() != 1 || !existing[0].is_empty() {
         return;
     }
-
-    let samples = [
-        "code: rs\n// Quick Rust snippet\nfn greet(name: &str) -> String {\n    let count = 42;\n    format!(\"Hello, {name}! ({count})\")\n}",
-        "sum: Weekend Groceries\nMatcha powder 18.50\nRamen broth 12.25\nOnigiri x 3 = 3 * 3.50 =\nFresh strawberries 6.75",
-        "list: Today's Stationery Tasks\n- [ ] Brew pour-over coffee\n- [x] Try slash menu with / on line 1\n- [ ] Run ::today or ::uuid extension\n- [ ] Press Ctrl+T to peek at Planet slots",
-        "math: Kyoto Trip Budget\n// Variables, currencies, units, and totals\nflight: $920\nhotel_night: 18500 JPY\nstay = hotel_night * 4 in USD =\ntrain = 120 km in miles =\ntotal =",
-        "# Welcome to RustNotes\nA calm, tactile scratchpad inspired by **AntiNote v2.0**.\n\n// Try typing `timer 25 5 : Focus` + Enter, or `::today` + Enter\nDocs: https://antinote.io/user-manual/getting-started",
+    let demos = [
+        "math: Trip Budget\nflights: $420\nhotel: $185 * 3 =\nflights + hotel =\n100 + 15% =\n10 miles in km =",
+        "list: Weekend Errands\n[] Pick up espresso beans\n[x] Return library book\n- Pack camera charger\n- Confirm dinner reservation",
+        "sum: Q1 Expenses\nCoffee 14.50\nNotebook 22\nTransit 48.75",
+        "code: rs\nfn greet(name: &str) -> String {\n    format!(\"Hello, {name}!\")\n}",
+        "# Welcome to RustNotes\nType **bold**, *italic*, or `inline code`.\n- Bullet points render as round dots\n- Press Cmd+] at the end of a non-empty page to start a new note\n- Press Cmd+F to search or Cmd+, for Settings",
     ];
-
-    if let Some(first_blank) = existing.first() {
-        let _ = store.update_note_content(&first_blank.id, samples[0]);
-    } else {
-        let _ = store.create_ephemeral(samples[0]);
-    }
-    for sample in &samples[1..] {
-        let _ = store.create_ephemeral(sample);
+    let _ = store.update_note_content(&existing[0].id, demos[4]);
+    for body in &demos[..4] {
+        let _ = store.create_ephemeral(body);
     }
 }
 
-/// Minimal pure-Rust uncompressed RGBA PNG encoder (for clipboard image -> Tesseract OCR).
+/// Minimal valid RGBA PNG encoder (used for clipboard OCR images).
 pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
-    let mut raw = Vec::with_capacity((width as usize * 4 + 1) * height as usize);
-    let stride = width as usize * 4;
-    for y in 0..height as usize {
-        raw.push(0); // Filter type 0 (None)
+    let stride = (width as usize) * 4;
+    let mut raw = Vec::with_capacity((stride + 1) * (height as usize));
+    for y in 0..(height as usize) {
+        raw.push(0);
         let start = y * stride;
         let end = (start + stride).min(rgba.len());
-        if start < rgba.len() {
+        if start < end {
             raw.extend_from_slice(&rgba[start..end]);
         }
         if end - start < stride {
@@ -2699,8 +2363,8 @@ pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&width.to_be_bytes());
     ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.push(8); // bit depth
-    ihdr.push(6); // RGBA
+    ihdr.push(8);
+    ihdr.push(6);
     ihdr.push(0);
     ihdr.push(0);
     ihdr.push(0);
@@ -2772,6 +2436,8 @@ fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
 mod tests {
     use super::*;
     use crate::domain::NewNoteAfter;
+    use chrono::Duration as ChronoDuration;
+    use rune::{App, AppSpec, Env, Mods, Runtime};
 
     fn test_app() -> RustNotesApp {
         let dir = std::env::temp_dir().join(format!("rustnotes-app-test-{}", uuid::Uuid::new_v4()));
@@ -2792,30 +2458,86 @@ mod tests {
     #[test]
     fn navigation_creates_past_newest_and_cleans_empty_ephemeral_notes() {
         let mut app = test_app();
-        // Seed content in initial note
         let first_id = app.ephemeral[0].id.clone();
-        app.ephemeral[0].content = "First note".into();
-        app.store.update_note_content(&first_id, "First note").unwrap();
+        app.persist_note_by_id(&first_id, "First note");
 
-        // Stepping newer past index 0 creates a fresh blank note at index 0
         app.step_newer_or_create();
         assert_eq!(app.ephemeral.len(), 2);
         assert_eq!(app.ephemeral_idx, 0);
         assert!(app.ephemeral[0].is_empty());
 
-        // Stepping older away from the empty note deletes it automatically
-        app.step_older();
+        app.step_older_or_create();
         assert_eq!(app.ephemeral.len(), 1);
         assert_eq!(app.ephemeral_idx, 0);
         assert_eq!(app.ephemeral[0].content, "First note");
     }
 
     #[test]
+    fn cmd_close_bracket_at_end_with_text_starts_new_note() {
+        let mut app = test_app();
+        // Empty page at end: Cmd+] should NOT create a duplicate empty note
+        assert!(app.ephemeral[0].is_empty());
+        app.step_older_or_create();
+        assert_eq!(app.ephemeral.len(), 1);
+        assert_eq!(app.ephemeral_idx, 0);
+
+        // Add text to the last page, then Cmd+] starts a new note at the end
+        let id = app.ephemeral[0].id.clone();
+        app.persist_note_by_id(&id, "Page one content");
+        app.step_older_or_create();
+        assert_eq!(app.ephemeral.len(), 2);
+        assert_eq!(app.ephemeral_idx, 1);
+        assert!(app.ephemeral[1].is_empty());
+
+        // Pressing Cmd+] again on the new empty page does not create another blank note
+        app.step_older_or_create();
+        assert_eq!(app.ephemeral.len(), 2);
+        assert_eq!(app.ephemeral_idx, 1);
+
+        // Pressing Cmd+[ returns to Page one and cleans up the empty note at end
+        app.step_newer_or_create();
+        assert_eq!(app.ephemeral.len(), 1);
+        assert_eq!(app.ephemeral_idx, 0);
+        assert_eq!(app.ephemeral[0].content, "Page one content");
+    }
+
+    #[test]
+    fn headless_rune_runtime_dispatches_cmd_close_bracket_and_renders_bullets() {
+        let mut app = test_app();
+        scene_bullets(&mut app);
+
+        let spec = AppSpec {
+            fonts: crate::ui::fonts::APP_FONTS,
+            families: crate::ui::fonts::APP_FAMILIES,
+            poll: Some(poll),
+            ..AppSpec::without_init("RustNotes", (480.0, 560.0), view)
+        };
+        let mut rt = App::new(spec)
+            .with_state(app)
+            .on_key_capture(on_key_capture)
+            .headless_runtime((480.0, 560.0), Env { system_dark: true, scale: 2.0 });
+        rt.frame(0.0);
+
+        assert_eq!(rt.state.ephemeral.len(), 1);
+        assert_eq!(rt.state.primary_pane.edit.blocks()[1], rune::Block::Bullet(0));
+
+        // Send Cmd+] while on the last page with text -> spawns a new blank note!
+        rt.key(KeyEvent {
+            key: Key::Command(']'),
+            mods: Mods::CMD,
+        });
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.ephemeral.len(), 2);
+        assert_eq!(rt.state.ephemeral_idx, 1);
+        assert!(rt.state.ephemeral[1].is_empty());
+    }
+
+    #[test]
     fn focus_loss_creates_new_note_when_threshold_elapsed() {
         let mut app = test_app();
         let id = app.ephemeral[0].id.clone();
-        app.ephemeral[0].content = "Existing note".into();
-        app.store.update_note_content(&id, "Existing note").unwrap();
+        app.persist_note_by_id(&id, "Existing note");
         app.settings.new_note_after = NewNoteAfter::Mins3;
 
         let now = Utc::now();
@@ -2873,373 +2595,260 @@ mod tests {
         assert!(png.windows(4).any(|w| w == b"IEND"));
     }
 
-    struct HeadlessHarness {
-        ctx: egui::Context,
-        app: RustNotesApp,
-        screen: egui::Rect,
-        time: f64,
-    }
-
-    impl HeadlessHarness {
-        fn new() -> Self {
-            Self {
-                ctx: egui::Context::default(),
-                app: test_app(),
-                screen: egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 640.0)),
-                time: 0.0,
-            }
-        }
-
-        fn step(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
-            self.time += 0.05;
-            let raw = egui::RawInput {
-                screen_rect: Some(self.screen),
-                time: Some(self.time),
-                predicted_dt: 0.05,
-                events,
-                ..Default::default()
-            };
-            self.ctx.run(raw, |ctx| self.app.update_ui(ctx))
-        }
-
-        fn hover(&mut self, pos: egui::Pos2) -> egui::FullOutput {
-            self.step(vec![egui::Event::PointerMoved(pos)])
-        }
-
-        fn press(&mut self, pos: egui::Pos2, button: egui::PointerButton) -> egui::FullOutput {
-            self.step(vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton {
-                    pos,
-                    button,
-                    pressed: true,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ])
-        }
-
-        fn release(&mut self, pos: egui::Pos2, button: egui::PointerButton) -> egui::FullOutput {
-            self.step(vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton {
-                    pos,
-                    button,
-                    pressed: false,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ])
-        }
-
-        fn click(&mut self, pos: egui::Pos2) -> egui::FullOutput {
-            self.press(pos, egui::PointerButton::Primary);
-            self.release(pos, egui::PointerButton::Primary)
-        }
-
-        fn tap_single_frame(&mut self, pos: egui::Pos2) -> egui::FullOutput {
-            self.step(vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: egui::Modifiers::NONE,
-                },
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ])
-        }
-
-        fn press_key(&mut self, key: Key, modifiers: egui::Modifiers) -> egui::FullOutput {
-            self.time += 0.05;
-            let raw = egui::RawInput {
-                screen_rect: Some(self.screen),
-                time: Some(self.time),
-                predicted_dt: 0.05,
-                modifiers,
-                events: vec![egui::Event::Key {
-                    key,
-                    physical_key: Some(key),
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                }],
-                ..Default::default()
-            };
-            self.ctx.run(raw, |ctx| self.app.update_ui(ctx))
-        }
-
-        fn area_rect(&self, id: egui::Id) -> egui::Rect {
-            self.ctx
-                .memory(|m| m.area_rect(id))
-                .expect("expected rendered area rect")
-        }
-
-        fn reveal_bottom_bar(&mut self) -> egui::Pos2 {
-            let bottom_pos = egui::Pos2::new(self.screen.right() - 40.0, self.screen.bottom() - 24.0);
-            for _ in 0..4 {
-                self.hover(bottom_pos);
-            }
-            let bar_rect = self.area_rect(egui::Id::new("rustnotes_bottom_hover_bar"));
-            egui::Pos2::new(bar_rect.right() - 20.0, bar_rect.center().y)
-        }
-
-        fn reveal_top_bar(&mut self) -> egui::Pos2 {
-            let top_pos = egui::Pos2::new(self.screen.left() + 90.0, self.screen.top() + 18.0);
-            for _ in 0..4 {
-                self.hover(top_pos);
-            }
-            let bar_rect = self.area_rect(egui::Id::new("rustnotes_top_left_chrome"));
-            egui::Pos2::new(bar_rect.left() + 14.0, bar_rect.center().y)
-        }
-    }
-
-    fn find_text_center(output: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {
-        fn walk_shape(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
-            match shape {
-                egui::Shape::Text(text_shape) => {
-                    if text_shape.galley.text().contains(needle) {
-                        Some(text_shape.visual_bounding_rect().center())
-                    } else {
-                        None
-                    }
-                }
-                egui::Shape::Vec(shapes) => {
-                    for s in shapes {
-                        if let Some(pos) = walk_shape(s, needle) {
-                            return Some(pos);
-                        }
-                    }
-                    None
-                }
-                _ => None,
-            }
-        }
-        for clipped in &output.shapes {
-            if let Some(pos) = walk_shape(&clipped.shape, needle) {
-                return Some(pos);
-            }
-        }
-        None
+    #[test]
+    fn runtime_direct_construct_sanity() {
+        let app = test_app();
+        let mut rt = Runtime::new(app, view, (480.0, 560.0), Env { system_dark: true, scale: 1.0 });
+        rt.frame(0.0);
+        assert!(rt.find("top-btn-search").is_some());
     }
 
     #[test]
-    fn export_popup_toggles_dismisses_everywhere_and_switches_to_search_or_void() {
-        let mut h = HeadlessHarness::new();
-        let export_btn = h.reveal_bottom_bar();
+    fn top_chrome_clears_macos_traffic_lights_and_stays_inside_window() {
+        let app = test_app();
+        let spec = AppSpec {
+            fonts: crate::ui::fonts::APP_FONTS,
+            families: crate::ui::fonts::APP_FAMILIES,
+            poll: Some(poll),
+            ..AppSpec::without_init("RustNotes", (480.0, 560.0), view)
+        };
+        let mut rt = App::new(spec)
+            .with_state(app)
+            .titlebar(rune::Titlebar::new(36.0))
+            .headless_runtime((480.0, 560.0), Env { system_dark: true, scale: 2.0 });
+        rt.set_titlebar_inset(76.0);
+        rt.frame(0.0);
 
-        h.click(export_btn);
-        assert_eq!(h.app.active_overlay, ActiveOverlay::Export);
+        let elems = rt.elements();
+        let notes = elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("top-btn-space"))
+            .expect("top-btn-space mounted");
+        let pin = elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("top-btn-pin"))
+            .expect("top-btn-pin mounted");
 
-        let bottom_strip_outside = egui::Pos2::new(h.screen.center().x, h.screen.bottom() - 24.0);
-        h.press(bottom_strip_outside, egui::PointerButton::Primary);
-        assert_eq!(h.app.active_overlay, ActiveOverlay::None);
+        assert!(
+            notes.rect[0] >= 84.0,
+            "Notes button x={} must clear traffic lights (76pt)",
+            notes.rect[0]
+        );
+        assert!(
+            pin.rect[0] + pin.rect[2] <= 480.0,
+            "Pin button right edge {} must fit inside 480pt window",
+            pin.rect[0] + pin.rect[2]
+        );
+    }
 
-        let export_btn = h.reveal_bottom_bar();
-        h.click(export_btn);
-        assert_eq!(h.app.active_overlay, ActiveOverlay::Export);
-        h.tap_single_frame(egui::Pos2::new(120.0, 120.0));
-        assert_eq!(h.app.active_overlay, ActiveOverlay::None);
+    fn test_runtime(app: RustNotesApp) -> Runtime<RustNotesApp> {
+        let spec = AppSpec {
+            fonts: crate::ui::fonts::APP_FONTS,
+            families: crate::ui::fonts::APP_FAMILIES,
+            poll: Some(poll),
+            ..AppSpec::without_init("RustNotes", (480.0, 560.0), view)
+        };
+        let mut rt = App::new(spec)
+            .with_state(app)
+            .on_key_capture(on_key_capture)
+            .headless_runtime((480.0, 560.0), Env { system_dark: true, scale: 2.0 });
+        rt.frame(0.0);
+        rt
+    }
 
-        let export_btn = h.reveal_bottom_bar();
-        h.click(export_btn);
-        assert_eq!(h.app.active_overlay, ActiveOverlay::Export);
-        h.press(egui::Pos2::new(120.0, 120.0), egui::PointerButton::Secondary);
-        assert_eq!(h.app.active_overlay, ActiveOverlay::None);
+    fn primary_click_at(rt: &mut Runtime<RustNotesApp>, x: f32, y: f32) {
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    }
 
-        let export_btn = h.reveal_bottom_bar();
-        h.click(export_btn);
-        assert_eq!(h.app.active_overlay, ActiveOverlay::Export);
-        h.click(export_btn);
-        assert_eq!(h.app.active_overlay, ActiveOverlay::None);
+    fn secondary_click_at(rt: &mut Runtime<RustNotesApp>, x: f32, y: f32) {
+        rt.pointer_move(x, y);
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(1.0 / 60.0);
+    }
 
-        let export_btn = h.reveal_bottom_bar();
-        let out = h.click(export_btn);
-        assert_eq!(h.app.active_overlay, ActiveOverlay::Export);
-        let search_row = find_text_center(&out, "Search All Notes").expect("search menu row");
-        h.click(search_row);
-        assert_eq!(h.app.active_overlay, ActiveOverlay::Search);
-        h.step(Vec::new());
-        assert_eq!(h.app.active_overlay, ActiveOverlay::Search);
-        h.press_key(Key::Escape, egui::Modifiers::NONE);
-        assert_eq!(h.app.active_overlay, ActiveOverlay::None);
-
-        let export_btn = h.reveal_bottom_bar();
-        let out = h.click(export_btn);
-        assert_eq!(h.app.active_overlay, ActiveOverlay::Export);
-        let void_row = find_text_center(&out, "Recover from The Void").expect("void menu row");
-        h.click(void_row);
-        assert_eq!(h.app.active_overlay, ActiveOverlay::Void);
-        h.step(Vec::new());
-        assert_eq!(h.app.active_overlay, ActiveOverlay::Void);
+    fn element_info(rt: &Runtime<RustNotesApp>, key: &str) -> rune::ElementInfo {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("expected mounted element {key:?}"))
     }
 
     #[test]
-    fn settings_embedded_combobox_escape_closes_popup_before_window() {
-        let mut h = HeadlessHarness::new();
-        let settings_btn = h.reveal_top_bar();
-        h.click(settings_btn);
-        assert_eq!(h.app.active_overlay, ActiveOverlay::Settings);
-        h.press_key(Key::Escape, egui::Modifiers::NONE);
-        assert_eq!(h.app.active_overlay, ActiveOverlay::None);
+    fn export_popup_dismisses_on_outside_clicks_button_toggle_blur_and_shortcuts() {
+        let mut rt = test_runtime(test_app());
 
-        h.press_key(Key::Comma, egui::Modifiers::COMMAND);
-        assert_eq!(h.app.active_overlay, ActiveOverlay::Settings);
-        h.app.settings_ui.tab = crate::ui::settings_ui::SettingsTab::General;
-        let out = h.step(Vec::new());
+        // Opens on clicking bot-btn-export
+        rt.click("bot-btn-export");
+        assert!(rt.state.export_menu_open);
+        let backdrop = element_info(&rt, "export-popup-backdrop");
+        let menu = element_info(&rt, "export-popup-menu");
+        assert_eq!(backdrop.role, "group");
+        assert!(!backdrop.focusable);
+        assert_eq!(menu.role, "group");
+        assert!(!menu.focusable);
 
-        let combo_pos = find_text_center(&out, "Never").expect("new_note_after combobox");
-        h.click(combo_pos);
-        assert!(h.ctx.memory(|m| m.any_popup_open()));
-        assert_eq!(h.app.active_overlay, ActiveOverlay::Settings);
+        // Stays open on primary and secondary clicks on menu padding and divider
+        let menu_rect = menu.rect;
+        let zip_rect = element_info(&rt, "exp-m-zip").rect;
+        let ocr_rect = element_info(&rt, "exp-m-ocr").rect;
+        let pad_pt = (menu_rect[0] + 2.0, menu_rect[1] + 2.0);
+        let divider_pt = (
+            menu_rect[0] + menu_rect[2] * 0.5,
+            (zip_rect[1] + zip_rect[3] + ocr_rect[1]) * 0.5,
+        );
 
-        h.press_key(Key::Escape, egui::Modifiers::NONE);
-        assert_eq!(h.app.active_overlay, ActiveOverlay::Settings);
-        assert!(!h.ctx.memory(|m| m.any_popup_open()));
+        primary_click_at(&mut rt, pad_pt.0, pad_pt.1);
+        assert!(rt.state.export_menu_open, "primary click on menu padding must keep menu open");
+        assert!(rt.find("export-popup-menu").is_some());
 
-        h.press_key(Key::Escape, egui::Modifiers::NONE);
-        assert_eq!(h.app.active_overlay, ActiveOverlay::None);
-    }
+        secondary_click_at(&mut rt, pad_pt.0, pad_pt.1);
+        assert!(rt.state.export_menu_open, "secondary click on menu padding must keep menu open");
+        assert!(rt.find("export-popup-menu").is_some());
 
-    #[test]
-    fn settings_non_embedded_viewport_dismisses_on_main_window_press_only() {
-        use std::cell::RefCell;
-        thread_local! {
-            static CHILD_EVENTS: RefCell<Vec<egui::Event>> = const { RefCell::new(Vec::new()) };
-        }
+        primary_click_at(&mut rt, divider_pt.0, divider_pt.1);
+        assert!(rt.state.export_menu_open, "primary click on divider must keep menu open");
 
-        let mut h = HeadlessHarness::new();
-        h.ctx.set_embed_viewports(false);
-        egui::Context::set_immediate_viewport_renderer(|ctx, mut viewport| {
-            let events = CHILD_EVENTS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
-            let mut raw = egui::RawInput {
-                viewport_id: viewport.ids.this,
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    Vec2::new(780.0, 560.0),
-                )),
-                events,
-                ..Default::default()
-            };
-            raw.viewports
-                .insert(viewport.ids.this, egui::ViewportInfo::default());
-            let _ = ctx.run(raw, |child_ctx| (viewport.viewport_ui_cb)(child_ctx));
+        secondary_click_at(&mut rt, divider_pt.0, divider_pt.1);
+        assert!(rt.state.export_menu_open, "secondary click on divider must keep menu open");
+
+        // Closes on primary click outside
+        primary_click_at(&mut rt, 120.0, 140.0);
+        assert!(!rt.state.export_menu_open);
+        assert!(rt.find("export-popup-menu").is_none());
+
+        // Closes on secondary (right) click outside
+        rt.click("bot-btn-export");
+        assert!(rt.state.export_menu_open);
+        secondary_click_at(&mut rt, 120.0, 140.0);
+        assert!(!rt.state.export_menu_open);
+        assert!(rt.find("export-popup-menu").is_none());
+
+        // Closes when clicking bot-btn-export again while open (does not reopen)
+        rt.click("bot-btn-export");
+        assert!(rt.state.export_menu_open);
+        rt.click("bot-btn-export");
+        assert!(!rt.state.export_menu_open);
+        assert!(rt.find("export-popup-menu").is_none());
+
+        // Closes on window blur
+        rt.click("bot-btn-export");
+        assert!(rt.state.export_menu_open);
+        rt.window_focus(false);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.export_menu_open);
+        assert!(rt.find("export-popup-menu").is_none());
+        rt.window_focus(true);
+        rt.frame(1.0 / 60.0);
+
+        // Closes when opening Find bar via Cmd+Shift+F
+        rt.click("bot-btn-export");
+        assert!(rt.state.export_menu_open);
+        rt.key(KeyEvent {
+            key: Key::Command('f'),
+            mods: Mods {
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            },
         });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.find_bar.open);
+        assert!(!rt.state.export_menu_open);
+        assert!(rt.find("export-popup-menu").is_none());
 
-        h.press_key(Key::Comma, egui::Modifiers::COMMAND);
-        assert_eq!(h.app.active_overlay, ActiveOverlay::Settings);
+        // Closes Find bar, then verifies Cmd+F (Search), Cmd+D (Delete), and Cmd+, (Settings)
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.find_bar.open);
 
-        CHILD_EVENTS.with(|cell| {
-            *cell.borrow_mut() = vec![
-                egui::Event::PointerMoved(egui::Pos2::new(200.0, 200.0)),
-                egui::Event::PointerButton {
-                    pos: egui::Pos2::new(200.0, 200.0),
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ];
+        rt.click("bot-btn-export");
+        assert!(rt.state.export_menu_open);
+        rt.key(KeyEvent { key: Key::Command('f'), mods: Mods::CMD });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.search_pane.open);
+        assert!(!rt.state.export_menu_open);
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+
+        rt.click("bot-btn-export");
+        assert!(rt.state.export_menu_open);
+        rt.key(KeyEvent { key: Key::Command('d'), mods: Mods::CMD });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.confirm_delete_id.is_some());
+        assert!(!rt.state.export_menu_open);
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+
+        rt.click("bot-btn-export");
+        assert!(rt.state.export_menu_open);
+        rt.key(KeyEvent { key: Key::Command(','), mods: Mods::CMD });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.settings_ui.open);
+        assert!(!rt.state.export_menu_open);
+    }
+
+    #[test]
+    fn editor_slash_popover_stays_open_on_padding_and_closes_on_outside_click_or_blur() {
+        let mut rt = test_runtime(test_app());
+
+        // Typing '/' on line 0 opens the slash keyword popover
+        rt.click(PRIMARY_EDITOR_KEY);
+        rt.key(KeyEvent {
+            key: Key::Text("/".into()),
+            mods: Mods::default(),
         });
-        h.step(Vec::new());
-        assert_eq!(h.app.active_overlay, ActiveOverlay::Settings);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.primary_pane.slash_menu_open);
+        let backdrop = element_info(&rt, "editor-popover-backdrop-primary");
+        let pop = element_info(&rt, "slash-pop-primary");
+        assert_eq!(backdrop.role, "group");
+        assert!(!backdrop.focusable);
+        assert_eq!(pop.role, "group");
+        assert!(!pop.focusable);
 
-        h.press(egui::Pos2::new(400.0, 320.0), egui::PointerButton::Primary);
-        assert_eq!(h.app.active_overlay, ActiveOverlay::None);
-    }
+        // Primary and secondary clicks on popover padding keep it open
+        let pop_rect = pop.rect;
+        let pad_pt = (pop_rect[0] + 2.0, pop_rect[1] + 2.0);
 
-    #[test]
-    fn void_modal_stays_open_inside_and_dismisses_on_outside_press_resetting_confirm() {
-        let mut h = HeadlessHarness::new();
-        let note = h.app.store.create_ephemeral("Gone note").unwrap();
-        h.app.store.delete_to_void(&note.id).unwrap();
-        h.app.reload_notes();
+        primary_click_at(&mut rt, pad_pt.0, pad_pt.1);
+        assert!(rt.state.primary_pane.slash_menu_open, "primary click on slash popover padding must keep it open");
+        assert!(rt.find("slash-pop-primary").is_some());
 
-        h.app.open_overlay(ActiveOverlay::Void);
-        h.step(Vec::new());
-        assert_eq!(h.app.active_overlay, ActiveOverlay::Void);
-        h.app.void_modal.confirm_empty = true;
+        secondary_click_at(&mut rt, pad_pt.0, pad_pt.1);
+        assert!(rt.state.primary_pane.slash_menu_open, "secondary click on slash popover padding must keep it open");
+        assert!(rt.find("slash-pop-primary").is_some());
 
-        let panel_rect = h.area_rect(egui::Id::new("void_modal_panel"));
-        h.click(egui::Pos2::new(panel_rect.left() + 40.0, panel_rect.top() + 20.0));
-        assert_eq!(h.app.active_overlay, ActiveOverlay::Void);
-        assert!(h.app.void_modal.confirm_empty);
+        // Clicking outside in the pane closes the popover
+        let outside_pt = (pop_rect[0] + pop_rect[2] + 40.0, pop_rect[1] + 40.0);
+        primary_click_at(&mut rt, outside_pt.0, outside_pt.1);
+        assert!(!rt.state.primary_pane.slash_menu_open);
+        assert!(rt.find("slash-pop-primary").is_none());
 
-        h.press(egui::Pos2::new(12.0, 12.0), egui::PointerButton::Primary);
-        assert_eq!(h.app.active_overlay, ActiveOverlay::None);
-        assert!(!h.app.void_modal.confirm_empty);
+        // Reopen by typing '/' again and verify secondary click outside dismisses it
+        rt.click(PRIMARY_EDITOR_KEY);
+        rt.key(KeyEvent { key: Key::Backspace, mods: Mods::default() });
+        rt.key(KeyEvent { key: Key::Text("/".into()), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.primary_pane.slash_menu_open);
+        assert!(rt.find("slash-pop-primary").is_some());
+        secondary_click_at(&mut rt, outside_pt.0, outside_pt.1);
+        assert!(!rt.state.primary_pane.slash_menu_open);
+        assert!(rt.find("slash-pop-primary").is_none());
 
-        h.app.open_overlay(ActiveOverlay::Void);
-        h.step(Vec::new());
-        h.app.void_modal.confirm_empty = true;
-        h.press(egui::Pos2::new(12.0, 12.0), egui::PointerButton::Secondary);
-        assert_eq!(h.app.active_overlay, ActiveOverlay::None);
-        assert!(!h.app.void_modal.confirm_empty);
-    }
-
-    #[test]
-    fn search_pane_dismisses_on_outside_press_and_suppresses_slot_bar() {
-        let mut h = HeadlessHarness::new();
-        h.app.viewing_slotted = true;
-        h.app.settings.always_show_slot_bar = true;
-        h.app.active_slot = SlotIndex::ALL[0];
-        h.step(Vec::new());
-
-        h.press_key(Key::F, egui::Modifiers::COMMAND);
-        assert_eq!(h.app.active_overlay, ActiveOverlay::Search);
-
-        let slot_bar_pos = egui::Pos2::new(h.screen.center().x, h.screen.bottom() - 26.0);
-        h.click(slot_bar_pos);
-        assert_eq!(h.app.active_overlay, ActiveOverlay::None);
-        assert_eq!(h.app.active_slot, SlotIndex::ALL[0]);
-
-        h.press_key(Key::F, egui::Modifiers::COMMAND);
-        assert_eq!(h.app.active_overlay, ActiveOverlay::Search);
-        h.press(egui::Pos2::new(10.0, 10.0), egui::PointerButton::Secondary);
-        assert_eq!(h.app.active_overlay, ActiveOverlay::None);
-    }
-
-    #[test]
-    fn delete_confirmation_modal_cancels_on_outside_press_and_escape_without_deleting() {
-        let mut h = HeadlessHarness::new();
-        let id = h.app.ephemeral[0].id.clone();
-        h.app.ephemeral[0].content = "Keep this note".into();
-        h.app
-            .store
-            .update_note_content(&id, "Keep this note")
-            .unwrap();
-        h.app.settings.suppress_delete_warning = false;
-        h.step(Vec::new());
-
-        h.press_key(Key::D, egui::Modifiers::COMMAND);
-        assert_eq!(
-            h.app.active_overlay,
-            ActiveOverlay::ConfirmDelete(id.clone())
-        );
-        h.step(Vec::new());
-
-        let dialog_rect = h.area_rect(egui::Id::new("rustnotes_delete_dialog"));
-        h.click(egui::Pos2::new(dialog_rect.center().x, dialog_rect.top() + 18.0));
-        assert_eq!(
-            h.app.active_overlay,
-            ActiveOverlay::ConfirmDelete(id.clone())
-        );
-
-        h.press(egui::Pos2::new(16.0, 16.0), egui::PointerButton::Primary);
-        assert_eq!(h.app.active_overlay, ActiveOverlay::None);
-        assert_eq!(h.app.ephemeral[0].id, id);
-        assert!(h.app.store.list_void().unwrap().is_empty());
-
-        h.press_key(Key::D, egui::Modifiers::COMMAND);
-        assert_eq!(
-            h.app.active_overlay,
-            ActiveOverlay::ConfirmDelete(id.clone())
-        );
-        h.press_key(Key::Escape, egui::Modifiers::NONE);
-        assert_eq!(h.app.active_overlay, ActiveOverlay::None);
-        assert_eq!(h.app.ephemeral[0].id, id);
-        assert!(h.app.store.list_void().unwrap().is_empty());
+        // Reopen and verify window blur dismisses it
+        rt.click(PRIMARY_EDITOR_KEY);
+        rt.key(KeyEvent { key: Key::Backspace, mods: Mods::default() });
+        rt.key(KeyEvent { key: Key::Text("/".into()), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.primary_pane.slash_menu_open);
+        assert!(rt.find("slash-pop-primary").is_some());
+        rt.window_focus(false);
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.primary_pane.slash_menu_open);
+        assert!(rt.find("slash-pop-primary").is_none());
     }
 }

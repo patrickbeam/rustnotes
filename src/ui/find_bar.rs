@@ -1,38 +1,26 @@
 use std::ops::Range;
 
-use eframe::egui::{self, Color32, CornerRadius, Frame, Key, Margin, RichText, Stroke, Vec2};
+use rune::{col, el, row, text, text_input, Color, Cursor, El, Key, TextEdit, Tx};
 
 use crate::engine::find::{find_matches, FindMode, FindQuery};
-use crate::ui::theme::{hex_to_color32, ThemePalette};
+use crate::ui::app::RustNotesApp;
+use crate::ui::fonts::ui_text_style;
+use crate::ui::theme::{hex_to_color, ThemePalette};
+
+pub const FIND_INPUT_KEY: &str = "find-bar-pattern";
+pub const REPLACE_INPUT_KEY: &str = "find-bar-replacement";
 
 #[derive(Clone, Debug, Default)]
 pub struct FindBarState {
     pub open: bool,
     pub show_replace: bool,
-    pub pattern: String,
-    pub replacement: String,
+    pub pattern_edit: TextEdit,
+    pub replacement_edit: TextEdit,
     pub mode: FindMode,
     pub case_sensitive: bool,
     pub active_match_idx: usize,
     pub matches: Vec<Range<usize>>,
     pub error: Option<String>,
-    pub focus_search: bool,
-    pub focus_replace: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum FindBarAction {
-    None,
-    ReplaceOne {
-        range: Range<usize>,
-        replacement: String,
-    },
-    ReplaceAll {
-        query: FindQuery,
-        replacement: String,
-    },
-    JumpTo(Range<usize>),
-    Closed,
 }
 
 impl FindBarState {
@@ -40,10 +28,9 @@ impl FindBarState {
         self.open = true;
         if let Some(pat) = initial_pattern {
             if !pat.is_empty() && !pat.contains('\n') {
-                self.pattern = pat;
+                self.pattern_edit.replace_text(pat);
             }
         }
-        self.focus_search = true;
     }
 
     pub fn close(&mut self) {
@@ -52,16 +39,24 @@ impl FindBarState {
         self.error = None;
     }
 
+    pub fn pattern(&self) -> &str {
+        &self.pattern_edit.text
+    }
+
+    pub fn replacement(&self) -> &str {
+        &self.replacement_edit.text
+    }
+
     pub fn query(&self) -> FindQuery {
         FindQuery {
-            pattern: self.pattern.clone(),
+            pattern: self.pattern_edit.text.clone(),
             mode: self.mode,
             case_sensitive: self.case_sensitive,
         }
     }
 
     pub fn recompute(&mut self, content: &str) {
-        if !self.open || self.pattern.is_empty() {
+        if !self.open || self.pattern_edit.text.is_empty() {
             self.matches.clear();
             self.error = None;
             self.active_match_idx = 0;
@@ -108,6 +103,16 @@ impl FindBarState {
         }
         self.active_match()
     }
+
+    pub fn cycle_mode(&mut self) {
+        self.mode = match self.mode {
+            FindMode::Contains => FindMode::MatchesWord,
+            FindMode::MatchesWord => FindMode::StartsWith,
+            FindMode::StartsWith => FindMode::EndsWith,
+            FindMode::EndsWith => FindMode::Regex,
+            FindMode::Regex => FindMode::Contains,
+        };
+    }
 }
 
 fn find_mode_label(mode: FindMode) -> &'static str {
@@ -120,297 +125,212 @@ fn find_mode_label(mode: FindMode) -> &'static str {
     }
 }
 
-/// Bottom-anchored Find and Replace bar matching Antinote's layout (`>` toggle, recessed input,
-/// `Aa`, mode dropdown, `0 hits`, `< >`, `Done`).
-pub fn render_find_bar(
-    ui: &mut egui::Ui,
-    content: &str,
-    theme: &ThemePalette,
-    state: &mut FindBarState,
-) -> FindBarAction {
+/// Bottom-anchored Find & Replace bar matching AntiNote's layout.
+pub fn view_find_bar(state: &FindBarState, theme: &ThemePalette) -> Option<El> {
     if !state.open {
-        return FindBarAction::None;
+        return None;
     }
-
-    state.recompute(content);
-    let mut action = FindBarAction::None;
 
     let (bar_bg, ctrl_bg, border, fg, subtle) = if theme.is_dark_theme {
         (
-            Color32::from_rgb(35, 38, 39),
-            Color32::from_rgb(47, 51, 52),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 28),
-            hex_to_color32(&theme.type_main),
-            hex_to_color32(&theme.type_subtle),
+            Color::srgb_u8(35, 38, 39),
+            Color::srgb_u8(47, 51, 52),
+            Color::srgba_u8(255, 255, 255, 28),
+            hex_to_color(&theme.type_main),
+            hex_to_color(&theme.type_subtle),
         )
     } else {
         (
-            hex_to_color32(&theme.background_fade),
-            hex_to_color32(&theme.background),
-            hex_to_color32(&theme.type_hyper_light),
-            hex_to_color32(&theme.type_main),
-            hex_to_color32(&theme.type_subtle),
+            hex_to_color(&theme.background_fade),
+            hex_to_color(&theme.background),
+            hex_to_color(&theme.type_hyper_light),
+            hex_to_color(&theme.type_main),
+            hex_to_color(&theme.type_subtle),
         )
     };
-    let accent = Color32::from_rgb(10, 132, 255);
+    let accent = Color::srgb_u8(10, 132, 255);
 
-    Frame::new()
-        .fill(bar_bg)
-        .stroke(Stroke::new(1.0_f32, border))
-        .inner_margin(Margin::symmetric(10, 7))
-        .show(ui, |ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
+    let chevron = if state.show_replace { "v" } else { ">" };
+    let count_text = if state.error.is_some() {
+        "err".to_owned()
+    } else if state.matches.is_empty() {
+        "0/0".to_owned()
+    } else {
+        format!("{}/{}", state.active_match_idx + 1, state.matches.len())
+    };
 
-                // Row 1: disclosure chevron + full-width input + Aa + Contains v + hits + < > + Done
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+    let small_btn = |key: &str, label: &str, active: bool| {
+        el()
+            .key(key)
+            .role("button")
+            .label(label)
+            .px(8.0)
+            .h(24.0)
+            .center()
+            .radius(5.0)
+            .fill(if active { accent } else { ctrl_bg })
+            .border(1.0, border)
+            .hover(if active { accent } else { ctrl_bg.mix(fg, 0.08) })
+            .cursor(Cursor::Pointer)
+            .child(
+                text(label)
+                    .font(ui_text_style(11.5, active))
+                    .color(if active { Color::WHITE } else { fg }),
+            )
+    };
 
-                    let chevron = if state.show_replace { "v" } else { ">" };
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(chevron).size(12.0).color(subtle))
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE)
-                                .min_size(Vec2::new(20.0, 24.0)),
-                        )
-                        .on_hover_text("Toggle Replace")
-                        .clicked()
-                    {
-                        state.show_replace = !state.show_replace;
-                        if state.show_replace {
-                            state.focus_replace = true;
-                        }
-                    }
-
-                    let right_controls_w = 278.0_f32;
-                    let input_w = (ui.available_width() - right_controls_w).max(90.0);
-
-                    let search_id = ui.make_persistent_id("find_bar_search_input");
-                    let search_resp = ui.add(
-                        egui::TextEdit::singleline(&mut state.pattern)
-                            .id(search_id)
-                            .hint_text("Find")
-                            .desired_width(input_w),
-                    );
-                    if state.focus_search {
-                        search_resp.request_focus();
-                        state.focus_search = false;
-                    }
-                    if search_resp.changed() {
-                        state.active_match_idx = 0;
-                        state.recompute(content);
-                        if let Some(m) = state.active_match() {
-                            action = FindBarAction::JumpTo(m);
-                        }
-                    }
-
-                    if search_resp.has_focus() {
-                        if ui.input(|i| i.key_pressed(Key::Tab) && !i.modifiers.shift) {
-                            state.show_replace = true;
-                            state.focus_replace = true;
-                        }
-                        if ui.input(|i| i.key_pressed(Key::Enter)) {
-                            let shift = ui.input(|i| i.modifiers.shift);
-                            let target = if shift {
-                                state.step_prev()
-                            } else {
-                                state.step_next()
-                            };
-                            if let Some(m) = target {
-                                action = FindBarAction::JumpTo(m);
-                            }
-                        }
-                    }
-
-                    let aa_btn = egui::Button::new(
-                        RichText::new("Aa")
-                            .size(11.5)
-                            .color(if state.case_sensitive { Color32::WHITE } else { fg }),
-                    )
-                    .fill(if state.case_sensitive { accent } else { ctrl_bg })
-                    .stroke(Stroke::new(1.0_f32, border))
-                    .corner_radius(CornerRadius::same(5))
-                    .min_size(Vec2::new(28.0, 24.0));
-                    if ui.add(aa_btn).on_hover_text("Match case").clicked() {
-                        state.case_sensitive = !state.case_sensitive;
-                        state.recompute(content);
-                    }
-
-                    egui::ComboBox::from_id_salt("find_bar_mode")
-                        .width(74.0)
-                        .selected_text(find_mode_label(state.mode))
-                        .show_ui(ui, |ui| {
-                            for mode in [
-                                FindMode::Contains,
-                                FindMode::MatchesWord,
-                                FindMode::StartsWith,
-                                FindMode::EndsWith,
-                                FindMode::Regex,
-                            ] {
-                                if ui
-                                    .selectable_value(&mut state.mode, mode, find_mode_label(mode))
-                                    .changed()
-                                {
-                                    state.recompute(content);
-                                }
-                            }
-                        });
-
-                    // Match counter ("0 hits" / "1/4")
-                    let count_text = if state.error.is_some() {
-                        RichText::new("Regex err")
-                            .size(11.5)
-                            .color(hex_to_color32(&theme.accent5_main))
-                    } else if state.matches.is_empty() {
-                        RichText::new("0 hits").size(11.5).color(subtle)
-                    } else {
-                        RichText::new(format!(
-                            "{}/{}",
-                            state.active_match_idx + 1,
-                            state.matches.len()
-                        ))
-                        .size(11.5)
-                        .color(fg)
-                    };
-                    let lbl = ui.add_sized([44.0, 24.0], egui::Label::new(count_text));
-                    if let Some(err) = &state.error {
-                        lbl.on_hover_text(err);
-                    }
-
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("<").size(12.0).color(subtle))
-                                .fill(ctrl_bg)
-                                .stroke(Stroke::new(1.0_f32, border))
-                                .corner_radius(CornerRadius::same(5))
-                                .min_size(Vec2::new(24.0, 24.0)),
-                        )
-                        .on_hover_text("Previous hit")
-                        .clicked()
-                    {
-                        if let Some(m) = state.step_prev() {
-                            action = FindBarAction::JumpTo(m);
-                        }
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(">").size(12.0).color(subtle))
-                                .fill(ctrl_bg)
-                                .stroke(Stroke::new(1.0_f32, border))
-                                .corner_radius(CornerRadius::same(5))
-                                .min_size(Vec2::new(24.0, 24.0)),
-                        )
-                        .on_hover_text("Next hit")
-                        .clicked()
-                    {
-                        if let Some(m) = state.step_next() {
-                            action = FindBarAction::JumpTo(m);
-                        }
-                    }
-
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("Done").size(11.5).color(fg))
-                                .fill(ctrl_bg)
-                                .stroke(Stroke::new(1.0_f32, border))
-                                .corner_radius(CornerRadius::same(5))
-                                .min_size(Vec2::new(44.0, 24.0)),
-                        )
-                        .clicked()
-                    {
-                        state.close();
-                        action = FindBarAction::Closed;
-                    }
-                });
-
-                // Optional Row 2: Replace input + Replace + Replace All
-                if state.show_replace {
-                    ui.horizontal(|ui| {
-                        ui.add_space(26.0);
-                        let rep_w = (ui.available_width() - 156.0).max(90.0);
-                        let replace_id = ui.make_persistent_id("find_bar_replace_input");
-                        let replace_resp = ui.add(
-                            egui::TextEdit::singleline(&mut state.replacement)
-                                .id(replace_id)
-                                .hint_text("Replace with...")
-                                .desired_width(rep_w),
-                        );
-                        if state.focus_replace {
-                            replace_resp.request_focus();
-                            state.focus_replace = false;
-                        }
-
-                        if replace_resp.has_focus() {
-                            if ui.input(|i| i.key_pressed(Key::Tab) && i.modifiers.shift) {
-                                state.focus_search = true;
-                            }
-                            if ui.input(|i| i.key_pressed(Key::Enter)) {
-                                let shift = ui.input(|i| i.modifiers.shift);
-                                if shift {
-                                    if !state.pattern.is_empty() {
-                                        action = FindBarAction::ReplaceAll {
-                                            query: state.query(),
-                                            replacement: state.replacement.clone(),
-                                        };
-                                    }
-                                } else if let Some(range) = state.active_match() {
-                                    action = FindBarAction::ReplaceOne {
-                                        range,
-                                        replacement: state.replacement.clone(),
-                                    };
-                                }
-                            }
-                        }
-
-                        let can_replace = state.active_match().is_some();
-                        if ui
-                            .add_enabled(
-                                can_replace,
-                                egui::Button::new(RichText::new("Replace").size(11.5).color(fg))
-                                    .fill(ctrl_bg)
-                                    .stroke(Stroke::new(1.0_f32, border))
-                                    .corner_radius(CornerRadius::same(5))
-                                    .min_size(Vec2::new(62.0, 24.0)),
-                            )
-                            .on_hover_text("Replace active match (Enter)")
-                            .clicked()
-                        {
-                            if let Some(range) = state.active_match() {
-                                action = FindBarAction::ReplaceOne {
-                                    range,
-                                    replacement: state.replacement.clone(),
-                                };
-                            }
-                        }
-
-                        let can_replace_all = !state.matches.is_empty();
-                        if ui
-                            .add_enabled(
-                                can_replace_all,
-                                egui::Button::new(RichText::new("All").size(11.5).color(fg))
-                                    .fill(ctrl_bg)
-                                    .stroke(Stroke::new(1.0_f32, border))
-                                    .corner_radius(CornerRadius::same(5))
-                                    .min_size(Vec2::new(40.0, 24.0)),
-                            )
-                            .on_hover_text("Replace all matches (Shift+Enter)")
-                            .clicked()
-                        {
-                            action = FindBarAction::ReplaceAll {
-                                query: state.query(),
-                                replacement: state.replacement.clone(),
-                            };
-                        }
-                    });
+    let find_input = text_input(&state.pattern_edit, ui_text_style(12.5, false).mono())
+        .key(FIND_INPUT_KEY)
+        .label("Find pattern")
+        .single_line()
+        .placeholder("Find...", subtle.alpha(0.6))
+        .color(fg)
+        .caret(accent, accent.alpha(0.28))
+        .grow(1.0)
+        .min_w(90.0)
+        .h(24.0)
+        .px(8.0)
+        .py(3.0)
+        .radius(5.0)
+        .fill(ctrl_bg)
+        .border(1.0, border)
+        .on_edit(|s: &mut RustNotesApp| &mut s.find_bar.pattern_edit)
+        .on_input_change(|s: &mut RustNotesApp, _| {
+            s.recompute_find_matches();
+        })
+        .on_input_key(|s: &mut RustNotesApp, ev, tx| match ev.key {
+            Key::Escape => {
+                s.find_bar.close();
+                s.focus_active_editor(tx);
+                true
+            }
+            Key::Enter => {
+                if ev.mods.shift {
+                    s.find_step_prev();
+                } else {
+                    s.find_step_next();
                 }
-            });
+                true
+            }
+            _ => false,
         });
 
-    if ui.input(|i| i.key_pressed(Key::Escape)) {
-        state.close();
-        return FindBarAction::Closed;
+    let top_row = row()
+        .key("find-bar-row-1")
+        .w_full()
+        .gap(6.0)
+        .items_center()
+        .child(
+            small_btn("find-toggle-replace", chevron, state.show_replace).on_press(
+                |s: &mut RustNotesApp| {
+                    s.find_bar.show_replace = !s.find_bar.show_replace;
+                },
+            ),
+        )
+        .child(find_input)
+        .child(
+            small_btn("find-case", "Aa", state.case_sensitive).on_press(|s: &mut RustNotesApp| {
+                s.find_bar.case_sensitive = !s.find_bar.case_sensitive;
+                s.recompute_find_matches();
+            }),
+        )
+        .child(
+            small_btn("find-mode", find_mode_label(state.mode), false).on_press(
+                |s: &mut RustNotesApp| {
+                    s.find_bar.cycle_mode();
+                    s.recompute_find_matches();
+                },
+            ),
+        )
+        .child(
+            text(count_text)
+                .font(ui_text_style(11.0, false).mono())
+                .color(if state.error.is_some() {
+                    Color::srgb_u8(224, 92, 92)
+                } else {
+                    subtle
+                })
+                .min_w(34.0),
+        )
+        .child(small_btn("find-prev", "<", false).on_press(|s: &mut RustNotesApp| {
+            s.find_step_prev();
+        }))
+        .child(small_btn("find-next", ">", false).on_press(|s: &mut RustNotesApp| {
+            s.find_step_next();
+        }))
+        .child(small_btn("find-done", "Done", false).on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+            s.find_bar.close();
+            s.focus_active_editor(tx);
+        }));
+
+    let mut container = col()
+        .key("find-bar-root")
+        .w_full()
+        .px(10.0)
+        .py(7.0)
+        .gap(6.0)
+        .fill(bar_bg)
+        .border(1.0, border)
+        .child(top_row);
+
+    if state.show_replace {
+        let rep_input = text_input(&state.replacement_edit, ui_text_style(12.5, false).mono())
+            .key(REPLACE_INPUT_KEY)
+            .label("Replacement text")
+            .single_line()
+            .placeholder("Replace with...", subtle.alpha(0.6))
+            .color(fg)
+            .caret(accent, accent.alpha(0.28))
+            .grow(1.0)
+            .min_w(90.0)
+            .h(24.0)
+            .px(8.0)
+            .py(3.0)
+            .radius(5.0)
+            .fill(ctrl_bg)
+            .border(1.0, border)
+            .on_edit(|s: &mut RustNotesApp| &mut s.find_bar.replacement_edit)
+            .on_input_key(|s: &mut RustNotesApp, ev, tx| match ev.key {
+                Key::Escape => {
+                    s.find_bar.close();
+                    s.focus_active_editor(tx);
+                    true
+                }
+                Key::Enter => {
+                    s.find_replace_current();
+                    true
+                }
+                _ => false,
+            });
+
+        let rep_row = row()
+            .key("find-bar-row-2")
+            .w_full()
+            .pl(28.0)
+            .gap(6.0)
+            .items_center()
+            .child(rep_input)
+            .child(small_btn("find-replace-one", "Replace", false).on_press(
+                |s: &mut RustNotesApp| {
+                    s.find_replace_current();
+                },
+            ))
+            .child(small_btn("find-replace-all", "All", false).on_press(
+                |s: &mut RustNotesApp| {
+                    s.find_replace_all();
+                },
+            ));
+
+        container = container.child(rep_row);
     }
 
-    action
+    if let Some(err) = &state.error {
+        container = container.child(
+            text(err.clone())
+                .font(ui_text_style(10.5, false))
+                .color(Color::srgb_u8(224, 92, 92)),
+        );
+    }
+
+    Some(container)
 }
