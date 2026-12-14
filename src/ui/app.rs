@@ -32,13 +32,16 @@ use crate::ui::editor::{
 use crate::ui::find_bar::{render_find_bar, FindBarAction, FindBarState};
 use crate::ui::paper::paint_hairline;
 use crate::ui::search_pane::{render_search_pane, SearchPaneAction, SearchPaneState};
-use crate::ui::settings_ui::{render_settings_window, SettingsAction, SettingsUiState};
+use crate::ui::settings_ui::{
+    render_settings_window, SettingsAction, SettingsRenderCtx, SettingsUiState,
+};
 use crate::ui::slot_bar::{render_slot_bar, SlotBarState};
 use crate::ui::theme::{hex_to_color32, hex_to_color32_alpha, ThemePalette, ThemeRegistry};
 use crate::ui::timer_view::{
     fire_timer_alert, render_fullscreen_timer, render_timer_pill, TimerUiState,
 };
 use crate::ui::void_modal::{render_void_modal, VoidModalAction, VoidModalState};
+use crate::ui::{pointer_pressed_outside, OverlayDismissCtx};
 
 pub struct IpcRequest {
     pub action: UrlAction,
@@ -52,6 +55,17 @@ pub struct AppLaunchConfig {
     pub debug: bool,
     pub exit_after_ms: Option<u64>,
     pub ipc_rx: Option<Receiver<IpcRequest>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum ActiveOverlay {
+    #[default]
+    None,
+    Export,
+    Search,
+    Void,
+    Settings,
+    ConfirmDelete(NoteId),
 }
 
 pub struct RustNotesApp {
@@ -88,10 +102,10 @@ pub struct RustNotesApp {
     pub currency_updated_at: Option<DateTime<Utc>>,
 
     toast: Option<(String, f64)>,
-    confirm_delete_id: Option<NoteId>,
+    pub active_overlay: ActiveOverlay,
+    overlay_opened_this_frame: bool,
     top_chrome_alpha: f32,
     bottom_chrome_alpha: f32,
-    export_menu_open: bool,
     window_visible: bool,
     was_focused: bool,
     pub focus_lost_at: Option<DateTime<Utc>>,
@@ -207,10 +221,10 @@ impl RustNotesApp {
             currency_rates,
             currency_updated_at,
             toast: None,
-            confirm_delete_id: None,
+            active_overlay: ActiveOverlay::None,
+            overlay_opened_this_frame: false,
             top_chrome_alpha: 0.0,
             bottom_chrome_alpha: 0.0,
-            export_menu_open: false,
             window_visible: true,
             was_focused: true,
             focus_lost_at: None,
@@ -298,6 +312,55 @@ impl RustNotesApp {
 
     fn show_toast(&mut self, msg: impl Into<String>, now_secs: f64) {
         self.toast = Some((msg.into(), now_secs));
+    }
+
+    pub fn open_overlay(&mut self, overlay: ActiveOverlay) {
+        self.search_pane.clear_transient();
+        self.void_modal.confirm_empty = false;
+        match &overlay {
+            ActiveOverlay::None => {
+                self.close_overlay();
+                return;
+            }
+            ActiveOverlay::Void => {
+                self.void_notes_cache = self.store.list_void().unwrap_or_default();
+            }
+            ActiveOverlay::Settings => {
+                self.settings_ui.backups =
+                    list_backups(&self.data_dir.join("backups")).unwrap_or_default();
+            }
+            ActiveOverlay::Search => {
+                self.search_pane.prepare_open(self.viewing_slotted);
+            }
+            ActiveOverlay::Export | ActiveOverlay::ConfirmDelete(_) => {}
+        }
+        self.active_overlay = overlay;
+        self.overlay_opened_this_frame = true;
+    }
+
+    pub fn toggle_overlay(&mut self, overlay: ActiveOverlay) {
+        if self.active_overlay == overlay {
+            self.close_overlay();
+        } else {
+            self.open_overlay(overlay);
+        }
+    }
+
+    pub fn close_overlay(&mut self) {
+        self.active_overlay = ActiveOverlay::None;
+        self.overlay_opened_this_frame = false;
+        self.void_modal.confirm_empty = false;
+        self.search_pane.clear_transient();
+    }
+
+    fn is_modal_open(&self) -> bool {
+        matches!(
+            self.active_overlay,
+            ActiveOverlay::Search
+                | ActiveOverlay::Settings
+                | ActiveOverlay::Void
+                | ActiveOverlay::ConfirmDelete(_)
+        )
     }
 
     /// Clean up the currently viewed ephemeral note if it is empty before leaving it.
@@ -751,7 +814,7 @@ impl RustNotesApp {
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context, now_secs: f64) {
-        if self.search_pane.open || self.settings_ui.open || self.void_modal.open {
+        if self.active_overlay != ActiveOverlay::None {
             return;
         }
 
@@ -893,7 +956,7 @@ impl RustNotesApp {
             return;
         }
         if !shift && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F)) {
-            self.search_pane.open_pane(self.viewing_slotted);
+            self.open_overlay(ActiveOverlay::Search);
             return;
         }
 
@@ -905,7 +968,7 @@ impl RustNotesApp {
                     self.delete_ephemeral_note(&id);
                     self.show_toast("Moved note to The Void", now_secs);
                 } else {
-                    self.confirm_delete_id = Some(id);
+                    self.open_overlay(ActiveOverlay::ConfirmDelete(id));
                 }
             }
             return;
@@ -955,11 +1018,7 @@ impl RustNotesApp {
 
         // Ctrl+, open settings
         if !shift && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Comma)) {
-            self.settings_ui.open = !self.settings_ui.open;
-            if self.settings_ui.open {
-                self.settings_ui.backups =
-                    list_backups(&self.data_dir.join("backups")).unwrap_or_default();
-            }
+            self.toggle_overlay(ActiveOverlay::Settings);
             return;
         }
 
@@ -999,7 +1058,14 @@ impl eframe::App for RustNotesApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_ui(ctx);
+    }
+}
+
+impl RustNotesApp {
+    pub fn update_ui(&mut self, ctx: &egui::Context) {
         let now_secs = ctx.input(|i| i.time);
+        let had_popup_open = ctx.memory(|m| m.any_popup_open());
 
         // Automated GUI smoke-test exit flag
         if let Some(limit_ms) = self.exit_after_ms {
@@ -1348,10 +1414,8 @@ impl eframe::App for RustNotesApp {
         // 11. Floating Top Hover Controls (invisible at rest, fade in on top-edge hover)
         let screen = ctx.screen_rect();
         let hover_pos = ctx.input(|i| i.pointer.hover_pos());
-        let modal_open = self.search_pane.open
-            || self.settings_ui.open
-            || self.void_modal.open
-            || self.confirm_delete_id.is_some();
+        let modal_open = self.is_modal_open();
+        let mut settings_btn_rect: Option<egui::Rect> = None;
 
         let pointer_top = !modal_open
             && hover_pos.is_some_and(|p| p.y <= screen.top() + 50.0 && screen.contains(p));
@@ -1390,22 +1454,18 @@ impl eframe::App for RustNotesApp {
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        if paint_glass_circle_button(
+                        let settings_resp = paint_glass_circle_button(
                             ui,
                             "top_btn_settings",
-                            self.settings_ui.open,
+                            self.active_overlay == ActiveOverlay::Settings,
                             alpha,
                             &active_theme,
                             "Settings (Cmd+,)",
                             paint_icon_sliders,
-                        )
-                        .clicked()
-                        {
-                            self.settings_ui.open = !self.settings_ui.open;
-                            if self.settings_ui.open {
-                                self.settings_ui.backups =
-                                    list_backups(&self.data_dir.join("backups")).unwrap_or_default();
-                            }
+                        );
+                        settings_btn_rect = Some(settings_resp.rect);
+                        if settings_resp.clicked() {
+                            self.toggle_overlay(ActiveOverlay::Settings);
                         }
 
                         if paint_glass_circle_button(
@@ -1525,7 +1585,7 @@ impl eframe::App for RustNotesApp {
             !self.viewing_slotted && !self.settings.split_screen && !self.find_bar.open;
         let pointer_bottom = show_ephemeral_bottom
             && !modal_open
-            && (self.export_menu_open
+            && (self.active_overlay == ActiveOverlay::Export
                 || hover_pos.is_some_and(|p| p.y >= screen.bottom() - 56.0 && screen.contains(p)));
         let bottom_target = if pointer_bottom { 1.0 } else { 0.0 };
         let bottom_step = if pointer_bottom { dt * 9.0 } else { dt * 6.0 };
@@ -1533,6 +1593,7 @@ impl eframe::App for RustNotesApp {
         if (self.bottom_chrome_alpha - bottom_target).abs() > 0.005 {
             ctx.request_repaint();
         }
+        let mut export_btn_rect: Option<egui::Rect> = None;
 
         if show_ephemeral_bottom {
             // Subtle bottom-right dot indicator when bottom bar is hidden
@@ -1623,12 +1684,11 @@ impl eframe::App for RustNotesApp {
                                             self.delete_ephemeral_note(&id);
                                             self.show_toast("Moved note to The Void", now_secs);
                                         } else {
-                                            self.confirm_delete_id = Some(id);
+                                            self.open_overlay(ActiveOverlay::ConfirmDelete(id));
                                         }
                                     }
                                     if trash_resp.secondary_clicked() {
-                                        self.void_notes_cache = self.store.list_void().unwrap_or_default();
-                                        self.void_modal.open = true;
+                                        self.open_overlay(ActiveOverlay::Void);
                                     }
 
                                     // Optional running Timer or AutoPaste badge
@@ -1670,14 +1730,15 @@ impl eframe::App for RustNotesApp {
                                         let export_resp = paint_glass_circle_button(
                                             ui,
                                             "bot_btn_export",
-                                            self.export_menu_open,
+                                            self.active_overlay == ActiveOverlay::Export,
                                             alpha,
                                             &active_theme,
                                             "Export & Actions",
                                             paint_icon_export,
                                         );
+                                        export_btn_rect = Some(export_resp.rect);
                                         if export_resp.clicked() {
-                                            self.export_menu_open = !self.export_menu_open;
+                                            self.toggle_overlay(ActiveOverlay::Export);
                                         }
 
                                         if paint_glass_circle_button(
@@ -1729,14 +1790,19 @@ impl eframe::App for RustNotesApp {
             }
         }
 
-        // Export & Actions floating popup above bottom-right export button
-        if self.export_menu_open {
+        if self.active_overlay == ActiveOverlay::Export {
+            let opened_this_frame = self.overlay_opened_this_frame;
             let menu_w = 186.0;
+            let popup_id = egui::Id::new("rustnotes_export_popup");
+            let est_h = ctx
+                .memory(|m| m.area_rect(popup_id))
+                .map_or(310.0, |r| r.height().max(260.0));
+            let anchor_bottom = export_btn_rect.map_or(screen.bottom() - 56.0, |r| r.top() - 8.0);
             let menu_pos = egui::Pos2::new(
                 (screen.right() - menu_w - 14.0).max(screen.left() + 12.0),
-                (screen.bottom() - 270.0).max(screen.top() + 16.0),
+                (anchor_bottom - est_h).max(screen.top() + 16.0),
             );
-            let menu_resp = egui::Area::new(egui::Id::new("rustnotes_export_popup"))
+            let menu_resp = egui::Area::new(popup_id)
                 .fixed_pos(menu_pos)
                 .order(egui::Order::Tooltip)
                 .show(ctx, |ui| {
@@ -1761,58 +1827,57 @@ impl eframe::App for RustNotesApp {
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 if menu_row(ui, "Export .txt", fg_main) {
                                     self.export_current_note(ExportDestination::PlainText, now_secs);
-                                    self.export_menu_open = false;
+                                    self.close_overlay();
                                 }
                                 if menu_row(ui, "Export .md", fg_main) {
                                     self.export_current_note(ExportDestination::Markdown, now_secs);
-                                    self.export_menu_open = false;
+                                    self.close_overlay();
                                 }
                                 if menu_row(ui, "Export .pdf", fg_main) {
                                     self.export_current_note(ExportDestination::Pdf, now_secs);
-                                    self.export_menu_open = false;
+                                    self.close_overlay();
                                 }
                                 ui.separator();
                                 if menu_row(ui, "Send to Obsidian", fg_main) {
                                     self.export_current_note(ExportDestination::Obsidian, now_secs);
-                                    self.export_menu_open = false;
+                                    self.close_overlay();
                                 }
                                 if menu_row(ui, "Send to Bear", fg_main) {
                                     self.export_current_note(ExportDestination::Bear, now_secs);
-                                    self.export_menu_open = false;
+                                    self.close_overlay();
                                 }
                                 if menu_row(ui, "Custom URL Scheme", fg_main) {
                                     self.export_current_note(ExportDestination::CustomUrl, now_secs);
-                                    self.export_menu_open = false;
+                                    self.close_overlay();
                                 }
                                 ui.separator();
                                 if menu_row(ui, "OCR Clipboard Image", fg_main) {
                                     self.run_ocr_from_clipboard(now_secs);
-                                    self.export_menu_open = false;
+                                    self.close_overlay();
                                 }
                                 if menu_row(ui, "Export All (.zip)", fg_main) {
                                     self.export_all_zip(now_secs);
-                                    self.export_menu_open = false;
+                                    self.close_overlay();
                                 }
                                 ui.separator();
                                 if menu_row(ui, "Search All Notes (Cmd+F)", fg_main) {
-                                    self.search_pane.open_pane(self.viewing_slotted);
-                                    self.export_menu_open = false;
+                                    self.open_overlay(ActiveOverlay::Search);
                                 }
                                 if menu_row(ui, "Recover from The Void...", fg_main) {
-                                    self.void_notes_cache = self.store.list_void().unwrap_or_default();
-                                    self.void_modal.open = true;
-                                    self.export_menu_open = false;
+                                    self.open_overlay(ActiveOverlay::Void);
                                 }
                             });
                         });
                 });
-            if ctx.input(|i| i.key_pressed(Key::Escape))
-                || (ctx.input(|i| i.pointer.any_click())
-                    && hover_pos.is_some_and(|p| {
-                        !menu_resp.response.rect.contains(p) && p.y < screen.bottom() - 54.0
-                    }))
-            {
-                self.export_menu_open = false;
+            if self.active_overlay == ActiveOverlay::Export {
+                self.overlay_opened_this_frame = false;
+                if ctx.input(|i| i.key_pressed(Key::Escape))
+                    || (!opened_this_frame
+                        && pointer_pressed_outside(ctx, menu_resp.response.rect, export_btn_rect))
+                {
+                    self.close_overlay();
+                    ctx.request_repaint();
+                }
             }
         }
 
@@ -1856,228 +1921,306 @@ impl eframe::App for RustNotesApp {
                 });
         }
 
-        // 14. Floating Planet Slot Bar when viewing slotted notes or in split screen
-        if let Some(anchor) = slot_anchor_rect {
-            if let Some(chosen) = render_slot_bar(
+        if !self.is_modal_open() {
+            if let Some(anchor) = slot_anchor_rect {
+                if let Some(chosen) = render_slot_bar(
+                    ctx,
+                    anchor,
+                    self.active_slot,
+                    &self.slotted,
+                    &self.settings,
+                    &active_theme,
+                    &mut self.slot_bar,
+                ) {
+                    self.active_slot = chosen;
+                }
+            }
+        }
+
+        if self.active_overlay == ActiveOverlay::Settings {
+            let opened_this_frame = self.overlay_opened_this_frame;
+            let (settings_actions, closed) = render_settings_window(
                 ctx,
-                anchor,
-                self.active_slot,
+                &mut self.settings_ui,
+                SettingsRenderCtx {
+                    settings: &mut self.settings,
+                    themes: &self.themes,
+                    extensions: &self.extensions,
+                    data_dir: &self.data_dir,
+                    active_theme: &active_theme,
+                    dismiss: OverlayDismissCtx {
+                        opened_this_frame,
+                        had_popup_open,
+                        trigger_rect: settings_btn_rect,
+                    },
+                },
+            );
+            self.overlay_opened_this_frame = false;
+            for act in settings_actions {
+                match act {
+                    SettingsAction::SettingsChanged => {
+                        self.save_settings();
+                        self.applied_theme_key = None;
+                    }
+                    SettingsAction::RefreshCurrencyRates => {
+                        match fetch_daily_rates(&self.settings) {
+                            Ok(rates) => {
+                                let now_utc = Utc::now();
+                                let count = rates.len();
+                                let _ = self.store.save_currency_rates(&rates, now_utc);
+                                self.currency_rates = rates;
+                                self.currency_updated_at = Some(now_utc);
+                                self.settings_ui.currency_status =
+                                    Some(format!("Updated {count} rates"));
+                                self.show_toast(
+                                    format!("Refreshed {count} currency rates"),
+                                    now_secs,
+                                );
+                            }
+                            Err(err) => {
+                                self.settings_ui.currency_status = Some(err.to_string());
+                            }
+                        }
+                    }
+                    SettingsAction::SaveCustomTheme(palette) => {
+                        match self.themes.save_custom_theme(palette.clone()) {
+                            Ok(path) => {
+                                if palette.is_dark_theme {
+                                    self.settings.dark_theme = palette.name.clone();
+                                } else {
+                                    self.settings.light_theme = palette.name.clone();
+                                }
+                                self.save_settings();
+                                self.applied_theme_key = None;
+                                self.show_toast(
+                                    format!("Saved theme to {}", path.display()),
+                                    now_secs,
+                                );
+                            }
+                            Err(err) => {
+                                self.show_toast(format!("Theme save failed: {err}"), now_secs)
+                            }
+                        }
+                    }
+                    SettingsAction::ReloadCustomThemes => {
+                        let warnings = self.themes.reload_custom_themes();
+                        self.applied_theme_key = None;
+                        if warnings.is_empty() {
+                            self.show_toast("Reloaded custom themes", now_secs);
+                        } else {
+                            self.show_toast(
+                                format!("Reloaded with {} warning(s)", warnings.len()),
+                                now_secs,
+                            );
+                        }
+                    }
+                    SettingsAction::BulkDeleteOlderThanDays(days) => {
+                        let cutoff = Utc::now() - ChronoDuration::days(days as i64);
+                        if let Ok(n) = self.store.expire_unmodified_before(cutoff) {
+                            self.reload_notes();
+                            self.show_toast(
+                                format!("Moved {n} old note(s) to The Void"),
+                                now_secs,
+                            );
+                        }
+                    }
+                    SettingsAction::OpenVoid => {
+                        self.open_overlay(ActiveOverlay::Void);
+                    }
+                    SettingsAction::EmptyVoid => {
+                        if let Ok(n) = self.store.empty_void() {
+                            self.void_notes_cache.clear();
+                            self.show_toast(
+                                format!("Emptied {n} note(s) from The Void"),
+                                now_secs,
+                            );
+                        }
+                    }
+                    SettingsAction::BackupNow => {
+                        if let Some(db_path) = self.store.db_path().map(Path::to_path_buf) {
+                            let backup_dir = self.data_dir.join("backups");
+                            match create_backup(
+                                &db_path,
+                                &backup_dir,
+                                self.settings.clamped_backups_to_keep(),
+                            ) {
+                                Ok(path) => {
+                                    self.last_backup_at = Some(Utc::now());
+                                    self.settings_ui.backups =
+                                        list_backups(&backup_dir).unwrap_or_default();
+                                    self.show_toast(
+                                        format!(
+                                            "Backup created: {}",
+                                            path.file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or("backup")
+                                        ),
+                                        now_secs,
+                                    );
+                                }
+                                Err(err) => {
+                                    self.show_toast(format!("Backup failed: {err}"), now_secs)
+                                }
+                            }
+                        }
+                    }
+                    SettingsAction::RestoreBackup(backup_path) => {
+                        if let Some(db_path) = self.store.db_path().map(Path::to_path_buf) {
+                            let backup_dir = self.data_dir.join("backups");
+                            match restore_backup(
+                                &backup_path,
+                                &db_path,
+                                &backup_dir,
+                                self.settings.clamped_backups_to_keep(),
+                            ) {
+                                Ok(_) => {
+                                    if let Ok(new_store) = NoteStore::open(&db_path) {
+                                        self.store = new_store;
+                                        self.reload_notes();
+                                        self.settings_ui.backups =
+                                            list_backups(&backup_dir).unwrap_or_default();
+                                        self.show_toast("Restored database from backup", now_secs);
+                                    }
+                                }
+                                Err(err) => {
+                                    self.show_toast(format!("Restore failed: {err}"), now_secs)
+                                }
+                            }
+                        }
+                    }
+                    SettingsAction::OpenFolder(path) => {
+                        let _ = std::fs::create_dir_all(&path);
+                        open_external_target(path.as_os_str());
+                    }
+                    SettingsAction::ReloadExtensions => {
+                        self.extensions.reload();
+                        self.show_toast("Reloaded extensions", now_secs);
+                    }
+                    SettingsAction::ExportNote(dest) => self.export_current_note(dest, now_secs),
+                    SettingsAction::ExportAllZip => self.export_all_zip(now_secs),
+                    SettingsAction::CopyText { text, label } => {
+                        copy_to_clipboard(&text);
+                        self.show_toast(format!("Copied {label}"), now_secs);
+                    }
+                }
+            }
+            if closed && self.active_overlay == ActiveOverlay::Settings {
+                self.close_overlay();
+                ctx.request_repaint();
+            }
+        }
+
+        if self.active_overlay == ActiveOverlay::Search {
+            let opened_this_frame = self.overlay_opened_this_frame;
+            let (search_action, closed) = render_search_pane(
+                ctx,
+                &self.ephemeral,
                 &self.slotted,
                 &self.settings,
                 &active_theme,
-                &mut self.slot_bar,
-            ) {
-                self.active_slot = chosen;
-            }
-        }
-
-        // 14. Search & Note Switcher Overlay (`Ctrl+F`)
-        match render_search_pane(
-            ctx,
-            &self.ephemeral,
-            &self.slotted,
-            &self.settings,
-            &active_theme,
-            &mut self.search_pane,
-        ) {
-            SearchPaneAction::None => {}
-            SearchPaneAction::OpenNote(id) => self.open_note_by_id(&id),
-            SearchPaneAction::CreateFromQuery(text) => {
-                if let Ok(note) = self.store.create_ephemeral(&text) {
-                    self.reload_notes();
-                    self.open_note_by_id(&note.id);
-                }
-            }
-            SearchPaneAction::PromoteNote(id) => {
-                if self.store.promote_to_front(&id).unwrap_or(false) {
-                    self.reload_notes();
-                    self.show_toast("Promoted note to front", now_secs);
-                }
-            }
-            SearchPaneAction::DeleteNote(id) => {
-                self.delete_ephemeral_note(&id);
-                self.show_toast("Moved note to The Void", now_secs);
-            }
-            SearchPaneAction::PromoteSelected(ids) => {
-                if let Ok(n) = self.store.promote_many_to_front(&ids) {
-                    self.reload_notes();
-                    self.show_toast(format!("Promoted {n} note(s)"), now_secs);
-                }
-            }
-            SearchPaneAction::DeleteSelected(ids) => {
-                if let Ok(n) = self.store.delete_many_to_void(&ids) {
-                    self.reload_notes();
-                    self.show_toast(format!("Moved {n} note(s) to The Void"), now_secs);
-                }
-            }
-            SearchPaneAction::ReorderEphemeral(ordered) => {
-                if self.store.reorder_ephemeral(&ordered).is_ok() {
-                    self.reload_notes();
-                }
-            }
-            SearchPaneAction::ToggleCardView => {
-                self.settings.search_card_view = !self.settings.search_card_view;
-                self.save_settings();
-            }
-        }
-
-        // 15. The Void Modal
-        match render_void_modal(ctx, &self.void_notes_cache, &active_theme, &mut self.void_modal) {
-            VoidModalAction::None => {}
-            VoidModalAction::Restore(id) => {
-                if let Ok(Some(restored)) = self.store.restore_from_void(&id) {
-                    self.reload_notes();
-                    self.open_note_by_id(&restored.id);
-                    self.show_toast("Restored note from The Void", now_secs);
-                }
-            }
-            VoidModalAction::Destroy(id) => {
-                if self.store.destroy_from_void(&id).unwrap_or(false) {
-                    self.void_notes_cache = self.store.list_void().unwrap_or_default();
-                    self.show_toast("Permanently destroyed note", now_secs);
-                }
-            }
-            VoidModalAction::EmptyAll => {
-                if let Ok(n) = self.store.empty_void() {
-                    self.void_notes_cache.clear();
-                    self.show_toast(format!("Emptied {n} note(s) from The Void"), now_secs);
-                }
-            }
-        }
-
-        // 16. Settings Window
-        let settings_actions = render_settings_window(
-            ctx,
-            &mut self.settings,
-            &self.themes,
-            &self.extensions,
-            &self.data_dir,
-            &active_theme,
-            &mut self.settings_ui,
-        );
-        for act in settings_actions {
-            match act {
-                SettingsAction::SettingsChanged => {
-                    self.save_settings();
-                    self.applied_theme_key = None;
-                }
-                SettingsAction::RefreshCurrencyRates => {
-                    match fetch_daily_rates(&self.settings) {
-                        Ok(rates) => {
-                            let now_utc = Utc::now();
-                            let count = rates.len();
-                            let _ = self.store.save_currency_rates(&rates, now_utc);
-                            self.currency_rates = rates;
-                            self.currency_updated_at = Some(now_utc);
-                            self.settings_ui.currency_status =
-                                Some(format!("Updated {count} rates"));
-                            self.show_toast(format!("Refreshed {count} currency rates"), now_secs);
-                        }
-                        Err(err) => {
-                            self.settings_ui.currency_status = Some(err.to_string());
-                        }
-                    }
-                }
-                SettingsAction::SaveCustomTheme(palette) => {
-                    match self.themes.save_custom_theme(palette.clone()) {
-                        Ok(path) => {
-                            if palette.is_dark_theme {
-                                self.settings.dark_theme = palette.name.clone();
-                            } else {
-                                self.settings.light_theme = palette.name.clone();
-                            }
-                            self.save_settings();
-                            self.applied_theme_key = None;
-                            self.show_toast(format!("Saved theme to {}", path.display()), now_secs);
-                        }
-                        Err(err) => self.show_toast(format!("Theme save failed: {err}"), now_secs),
-                    }
-                }
-                SettingsAction::ReloadCustomThemes => {
-                    let warnings = self.themes.reload_custom_themes();
-                    self.applied_theme_key = None;
-                    if warnings.is_empty() {
-                        self.show_toast("Reloaded custom themes", now_secs);
-                    } else {
-                        self.show_toast(format!("Reloaded with {} warning(s)", warnings.len()), now_secs);
-                    }
-                }
-                SettingsAction::BulkDeleteOlderThanDays(days) => {
-                    let cutoff = Utc::now() - ChronoDuration::days(days as i64);
-                    if let Ok(n) = self.store.expire_unmodified_before(cutoff) {
+                &mut self.search_pane,
+                opened_this_frame,
+            );
+            self.overlay_opened_this_frame = false;
+            match search_action {
+                SearchPaneAction::None => {}
+                SearchPaneAction::OpenNote(id) => self.open_note_by_id(&id),
+                SearchPaneAction::CreateFromQuery(text) => {
+                    if let Ok(note) = self.store.create_ephemeral(&text) {
                         self.reload_notes();
-                        self.show_toast(format!("Moved {n} old note(s) to The Void"), now_secs);
+                        self.open_note_by_id(&note.id);
                     }
                 }
-                SettingsAction::OpenVoid => {
-                    self.void_notes_cache = self.store.list_void().unwrap_or_default();
-                    self.void_modal.open = true;
+                SearchPaneAction::PromoteNote(id) => {
+                    if self.store.promote_to_front(&id).unwrap_or(false) {
+                        self.reload_notes();
+                        self.show_toast("Promoted note to front", now_secs);
+                    }
                 }
-                SettingsAction::EmptyVoid => {
+                SearchPaneAction::DeleteNote(id) => {
+                    self.delete_ephemeral_note(&id);
+                    self.show_toast("Moved note to The Void", now_secs);
+                }
+                SearchPaneAction::PromoteSelected(ids) => {
+                    if let Ok(n) = self.store.promote_many_to_front(&ids) {
+                        self.reload_notes();
+                        self.show_toast(format!("Promoted {n} note(s)"), now_secs);
+                    }
+                }
+                SearchPaneAction::DeleteSelected(ids) => {
+                    if let Ok(n) = self.store.delete_many_to_void(&ids) {
+                        self.reload_notes();
+                        self.show_toast(format!("Moved {n} note(s) to The Void"), now_secs);
+                    }
+                }
+                SearchPaneAction::ReorderEphemeral(ordered) => {
+                    if self.store.reorder_ephemeral(&ordered).is_ok() {
+                        self.reload_notes();
+                    }
+                }
+                SearchPaneAction::ToggleCardView => {
+                    self.settings.search_card_view = !self.settings.search_card_view;
+                    self.save_settings();
+                }
+            }
+            if closed && self.active_overlay == ActiveOverlay::Search {
+                self.close_overlay();
+                ctx.request_repaint();
+            }
+        }
+
+        if self.active_overlay == ActiveOverlay::Void {
+            let opened_this_frame = self.overlay_opened_this_frame;
+            let (void_action, closed) = render_void_modal(
+                ctx,
+                &self.void_notes_cache,
+                &active_theme,
+                &mut self.void_modal,
+                opened_this_frame,
+            );
+            self.overlay_opened_this_frame = false;
+            match void_action {
+                VoidModalAction::None => {}
+                VoidModalAction::Restore(id) => {
+                    if let Ok(Some(restored)) = self.store.restore_from_void(&id) {
+                        self.reload_notes();
+                        self.open_note_by_id(&restored.id);
+                        self.show_toast("Restored note from The Void", now_secs);
+                    }
+                }
+                VoidModalAction::Destroy(id) => {
+                    if self.store.destroy_from_void(&id).unwrap_or(false) {
+                        self.void_notes_cache = self.store.list_void().unwrap_or_default();
+                        self.show_toast("Permanently destroyed note", now_secs);
+                    }
+                }
+                VoidModalAction::EmptyAll => {
                     if let Ok(n) = self.store.empty_void() {
                         self.void_notes_cache.clear();
                         self.show_toast(format!("Emptied {n} note(s) from The Void"), now_secs);
                     }
                 }
-                SettingsAction::BackupNow => {
-                    if let Some(db_path) = self.store.db_path().map(Path::to_path_buf) {
-                        let backup_dir = self.data_dir.join("backups");
-                        match create_backup(&db_path, &backup_dir, self.settings.clamped_backups_to_keep()) {
-                            Ok(path) => {
-                                self.last_backup_at = Some(Utc::now());
-                                self.settings_ui.backups = list_backups(&backup_dir).unwrap_or_default();
-                                self.show_toast(format!("Backup created: {}", path.file_name().and_then(|n| n.to_str()).unwrap_or("backup")), now_secs);
-                            }
-                            Err(err) => self.show_toast(format!("Backup failed: {err}"), now_secs),
-                        }
-                    }
-                }
-                SettingsAction::RestoreBackup(backup_path) => {
-                    if let Some(db_path) = self.store.db_path().map(Path::to_path_buf) {
-                        let backup_dir = self.data_dir.join("backups");
-                        match restore_backup(&backup_path, &db_path, &backup_dir, self.settings.clamped_backups_to_keep()) {
-                            Ok(_) => {
-                                if let Ok(new_store) = NoteStore::open(&db_path) {
-                                    self.store = new_store;
-                                    self.reload_notes();
-                                    self.settings_ui.backups = list_backups(&backup_dir).unwrap_or_default();
-                                    self.show_toast("Restored database from backup", now_secs);
-                                }
-                            }
-                            Err(err) => self.show_toast(format!("Restore failed: {err}"), now_secs),
-                        }
-                    }
-                }
-                SettingsAction::OpenFolder(path) => {
-                    let _ = std::fs::create_dir_all(&path);
-                    open_external_target(path.as_os_str());
-                }
-                SettingsAction::ReloadExtensions => {
-                    self.extensions.reload();
-                    self.show_toast("Reloaded extensions", now_secs);
-                }
-                SettingsAction::ExportNote(dest) => self.export_current_note(dest, now_secs),
-                SettingsAction::ExportAllZip => self.export_all_zip(now_secs),
-                SettingsAction::CopyText { text, label } => {
-                    copy_to_clipboard(&text);
-                    self.show_toast(format!("Copied {label}"), now_secs);
-                }
+            }
+            if closed && self.active_overlay == ActiveOverlay::Void {
+                self.close_overlay();
+                ctx.request_repaint();
             }
         }
 
-        // 17. Delete confirmation modal (matches Antinote's "Delete Note" dialog)
-        if let Some(pending_id) = self.confirm_delete_id.clone() {
+        if let ActiveOverlay::ConfirmDelete(pending_id) = self.active_overlay.clone() {
+            let opened_this_frame = self.overlay_opened_this_frame;
             let mut suppress = self.settings.suppress_delete_warning;
             egui::Area::new(egui::Id::new("rustnotes_delete_scrim"))
                 .fixed_pos(screen.min)
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
-                    let (r, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                    let (r, _) =
+                        ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
                     ui.painter()
                         .rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(120));
                 });
 
-            egui::Area::new(egui::Id::new("rustnotes_delete_dialog"))
+            let dialog_resp = egui::Area::new(egui::Id::new("rustnotes_delete_dialog"))
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .order(egui::Order::Tooltip)
                 .show(ctx, |ui| {
@@ -2099,7 +2242,9 @@ impl eframe::App for RustNotesApp {
                         .show(ui, |ui| {
                             ui.set_width(260.0);
                             ui.vertical_centered(|ui| {
-                                ui.label(RichText::new("Delete Note").size(15.0).strong().color(fg_main));
+                                ui.label(
+                                    RichText::new("Delete Note").size(15.0).strong().color(fg_main),
+                                );
                                 ui.add_space(6.0);
                                 ui.label(
                                     RichText::new("Impermanence will set you free.")
@@ -2129,7 +2274,7 @@ impl eframe::App for RustNotesApp {
                                         )
                                         .clicked()
                                     {
-                                        self.confirm_delete_id = None;
+                                        self.close_overlay();
                                     }
                                     if ui
                                         .add(
@@ -2146,15 +2291,21 @@ impl eframe::App for RustNotesApp {
                                         .clicked()
                                     {
                                         self.delete_ephemeral_note(&pending_id);
-                                        self.confirm_delete_id = None;
+                                        self.close_overlay();
                                         self.show_toast("Sent to The Void", now_secs);
                                     }
                                 });
                             });
                         });
                 });
-            if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                self.confirm_delete_id = None;
+            self.overlay_opened_this_frame = false;
+            if matches!(self.active_overlay, ActiveOverlay::ConfirmDelete(_))
+                && (ctx.input(|i| i.key_pressed(Key::Escape))
+                    || (!opened_this_frame
+                        && pointer_pressed_outside(ctx, dialog_resp.response.rect, None)))
+            {
+                self.close_overlay();
+                ctx.request_repaint();
             }
         }
     }
@@ -2720,5 +2871,375 @@ mod tests {
         assert!(png.windows(4).any(|w| w == b"IHDR"));
         assert!(png.windows(4).any(|w| w == b"IDAT"));
         assert!(png.windows(4).any(|w| w == b"IEND"));
+    }
+
+    struct HeadlessHarness {
+        ctx: egui::Context,
+        app: RustNotesApp,
+        screen: egui::Rect,
+        time: f64,
+    }
+
+    impl HeadlessHarness {
+        fn new() -> Self {
+            Self {
+                ctx: egui::Context::default(),
+                app: test_app(),
+                screen: egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 640.0)),
+                time: 0.0,
+            }
+        }
+
+        fn step(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            self.time += 0.05;
+            let raw = egui::RawInput {
+                screen_rect: Some(self.screen),
+                time: Some(self.time),
+                predicted_dt: 0.05,
+                events,
+                ..Default::default()
+            };
+            self.ctx.run(raw, |ctx| self.app.update_ui(ctx))
+        }
+
+        fn hover(&mut self, pos: egui::Pos2) -> egui::FullOutput {
+            self.step(vec![egui::Event::PointerMoved(pos)])
+        }
+
+        fn press(&mut self, pos: egui::Pos2, button: egui::PointerButton) -> egui::FullOutput {
+            self.step(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ])
+        }
+
+        fn release(&mut self, pos: egui::Pos2, button: egui::PointerButton) -> egui::FullOutput {
+            self.step(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ])
+        }
+
+        fn click(&mut self, pos: egui::Pos2) -> egui::FullOutput {
+            self.press(pos, egui::PointerButton::Primary);
+            self.release(pos, egui::PointerButton::Primary)
+        }
+
+        fn tap_single_frame(&mut self, pos: egui::Pos2) -> egui::FullOutput {
+            self.step(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ])
+        }
+
+        fn press_key(&mut self, key: Key, modifiers: egui::Modifiers) -> egui::FullOutput {
+            self.time += 0.05;
+            let raw = egui::RawInput {
+                screen_rect: Some(self.screen),
+                time: Some(self.time),
+                predicted_dt: 0.05,
+                modifiers,
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            };
+            self.ctx.run(raw, |ctx| self.app.update_ui(ctx))
+        }
+
+        fn area_rect(&self, id: egui::Id) -> egui::Rect {
+            self.ctx
+                .memory(|m| m.area_rect(id))
+                .expect("expected rendered area rect")
+        }
+
+        fn reveal_bottom_bar(&mut self) -> egui::Pos2 {
+            let bottom_pos = egui::Pos2::new(self.screen.right() - 40.0, self.screen.bottom() - 24.0);
+            for _ in 0..4 {
+                self.hover(bottom_pos);
+            }
+            let bar_rect = self.area_rect(egui::Id::new("rustnotes_bottom_hover_bar"));
+            egui::Pos2::new(bar_rect.right() - 20.0, bar_rect.center().y)
+        }
+
+        fn reveal_top_bar(&mut self) -> egui::Pos2 {
+            let top_pos = egui::Pos2::new(self.screen.left() + 90.0, self.screen.top() + 18.0);
+            for _ in 0..4 {
+                self.hover(top_pos);
+            }
+            let bar_rect = self.area_rect(egui::Id::new("rustnotes_top_left_chrome"));
+            egui::Pos2::new(bar_rect.left() + 14.0, bar_rect.center().y)
+        }
+    }
+
+    fn find_text_center(output: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {
+        fn walk_shape(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text_shape) => {
+                    if text_shape.galley.text().contains(needle) {
+                        Some(text_shape.visual_bounding_rect().center())
+                    } else {
+                        None
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        if let Some(pos) = walk_shape(s, needle) {
+                            return Some(pos);
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            }
+        }
+        for clipped in &output.shapes {
+            if let Some(pos) = walk_shape(&clipped.shape, needle) {
+                return Some(pos);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn export_popup_toggles_dismisses_everywhere_and_switches_to_search_or_void() {
+        let mut h = HeadlessHarness::new();
+        let export_btn = h.reveal_bottom_bar();
+
+        h.click(export_btn);
+        assert_eq!(h.app.active_overlay, ActiveOverlay::Export);
+
+        let bottom_strip_outside = egui::Pos2::new(h.screen.center().x, h.screen.bottom() - 24.0);
+        h.press(bottom_strip_outside, egui::PointerButton::Primary);
+        assert_eq!(h.app.active_overlay, ActiveOverlay::None);
+
+        let export_btn = h.reveal_bottom_bar();
+        h.click(export_btn);
+        assert_eq!(h.app.active_overlay, ActiveOverlay::Export);
+        h.tap_single_frame(egui::Pos2::new(120.0, 120.0));
+        assert_eq!(h.app.active_overlay, ActiveOverlay::None);
+
+        let export_btn = h.reveal_bottom_bar();
+        h.click(export_btn);
+        assert_eq!(h.app.active_overlay, ActiveOverlay::Export);
+        h.press(egui::Pos2::new(120.0, 120.0), egui::PointerButton::Secondary);
+        assert_eq!(h.app.active_overlay, ActiveOverlay::None);
+
+        let export_btn = h.reveal_bottom_bar();
+        h.click(export_btn);
+        assert_eq!(h.app.active_overlay, ActiveOverlay::Export);
+        h.click(export_btn);
+        assert_eq!(h.app.active_overlay, ActiveOverlay::None);
+
+        let export_btn = h.reveal_bottom_bar();
+        let out = h.click(export_btn);
+        assert_eq!(h.app.active_overlay, ActiveOverlay::Export);
+        let search_row = find_text_center(&out, "Search All Notes").expect("search menu row");
+        h.click(search_row);
+        assert_eq!(h.app.active_overlay, ActiveOverlay::Search);
+        h.step(Vec::new());
+        assert_eq!(h.app.active_overlay, ActiveOverlay::Search);
+        h.press_key(Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(h.app.active_overlay, ActiveOverlay::None);
+
+        let export_btn = h.reveal_bottom_bar();
+        let out = h.click(export_btn);
+        assert_eq!(h.app.active_overlay, ActiveOverlay::Export);
+        let void_row = find_text_center(&out, "Recover from The Void").expect("void menu row");
+        h.click(void_row);
+        assert_eq!(h.app.active_overlay, ActiveOverlay::Void);
+        h.step(Vec::new());
+        assert_eq!(h.app.active_overlay, ActiveOverlay::Void);
+    }
+
+    #[test]
+    fn settings_embedded_combobox_escape_closes_popup_before_window() {
+        let mut h = HeadlessHarness::new();
+        let settings_btn = h.reveal_top_bar();
+        h.click(settings_btn);
+        assert_eq!(h.app.active_overlay, ActiveOverlay::Settings);
+        h.press_key(Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(h.app.active_overlay, ActiveOverlay::None);
+
+        h.press_key(Key::Comma, egui::Modifiers::COMMAND);
+        assert_eq!(h.app.active_overlay, ActiveOverlay::Settings);
+        h.app.settings_ui.tab = crate::ui::settings_ui::SettingsTab::General;
+        let out = h.step(Vec::new());
+
+        let combo_pos = find_text_center(&out, "Never").expect("new_note_after combobox");
+        h.click(combo_pos);
+        assert!(h.ctx.memory(|m| m.any_popup_open()));
+        assert_eq!(h.app.active_overlay, ActiveOverlay::Settings);
+
+        h.press_key(Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(h.app.active_overlay, ActiveOverlay::Settings);
+        assert!(!h.ctx.memory(|m| m.any_popup_open()));
+
+        h.press_key(Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(h.app.active_overlay, ActiveOverlay::None);
+    }
+
+    #[test]
+    fn settings_non_embedded_viewport_dismisses_on_main_window_press_only() {
+        use std::cell::RefCell;
+        thread_local! {
+            static CHILD_EVENTS: RefCell<Vec<egui::Event>> = const { RefCell::new(Vec::new()) };
+        }
+
+        let mut h = HeadlessHarness::new();
+        h.ctx.set_embed_viewports(false);
+        egui::Context::set_immediate_viewport_renderer(|ctx, mut viewport| {
+            let events = CHILD_EVENTS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+            let mut raw = egui::RawInput {
+                viewport_id: viewport.ids.this,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(780.0, 560.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            raw.viewports
+                .insert(viewport.ids.this, egui::ViewportInfo::default());
+            let _ = ctx.run(raw, |child_ctx| (viewport.viewport_ui_cb)(child_ctx));
+        });
+
+        h.press_key(Key::Comma, egui::Modifiers::COMMAND);
+        assert_eq!(h.app.active_overlay, ActiveOverlay::Settings);
+
+        CHILD_EVENTS.with(|cell| {
+            *cell.borrow_mut() = vec![
+                egui::Event::PointerMoved(egui::Pos2::new(200.0, 200.0)),
+                egui::Event::PointerButton {
+                    pos: egui::Pos2::new(200.0, 200.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+        });
+        h.step(Vec::new());
+        assert_eq!(h.app.active_overlay, ActiveOverlay::Settings);
+
+        h.press(egui::Pos2::new(400.0, 320.0), egui::PointerButton::Primary);
+        assert_eq!(h.app.active_overlay, ActiveOverlay::None);
+    }
+
+    #[test]
+    fn void_modal_stays_open_inside_and_dismisses_on_outside_press_resetting_confirm() {
+        let mut h = HeadlessHarness::new();
+        let note = h.app.store.create_ephemeral("Gone note").unwrap();
+        h.app.store.delete_to_void(&note.id).unwrap();
+        h.app.reload_notes();
+
+        h.app.open_overlay(ActiveOverlay::Void);
+        h.step(Vec::new());
+        assert_eq!(h.app.active_overlay, ActiveOverlay::Void);
+        h.app.void_modal.confirm_empty = true;
+
+        let panel_rect = h.area_rect(egui::Id::new("void_modal_panel"));
+        h.click(egui::Pos2::new(panel_rect.left() + 40.0, panel_rect.top() + 20.0));
+        assert_eq!(h.app.active_overlay, ActiveOverlay::Void);
+        assert!(h.app.void_modal.confirm_empty);
+
+        h.press(egui::Pos2::new(12.0, 12.0), egui::PointerButton::Primary);
+        assert_eq!(h.app.active_overlay, ActiveOverlay::None);
+        assert!(!h.app.void_modal.confirm_empty);
+
+        h.app.open_overlay(ActiveOverlay::Void);
+        h.step(Vec::new());
+        h.app.void_modal.confirm_empty = true;
+        h.press(egui::Pos2::new(12.0, 12.0), egui::PointerButton::Secondary);
+        assert_eq!(h.app.active_overlay, ActiveOverlay::None);
+        assert!(!h.app.void_modal.confirm_empty);
+    }
+
+    #[test]
+    fn search_pane_dismisses_on_outside_press_and_suppresses_slot_bar() {
+        let mut h = HeadlessHarness::new();
+        h.app.viewing_slotted = true;
+        h.app.settings.always_show_slot_bar = true;
+        h.app.active_slot = SlotIndex::ALL[0];
+        h.step(Vec::new());
+
+        h.press_key(Key::F, egui::Modifiers::COMMAND);
+        assert_eq!(h.app.active_overlay, ActiveOverlay::Search);
+
+        let slot_bar_pos = egui::Pos2::new(h.screen.center().x, h.screen.bottom() - 26.0);
+        h.click(slot_bar_pos);
+        assert_eq!(h.app.active_overlay, ActiveOverlay::None);
+        assert_eq!(h.app.active_slot, SlotIndex::ALL[0]);
+
+        h.press_key(Key::F, egui::Modifiers::COMMAND);
+        assert_eq!(h.app.active_overlay, ActiveOverlay::Search);
+        h.press(egui::Pos2::new(10.0, 10.0), egui::PointerButton::Secondary);
+        assert_eq!(h.app.active_overlay, ActiveOverlay::None);
+    }
+
+    #[test]
+    fn delete_confirmation_modal_cancels_on_outside_press_and_escape_without_deleting() {
+        let mut h = HeadlessHarness::new();
+        let id = h.app.ephemeral[0].id.clone();
+        h.app.ephemeral[0].content = "Keep this note".into();
+        h.app
+            .store
+            .update_note_content(&id, "Keep this note")
+            .unwrap();
+        h.app.settings.suppress_delete_warning = false;
+        h.step(Vec::new());
+
+        h.press_key(Key::D, egui::Modifiers::COMMAND);
+        assert_eq!(
+            h.app.active_overlay,
+            ActiveOverlay::ConfirmDelete(id.clone())
+        );
+        h.step(Vec::new());
+
+        let dialog_rect = h.area_rect(egui::Id::new("rustnotes_delete_dialog"));
+        h.click(egui::Pos2::new(dialog_rect.center().x, dialog_rect.top() + 18.0));
+        assert_eq!(
+            h.app.active_overlay,
+            ActiveOverlay::ConfirmDelete(id.clone())
+        );
+
+        h.press(egui::Pos2::new(16.0, 16.0), egui::PointerButton::Primary);
+        assert_eq!(h.app.active_overlay, ActiveOverlay::None);
+        assert_eq!(h.app.ephemeral[0].id, id);
+        assert!(h.app.store.list_void().unwrap().is_empty());
+
+        h.press_key(Key::D, egui::Modifiers::COMMAND);
+        assert_eq!(
+            h.app.active_overlay,
+            ActiveOverlay::ConfirmDelete(id.clone())
+        );
+        h.press_key(Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(h.app.active_overlay, ActiveOverlay::None);
+        assert_eq!(h.app.ephemeral[0].id, id);
+        assert!(h.app.store.list_void().unwrap().is_empty());
     }
 }

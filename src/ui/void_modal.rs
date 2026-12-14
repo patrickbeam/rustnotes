@@ -4,11 +4,11 @@ use eframe::egui::{
 };
 
 use crate::domain::{NoteId, VoidNote};
+use crate::ui::pointer_pressed_outside;
 use crate::ui::theme::ThemePalette;
 
 #[derive(Clone, Debug, Default)]
 pub struct VoidModalState {
-    pub open: bool,
     pub confirm_empty: bool,
 }
 
@@ -20,38 +20,29 @@ pub enum VoidModalAction {
     EmptyAll,
 }
 
-/// Centered cosmic nebula modal matching Antinote's "THE VOID" recovery view.
 pub fn render_void_modal(
     ctx: &egui::Context,
     void_notes: &[VoidNote],
     _theme: &ThemePalette,
     state: &mut VoidModalState,
-) -> VoidModalAction {
-    if !state.open {
-        return VoidModalAction::None;
-    }
-
+    opened_this_frame: bool,
+) -> (VoidModalAction, bool) {
     if ctx.input(|i| i.key_pressed(Key::Escape)) {
-        state.open = false;
         state.confirm_empty = false;
-        return VoidModalAction::None;
+        return (VoidModalAction::None, true);
     }
 
     let mut action = VoidModalAction::None;
+    let mut closed = false;
     let screen = ctx.screen_rect();
 
-    // Dim backdrop click-to-close
     egui::Area::new(egui::Id::new("void_modal_backdrop"))
         .fixed_pos(screen.min)
         .order(Order::Middle)
         .show(ctx, |ui| {
-            let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
             ui.painter()
                 .rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(135));
-            if resp.clicked() {
-                state.open = false;
-                state.confirm_empty = false;
-            }
         });
 
     let modal_w = 470.0_f32.min((screen.width() - 32.0).max(300.0));
@@ -61,8 +52,12 @@ pub fn render_void_modal(
     let fg_dim = Color32::from_rgb(112, 98, 128);
     let hairline = Color32::from_rgba_unmultiplied(170, 120, 200, 38);
 
-    egui::Area::new(egui::Id::new("void_modal_panel"))
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+    let panel_pos = Pos2::new(
+        (screen.center().x - modal_w * 0.5).max(screen.left() + 8.0),
+        (screen.center().y - modal_h * 0.5).max(screen.top() + 8.0),
+    );
+    let panel_resp = egui::Area::new(egui::Id::new("void_modal_panel"))
+        .fixed_pos(panel_pos)
         .order(Order::Foreground)
         .show(ctx, |ui| {
             let (outer_rect, _) =
@@ -291,14 +286,22 @@ pub fn render_void_modal(
                         )
                         .clicked()
                     {
-                        state.open = false;
+                        closed = true;
                         state.confirm_empty = false;
                     }
                 });
             });
         });
 
-    action
+    if !closed
+        && !opened_this_frame
+        && pointer_pressed_outside(ctx, panel_resp.response.rect, None)
+    {
+        closed = true;
+        state.confirm_empty = false;
+    }
+
+    (action, closed)
 }
 
 fn paint_void_sparkles(p: &egui::Painter, c: Pos2, color: Color32) {
