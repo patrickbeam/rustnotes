@@ -8,11 +8,11 @@ use eframe::egui::{
 
 use crate::domain::{Note, NoteId, NoteSpace, Settings};
 use crate::engine::keyword::parse_header;
+use crate::ui::pointer_pressed_outside;
 use crate::ui::theme::{hex_to_color32, ThemePalette};
 
 #[derive(Clone, Debug, Default)]
 pub struct SearchPaneState {
-    pub open: bool,
     pub query: String,
     pub show_slotted: bool,
     pub selected_idx: usize,
@@ -36,8 +36,7 @@ pub enum SearchPaneAction {
 }
 
 impl SearchPaneState {
-    pub fn open_pane(&mut self, show_slotted: bool) {
-        self.open = true;
+    pub fn prepare_open(&mut self, show_slotted: bool) {
         self.show_slotted = show_slotted;
         self.selected_idx = 0;
         self.focus_input = true;
@@ -47,8 +46,7 @@ impl SearchPaneState {
         }
     }
 
-    pub fn close(&mut self) {
-        self.open = false;
+    pub fn clear_transient(&mut self) {
         self.select_mode = false;
         self.selected_ids.clear();
         self.dragging_id = None;
@@ -98,12 +96,10 @@ pub fn render_search_pane(
     settings: &Settings,
     theme: &ThemePalette,
     state: &mut SearchPaneState,
-) -> SearchPaneAction {
-    if !state.open {
-        return SearchPaneAction::None;
-    }
-
+    opened_this_frame: bool,
+) -> (SearchPaneAction, bool) {
     let mut action = SearchPaneAction::None;
+    let mut closed = false;
 
     let source: &[Note] = if state.show_slotted { slotted } else { ephemeral };
     let needle = state.query.trim().to_lowercase();
@@ -140,13 +136,15 @@ pub fn render_search_pane(
             state.query.clear();
             state.selected_idx = 0;
             state.focus_input = true;
+            return (SearchPaneAction::None, false);
         } else if state.select_mode {
             state.select_mode = false;
             state.selected_ids.clear();
+            return (SearchPaneAction::None, false);
         } else {
-            state.close();
+            state.clear_transient();
+            return (SearchPaneAction::None, true);
         }
-        return SearchPaneAction::None;
     }
 
     if ctx.input(|i| i.key_pressed(Key::ArrowDown)) && !filtered.is_empty() {
@@ -159,16 +157,16 @@ pub fn render_search_pane(
         if filtered.is_empty() {
             if !state.query.trim().is_empty() {
                 let q = state.query.trim().to_owned();
-                state.close();
-                return SearchPaneAction::CreateFromQuery(q);
+                state.clear_transient();
+                return (SearchPaneAction::CreateFromQuery(q), true);
             }
         } else if let Some(target) = filtered.get(state.selected_idx) {
             if shift && !state.show_slotted {
                 action = SearchPaneAction::PromoteNote(target.id.clone());
             } else {
                 let id = target.id.clone();
-                state.close();
-                return SearchPaneAction::OpenNote(id);
+                state.clear_transient();
+                return (SearchPaneAction::OpenNote(id), true);
             }
         }
     }
@@ -177,21 +175,17 @@ pub fn render_search_pane(
     let modal_w = (screen.width() - 32.0).clamp(320.0, 560.0);
     let modal_h = (screen.height() - 60.0).clamp(280.0, 520.0);
 
-    // Subtle dim backdrop
     egui::Area::new(egui::Id::new("search_pane_backdrop"))
         .fixed_pos(screen.min)
         .order(Order::Middle)
         .show(ctx, |ui| {
-            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
             let scrim = if theme.is_dark_theme {
                 Color32::from_rgba_unmultiplied(0, 0, 0, 125)
             } else {
                 Color32::from_rgba_unmultiplied(24, 20, 16, 70)
             };
             ui.painter().rect_filled(rect, CornerRadius::ZERO, scrim);
-            if resp.clicked() {
-                state.close();
-            }
         });
 
     let bg = hex_to_color32(&theme.background);
@@ -204,7 +198,7 @@ pub fn render_search_pane(
     let now = Utc::now();
     let can_reorder = !state.show_slotted && needle.is_empty() && !state.select_mode;
 
-    egui::Area::new(egui::Id::new("search_pane_modal"))
+    let modal_resp = egui::Area::new(egui::Id::new("search_pane_modal"))
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .order(Order::Foreground)
         .show(ctx, |ui| {
@@ -387,8 +381,9 @@ pub fn render_search_pane(
                                     .clicked()
                                 {
                                     let content = q.to_owned();
-                                    state.close();
+                                    state.clear_transient();
                                     action = SearchPaneAction::CreateFromQuery(content);
+                                    closed = true;
                                 }
                             } else {
                                 ui.label(RichText::new("No notes found.").color(subtle));
@@ -442,7 +437,22 @@ pub fn render_search_pane(
                 });
         });
 
-    action
+    if matches!(
+        action,
+        SearchPaneAction::OpenNote(_) | SearchPaneAction::CreateFromQuery(_)
+    ) {
+        closed = true;
+    }
+
+    if !closed
+        && !opened_this_frame
+        && pointer_pressed_outside(ctx, modal_resp.response.rect, None)
+    {
+        state.clear_transient();
+        closed = true;
+    }
+
+    (action, closed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -552,7 +562,7 @@ fn render_list_rows(
                             }
                         } else {
                             let id = note.id.clone();
-                            state.close();
+                            state.clear_transient();
                             *action = SearchPaneAction::OpenNote(id);
                         }
                     }
@@ -700,7 +710,7 @@ fn render_card_grid(
                                 }
                             } else {
                                 let id = note.id.clone();
-                                state.close();
+                                state.clear_transient();
                                 *action = SearchPaneAction::OpenNote(id);
                             }
                         }

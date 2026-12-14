@@ -13,6 +13,7 @@ use crate::extensions::{CommandType, ExtensionRegistry};
 use crate::integrations::currency::DEFAULT_RATES_ENDPOINT;
 use crate::storage::BackupInfo;
 use crate::ui::theme::{hex_to_color32, ThemePalette, ThemeRegistry};
+use crate::ui::{pointer_pressed_outside, OverlayDismissCtx};
 
 const MAC_BLUE: Color32 = Color32::from_rgb(10, 132, 255);
 
@@ -60,7 +61,6 @@ impl SettingsTab {
 
 #[derive(Clone, Debug)]
 pub struct SettingsUiState {
-    pub open: bool,
     pub tab: SettingsTab,
     pub theme_draft: ThemePalette,
     pub theme_draft_base: String,
@@ -80,7 +80,6 @@ impl SettingsUiState {
         let mut draft = initial_theme;
         draft.name = format!("{base_name} Custom");
         Self {
-            open: false,
             tab: SettingsTab::Appearance,
             theme_draft: draft,
             theme_draft_base: base_name,
@@ -157,27 +156,33 @@ impl SettingsColors {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub struct SettingsRenderCtx<'a> {
+    pub settings: &'a mut Settings,
+    pub themes: &'a ThemeRegistry,
+    pub extensions: &'a ExtensionRegistry,
+    pub data_dir: &'a Path,
+    pub active_theme: &'a ThemePalette,
+    pub dismiss: OverlayDismissCtx,
+}
+
 pub fn render_settings_window(
     ctx: &egui::Context,
-    settings: &mut Settings,
-    themes: &ThemeRegistry,
-    extensions: &ExtensionRegistry,
-    data_dir: &Path,
-    active_theme: &ThemePalette,
     state: &mut SettingsUiState,
-) -> Vec<SettingsAction> {
-    if !state.open {
-        return Vec::new();
-    }
-
-    if ctx.input(|i| i.key_pressed(Key::Escape)) {
-        state.open = false;
-        return Vec::new();
-    }
+    render: SettingsRenderCtx<'_>,
+) -> (Vec<SettingsAction>, bool) {
+    let SettingsRenderCtx {
+        settings,
+        themes,
+        extensions,
+        data_dir,
+        active_theme,
+        dismiss,
+    } = render;
 
     let mut actions = Vec::new();
     let mut changed = false;
+    let mut closed = false;
+    let mut viewport_class = egui::ViewportClass::Embedded;
     let c = SettingsColors::from_theme(active_theme);
 
     let viewport_id = egui::ViewportId::from_hash_of("rustnotes_settings_viewport");
@@ -186,9 +191,13 @@ pub fn render_settings_window(
         .with_inner_size([780.0, 560.0])
         .with_min_inner_size([620.0, 440.0]);
 
-    ctx.show_viewport_immediate(viewport_id, builder, |ctx, _class| {
-        if ctx.input(|i| i.viewport().close_requested()) || ctx.input(|i| i.key_pressed(Key::Escape)) {
-            state.open = false;
+    ctx.show_viewport_immediate(viewport_id, builder, |ctx, class| {
+        viewport_class = class;
+        let child_had_popup_open = ctx.memory(|m| m.any_popup_open());
+        if ctx.input(|i| i.viewport().close_requested())
+            || (!child_had_popup_open && ctx.input(|i| i.key_pressed(Key::Escape)))
+        {
+            closed = true;
             return;
         }
 
@@ -355,11 +364,23 @@ pub fn render_settings_window(
             });
     });
 
+    if !closed && !dismiss.had_popup_open && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        closed = true;
+    }
+
+    if !closed
+        && !dismiss.opened_this_frame
+        && viewport_class != egui::ViewportClass::Embedded
+        && pointer_pressed_outside(ctx, Rect::NOTHING, dismiss.trigger_rect)
+    {
+        closed = true;
+    }
+
     if changed {
         settings.normalize();
         actions.push(SettingsAction::SettingsChanged);
     }
-    actions
+    (actions, closed)
 }
 
 fn section_title(ui: &mut egui::Ui, title: &str, c: SettingsColors) {
