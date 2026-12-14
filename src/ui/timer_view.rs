@@ -1,10 +1,12 @@
 use std::process::Command;
 
-use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Key, Layout, Margin, RichText, Stroke, Vec2};
+use rune::{col, el, row, text, Color, Cursor, El};
 
 use crate::domain::Settings;
 use crate::engine::timer::{PomodoroPhase, TimerAlert, TimerState, TimerStatus};
-use crate::ui::theme::{hex_to_color32, ThemePalette};
+use crate::ui::app::RustNotesApp;
+use crate::ui::fonts::ui_text_style;
+use crate::ui::theme::{hex_to_color, ThemePalette};
 
 #[derive(Clone, Debug, Default)]
 pub struct TimerUiState {
@@ -23,8 +25,8 @@ pub fn fire_timer_alert(alert: &TimerAlert, settings: &Settings, ui_state: &mut 
     if settings.timer_finish_notification {
         let summary = if alert.is_pomodoro {
             match alert.phase_just_finished {
-                Some(PomodoroPhase::Work) => format!("{} — Work complete", alert.title),
-                Some(PomodoroPhase::Rest) => format!("{} — Break complete", alert.title),
+                Some(PomodoroPhase::Work) => format!("{} - Work complete", alert.title),
+                Some(PomodoroPhase::Rest) => format!("{} - Break complete", alert.title),
                 None => alert.title.clone(),
             }
         } else {
@@ -54,246 +56,242 @@ pub fn fire_timer_alert(alert: &TimerAlert, settings: &Settings, ui_state: &mut 
 }
 
 /// Compact clickable timer pill rendered in the center of the top bar.
-pub fn render_timer_pill(
-    ui: &mut egui::Ui,
-    timer: &mut TimerState,
-    theme: &ThemePalette,
-    ui_state: &mut TimerUiState,
-) {
+pub fn view_timer_pill(timer: &TimerState, theme: &ThemePalette) -> Option<El> {
     if timer.status() == TimerStatus::Idle {
-        return;
+        return None;
     }
 
     let accent = match timer.pomodoro_phase() {
-        Some(PomodoroPhase::Work) => hex_to_color32(&theme.accent1_main),
-        Some(PomodoroPhase::Rest) => hex_to_color32(&theme.accent3_main),
+        Some(PomodoroPhase::Work) => hex_to_color(&theme.accent1_main),
+        Some(PomodoroPhase::Rest) => hex_to_color(&theme.accent3_main),
         None => match timer.status() {
-            TimerStatus::Finished => hex_to_color32(&theme.accent5_main),
-            TimerStatus::Paused => hex_to_color32(&theme.type_subtle),
-            _ => hex_to_color32(&theme.accent2_main),
+            TimerStatus::Finished => hex_to_color(&theme.accent5_main),
+            TimerStatus::Paused => hex_to_color(&theme.type_subtle),
+            _ => hex_to_color(&theme.accent2_main),
         },
     };
-    let bg = hex_to_color32(&theme.background_fade);
-    let fg = hex_to_color32(&theme.type_main);
+    let bg = hex_to_color(&theme.background_fade);
+    let fg = hex_to_color(&theme.type_main);
 
-    Frame::new()
+    let mut label = timer.display_clock();
+    if let Some(title) = timer.title() {
+        label.push_str(" · ");
+        label.push_str(title);
+    }
+    if timer.status() == TimerStatus::Paused {
+        label.push_str(" (paused)");
+    }
+
+    let mut pill = row()
+        .key("timer-pill")
+        .px(10.0)
+        .py(3.0)
+        .gap(6.0)
+        .items_center()
+        .radius(12.0)
         .fill(bg)
-        .stroke(Stroke::new(1.0_f32, accent))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
+        .border(1.0, accent);
 
-                if let Some(phase) = timer.pomodoro_phase() {
-                    let phase_text = match phase {
-                        PomodoroPhase::Work => "Work",
-                        PomodoroPhase::Rest => "Rest",
-                    };
-                    ui.label(RichText::new(phase_text).size(10.5).strong().color(accent));
-                }
+    if let Some(phase) = timer.pomodoro_phase() {
+        let phase_text = match phase {
+            PomodoroPhase::Work => "Work",
+            PomodoroPhase::Rest => "Rest",
+        };
+        pill = pill.child(text(phase_text).font(ui_text_style(10.5, true)).color(accent));
+    }
 
-                let mut label = timer.display_clock();
-                if let Some(title) = timer.title() {
-                    label.push_str(" · ");
-                    label.push_str(title);
-                }
-                if timer.status() == TimerStatus::Paused {
-                    label.push_str(" (paused)");
-                }
+    pill = pill
+        .child(
+            el()
+                .key("timer-pill-toggle")
+                .role("button")
+                .label("Pause or resume timer")
+                .cursor(Cursor::Pointer)
+                .on_press(|s: &mut RustNotesApp| {
+                    s.timer.toggle_pause();
+                })
+                .child(text(label).font(ui_text_style(11.5, true)).color(fg)),
+        )
+        .child(
+            el()
+                .key("timer-pill-expand")
+                .role("button")
+                .label("Expand timer")
+                .cursor(Cursor::Pointer)
+                .px(3.0)
+                .radius(4.0)
+                .hover(accent.alpha(0.16))
+                .on_press(|s: &mut RustNotesApp| {
+                    s.timer_ui.fullscreen = true;
+                })
+                .child(text("⤢").font(ui_text_style(11.0, false)).color(accent)),
+        )
+        .child(
+            el()
+                .key("timer-pill-stop")
+                .role("button")
+                .label("Stop timer")
+                .cursor(Cursor::Pointer)
+                .px(3.0)
+                .radius(4.0)
+                .hover(accent.alpha(0.16))
+                .on_press(|s: &mut RustNotesApp| {
+                    s.timer.stop();
+                    s.timer_ui.fullscreen = false;
+                    s.timer_ui.alert_banner = None;
+                })
+                .child(text("×").font(ui_text_style(12.0, true)).color(fg.alpha(0.75))),
+        );
 
-                let resp = ui
-                    .add(
-                        egui::Label::new(RichText::new(label).size(11.5).strong().color(fg))
-                            .sense(egui::Sense::click()),
-                    )
-                    .on_hover_text("Click to pause/resume · Double-click to stop");
-
-                if resp.double_clicked() {
-                    timer.stop();
-                    ui_state.fullscreen = false;
-                    ui_state.alert_banner = None;
-                } else if resp.clicked() {
-                    timer.toggle_pause();
-                }
-
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("⤢").size(11.0).color(accent))
-                            .frame(false),
-                    )
-                    .on_hover_text("Expand timer")
-                    .clicked()
-                {
-                    ui_state.fullscreen = true;
-                }
-            });
-        });
+    Some(pill)
 }
 
 /// Full-window calm stationery timer canvas.
-pub fn render_fullscreen_timer(
-    ui: &mut egui::Ui,
-    timer: &mut TimerState,
+pub fn view_fullscreen_timer(
+    timer: &TimerState,
     theme: &ThemePalette,
-    ui_state: &mut TimerUiState,
-) {
-    if ui.input(|i| i.key_pressed(Key::Escape)) {
-        timer.stop();
-        ui_state.fullscreen = false;
-        ui_state.alert_banner = None;
-        return;
+    ui_state: &TimerUiState,
+) -> El {
+    let bg = hex_to_color(&theme.background);
+    let fg = hex_to_color(&theme.type_main);
+    let subtle = hex_to_color(&theme.type_subtle);
+    let accent = match timer.pomodoro_phase() {
+        Some(PomodoroPhase::Rest) => hex_to_color(&theme.accent3_main),
+        _ => hex_to_color(&theme.accent1_main),
+    };
+    let track = hex_to_color(&theme.type_hyper_light);
+    let ctrl_bg = hex_to_color(&theme.background_fade);
+
+    let mut content = col()
+        .key("timer-fullscreen-inner")
+        .items_center()
+        .gap(14.0);
+
+    if let Some(alert) = &ui_state.alert_banner {
+        let msg = if alert.is_pomodoro {
+            match alert.phase_just_finished {
+                Some(PomodoroPhase::Work) => format!("{} - Work block complete", alert.title),
+                Some(PomodoroPhase::Rest) => format!("{} - Break complete", alert.title),
+                None => format!("{} complete", alert.title),
+            }
+        } else {
+            format!("{} - Time's up", alert.title)
+        };
+        content = content.child(
+            el()
+                .key("timer-alert-banner")
+                .px(14.0)
+                .py(6.0)
+                .radius(8.0)
+                .fill(hex_to_color(&theme.accent1_tertiary))
+                .child(text(msg).font(ui_text_style(13.0, true)).color(fg)),
+        );
     }
 
-    let bg = hex_to_color32(&theme.background);
-    let fg = hex_to_color32(&theme.type_main);
-    let subtle = hex_to_color32(&theme.type_subtle);
-    let accent = match timer.pomodoro_phase() {
-        Some(PomodoroPhase::Rest) => hex_to_color32(&theme.accent3_main),
-        _ => hex_to_color32(&theme.accent1_main),
+    let title = timer.title().unwrap_or("Timer");
+    content = content.child(text(title).font(ui_text_style(15.0, true)).color(subtle));
+
+    if let Some(phase) = timer.pomodoro_phase() {
+        let phase_label = match phase {
+            PomodoroPhase::Work => "FOCUS BLOCK",
+            PomodoroPhase::Rest => "BREAK",
+        };
+        content = content.child(
+            text(phase_label)
+                .font(ui_text_style(11.0, true))
+                .color(accent),
+        );
+    }
+
+    content = content.child(
+        text(timer.display_clock())
+            .font(ui_text_style(52.0, true).mono())
+            .color(fg),
+    );
+
+    if let Some(frac) = timer.progress_fraction() {
+        let bar_w = 240.0;
+        let fill_w = (bar_w * frac.clamp(0.0, 1.0)).max(0.0);
+        content = content.child(
+            el()
+                .key("timer-progress-track")
+                .size(bar_w, 6.0)
+                .radius(3.0)
+                .fill(track)
+                .child(
+                    el()
+                        .key("timer-progress-fill")
+                        .size(fill_w, 6.0)
+                        .radius(3.0)
+                        .fill(accent),
+                ),
+        );
+    }
+
+    let pause_label = if timer.status() == TimerStatus::Paused {
+        "Resume"
+    } else {
+        "Pause"
     };
-    let track = hex_to_color32(&theme.type_hyper_light);
 
-    Frame::new().fill(bg).show(ui, |ui| {
-        ui.set_min_size(ui.available_size());
-        ui.with_layout(Layout::top_down(Align::Center), |ui| {
-            ui.add_space((ui.available_height() * 0.22).max(24.0));
+    let btn = |key: &str, label: &str, fill: Color, border: Color, txt: Color| {
+        el()
+            .key(key)
+            .role("button")
+            .label(label)
+            .px(14.0)
+            .py(7.0)
+            .radius(8.0)
+            .fill(fill)
+            .border(1.0, border)
+            .hover(fill.mix(accent, 0.14))
+            .cursor(Cursor::Pointer)
+            .child(text(label).font(ui_text_style(13.0, true)).color(txt))
+    };
 
-            if let Some(alert) = &ui_state.alert_banner {
-                Frame::new()
-                    .fill(hex_to_color32(&theme.accent1_tertiary))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(14, 6))
-                    .show(ui, |ui| {
-                        let msg = if alert.is_pomodoro {
-                            match alert.phase_just_finished {
-                                Some(PomodoroPhase::Work) => {
-                                    format!("{} — Work block complete", alert.title)
-                                }
-                                Some(PomodoroPhase::Rest) => {
-                                    format!("{} — Break complete", alert.title)
-                                }
-                                None => format!("{} complete", alert.title),
-                            }
-                        } else {
-                            format!("{} — Time's up", alert.title)
-                        };
-                        ui.label(RichText::new(msg).size(14.0).strong().color(accent));
-                    });
-                ui.add_space(14.0);
-            }
+    let controls = row()
+        .key("timer-controls")
+        .gap(10.0)
+        .mt(8.0)
+        .child(
+            btn("timer-btn-pause", pause_label, accent.alpha(0.18), accent, fg).on_press(
+                |s: &mut RustNotesApp| {
+                    s.timer.toggle_pause();
+                    s.timer_ui.alert_banner = None;
+                },
+            ),
+        )
+        .child(
+            btn("timer-btn-restart", "Restart", ctrl_bg, track, fg).on_press(
+                |s: &mut RustNotesApp| {
+                    s.timer.restart();
+                    s.timer_ui.alert_banner = None;
+                },
+            ),
+        )
+        .child(
+            btn("timer-btn-stop", "Stop", ctrl_bg, track, fg).on_press(|s: &mut RustNotesApp| {
+                s.timer.stop();
+                s.timer_ui.fullscreen = false;
+                s.timer_ui.alert_banner = None;
+            }),
+        )
+        .child(
+            btn("timer-btn-min", "Minimize", ctrl_bg, track, subtle).on_press(
+                |s: &mut RustNotesApp| {
+                    s.timer_ui.fullscreen = false;
+                    s.timer_ui.alert_banner = None;
+                },
+            ),
+        );
 
-            if let Some(phase) = timer.pomodoro_phase() {
-                let badge = match phase {
-                    PomodoroPhase::Work => "POMODORO · WORK",
-                    PomodoroPhase::Rest => "POMODORO · REST",
-                };
-                ui.label(RichText::new(badge).size(12.0).strong().color(accent));
-                ui.add_space(4.0);
-            }
+    content = content.child(controls);
 
-            if let Some(title) = timer.title() {
-                ui.label(RichText::new(title).size(18.0).color(subtle));
-                ui.add_space(6.0);
-            }
-
-            ui.label(
-                RichText::new(timer.display_clock())
-                    .size(64.0)
-                    .monospace()
-                    .strong()
-                    .color(fg),
-            );
-
-            ui.add_space(16.0);
-
-            if let Some(frac) = timer.progress_fraction() {
-                let bar_w = (ui.available_width() - 80.0).clamp(160.0, 320.0);
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 6.0), egui::Sense::hover());
-                let painter = ui.painter();
-                painter.rect_filled(rect, CornerRadius::same(3), track);
-                let fill_rect = egui::Rect::from_min_size(
-                    rect.min,
-                    Vec2::new((rect.width() * frac).max(0.0), rect.height()),
-                );
-                painter.rect_filled(fill_rect, CornerRadius::same(3), accent);
-                ui.add_space(22.0);
-            }
-
-            ui.horizontal(|ui| {
-                let pause_label = match timer.status() {
-                    TimerStatus::Paused => "Resume",
-                    TimerStatus::Running => "Pause",
-                    _ => "Start Again",
-                };
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(pause_label)
-                                .size(13.0)
-                                .color(hex_to_color32(&theme.type_reverse)),
-                        )
-                        .fill(accent)
-                        .corner_radius(CornerRadius::same(8))
-                        .min_size(Vec2::new(84.0, 30.0)),
-                    )
-                    .clicked()
-                {
-                    if timer.status() == TimerStatus::Finished {
-                        timer.restart();
-                        ui_state.alert_banner = None;
-                    } else {
-                        timer.toggle_pause();
-                    }
-                }
-
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Restart").size(13.0).color(fg))
-                            .fill(hex_to_color32(&theme.background_fade))
-                            .corner_radius(CornerRadius::same(8))
-                            .min_size(Vec2::new(72.0, 30.0)),
-                    )
-                    .clicked()
-                {
-                    timer.restart();
-                    ui_state.alert_banner = None;
-                }
-
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Stop").size(13.0).color(fg))
-                            .fill(hex_to_color32(&theme.background_fade))
-                            .corner_radius(CornerRadius::same(8))
-                            .min_size(Vec2::new(62.0, 30.0)),
-                    )
-                    .clicked()
-                {
-                    timer.stop();
-                    ui_state.fullscreen = false;
-                    ui_state.alert_banner = None;
-                }
-
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Minimize").size(13.0).color(subtle))
-                            .fill(Color32::TRANSPARENT)
-                            .corner_radius(CornerRadius::same(8))
-                            .min_size(Vec2::new(72.0, 30.0)),
-                    )
-                    .clicked()
-                {
-                    ui_state.fullscreen = false;
-                    ui_state.alert_banner = None;
-                }
-            });
-
-            ui.add_space(12.0);
-            ui.label(
-                RichText::new("Press Esc to stop timer")
-                    .size(11.0)
-                    .color(subtle),
-            );
-        });
-    });
+    col()
+        .key("timer-fullscreen-root")
+        .w_full()
+        .h_full()
+        .center()
+        .fill(bg)
+        .child(content)
 }

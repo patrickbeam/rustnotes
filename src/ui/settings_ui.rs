@@ -1,21 +1,25 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use eframe::egui::{
-    self, Color32, CornerRadius, FontId, Frame, Key, Margin, Pos2, Rect, RichText, Sense, Stroke,
-    Vec2,
-};
+use rune::tok::motion;
+use rune::{col, el, row, text, text_input, Color, Cursor, El, ScrollSpec, TextEdit, Tx};
 
 use crate::domain::{
     AutoDeletePeriod, BackupInterval, CheckedItemAction, ColorMode, ExportDestination, ListStyle,
     NewNoteAfter, PaperOpacity, PaperType, Settings, TextSize, VoidAutoEmpty,
 };
-use crate::extensions::{CommandType, ExtensionRegistry};
+use crate::extensions::ExtensionRegistry;
 use crate::integrations::currency::DEFAULT_RATES_ENDPOINT;
 use crate::storage::BackupInfo;
-use crate::ui::theme::{hex_to_color32, ThemePalette, ThemeRegistry};
-use crate::ui::{pointer_pressed_outside, OverlayDismissCtx};
+use crate::ui::app::RustNotesApp;
+use crate::ui::fonts::ui_text_style;
+use crate::ui::theme::{hex_to_color, ThemePalette, ThemeRegistry};
 
-const MAC_BLUE: Color32 = Color32::from_rgb(10, 132, 255);
+const MAC_BLUE: Color = Color {
+    r: 10.0 / 255.0,
+    g: 132.0 / 255.0,
+    b: 1.0,
+    a: 1.0,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SettingsTab {
@@ -44,7 +48,7 @@ impl SettingsTab {
         Self::Privacy,
     ];
 
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::General => "General",
             Self::Appearance => "Appearance",
@@ -61,1738 +65,1320 @@ impl SettingsTab {
 
 #[derive(Clone, Debug)]
 pub struct SettingsUiState {
+    pub open: bool,
     pub tab: SettingsTab,
     pub theme_draft: ThemePalette,
-    pub theme_draft_base: String,
-    pub custom_rate_code: String,
-    pub custom_rate_val: String,
-    pub bulk_delete_days: u32,
-    pub confirm_bulk_delete: bool,
-    pub ext_filter: String,
+    pub theme_name_edit: TextEdit,
+    pub theme_bg_edit: TextEdit,
+    pub theme_fg_edit: TextEdit,
+    pub theme_accent_edit: TextEdit,
+    pub custom_rate_code: TextEdit,
+    pub custom_rate_val: TextEdit,
+    pub obsidian_vault_edit: TextEdit,
+    pub custom_export_url_edit: TextEdit,
     pub currency_status: Option<String>,
-    pub currency_privacy_warning: bool,
     pub backups: Vec<BackupInfo>,
 }
 
 impl SettingsUiState {
-    pub fn new(initial_theme: ThemePalette) -> Self {
+    pub fn new(initial_theme: ThemePalette, settings: &Settings) -> Self {
         let base_name = initial_theme.name.clone();
         let mut draft = initial_theme;
         draft.name = format!("{base_name} Custom");
         Self {
+            open: false,
             tab: SettingsTab::Appearance,
+            theme_name_edit: TextEdit::new(&draft.name),
+            theme_bg_edit: TextEdit::new(&draft.background),
+            theme_fg_edit: TextEdit::new(&draft.type_main),
+            theme_accent_edit: TextEdit::new(&draft.accent1_main),
             theme_draft: draft,
-            theme_draft_base: base_name,
-            custom_rate_code: String::new(),
-            custom_rate_val: String::new(),
-            bulk_delete_days: 30,
-            confirm_bulk_delete: false,
-            ext_filter: String::new(),
+            custom_rate_code: TextEdit::default(),
+            custom_rate_val: TextEdit::default(),
+            obsidian_vault_edit: TextEdit::new(&settings.obsidian_vault),
+            custom_export_url_edit: TextEdit::new(&settings.custom_export_url_scheme),
             currency_status: None,
-            currency_privacy_warning: false,
             backups: Vec::new(),
         }
     }
 }
 
-#[derive(Clone, Debug)]
-pub enum SettingsAction {
-    SettingsChanged,
-    RefreshCurrencyRates,
-    SaveCustomTheme(ThemePalette),
-    ReloadCustomThemes,
-    BulkDeleteOlderThanDays(u32),
-    OpenVoid,
-    EmptyVoid,
-    BackupNow,
-    RestoreBackup(PathBuf),
-    OpenFolder(PathBuf),
-    ReloadExtensions,
-    ExportNote(ExportDestination),
-    ExportAllZip,
-    CopyText { text: String, label: String },
-}
-
 #[derive(Clone, Copy)]
 struct SettingsColors {
-    dark: bool,
-    win_bg: Color32,
-    toolbar_bg: Color32,
-    card_bg: Color32,
-    card_border: Color32,
-    divider: Color32,
-    fg: Color32,
-    subtle: Color32,
-    ctrl_bg: Color32,
+    win_bg: Color,
+    toolbar_bg: Color,
+    card_bg: Color,
+    card_border: Color,
+    divider: Color,
+    fg: Color,
+    subtle: Color,
+    ctrl_bg: Color,
 }
 
 impl SettingsColors {
     fn from_theme(theme: &ThemePalette) -> Self {
         if theme.is_dark_theme {
             Self {
-                dark: true,
-                win_bg: Color32::from_rgb(30, 31, 32),
-                toolbar_bg: Color32::from_rgb(38, 39, 41),
-                card_bg: Color32::from_rgb(38, 40, 41),
-                card_border: Color32::from_rgb(56, 58, 60),
-                divider: Color32::from_rgb(52, 54, 56),
-                fg: Color32::from_rgb(240, 242, 244),
-                subtle: Color32::from_rgb(154, 158, 162),
-                ctrl_bg: Color32::from_rgb(56, 58, 60),
+                win_bg: Color::srgb_u8(30, 31, 32),
+                toolbar_bg: Color::srgb_u8(38, 39, 41),
+                card_bg: Color::srgb_u8(38, 40, 41),
+                card_border: Color::srgb_u8(56, 58, 60),
+                divider: Color::srgb_u8(52, 54, 56),
+                fg: Color::srgb_u8(240, 242, 244),
+                subtle: Color::srgb_u8(154, 158, 162),
+                ctrl_bg: Color::srgb_u8(56, 58, 60),
             }
         } else {
             Self {
-                dark: false,
-                win_bg: Color32::from_rgb(242, 242, 245),
-                toolbar_bg: Color32::from_rgb(234, 234, 238),
-                card_bg: Color32::from_rgb(255, 255, 255),
-                card_border: Color32::from_rgb(220, 220, 226),
-                divider: Color32::from_rgb(232, 232, 236),
-                fg: Color32::from_rgb(28, 28, 32),
-                subtle: Color32::from_rgb(112, 112, 118),
-                ctrl_bg: Color32::from_rgb(232, 232, 238),
+                win_bg: Color::srgb_u8(242, 242, 245),
+                toolbar_bg: Color::srgb_u8(234, 234, 238),
+                card_bg: Color::srgb_u8(255, 255, 255),
+                card_border: Color::srgb_u8(220, 220, 226),
+                divider: Color::srgb_u8(232, 232, 236),
+                fg: Color::srgb_u8(28, 28, 32),
+                subtle: Color::srgb_u8(112, 112, 118),
+                ctrl_bg: Color::srgb_u8(232, 232, 238),
             }
         }
     }
 }
 
-pub struct SettingsRenderCtx<'a> {
-    pub settings: &'a mut Settings,
-    pub themes: &'a ThemeRegistry,
-    pub extensions: &'a ExtensionRegistry,
-    pub data_dir: &'a Path,
-    pub active_theme: &'a ThemePalette,
-    pub dismiss: OverlayDismissCtx,
-}
+pub fn view_settings_modal(
+    settings: &Settings,
+    themes: &ThemeRegistry,
+    extensions: &ExtensionRegistry,
+    data_dir: &Path,
+    active_theme: &ThemePalette,
+    state: &SettingsUiState,
+) -> Option<El> {
+    if !state.open {
+        return None;
+    }
 
-pub fn render_settings_window(
-    ctx: &egui::Context,
-    state: &mut SettingsUiState,
-    render: SettingsRenderCtx<'_>,
-) -> (Vec<SettingsAction>, bool) {
-    let SettingsRenderCtx {
-        settings,
-        themes,
-        extensions,
-        data_dir,
-        active_theme,
-        dismiss,
-    } = render;
-
-    let mut actions = Vec::new();
-    let mut changed = false;
-    let mut closed = false;
-    let mut viewport_class = egui::ViewportClass::Embedded;
     let c = SettingsColors::from_theme(active_theme);
 
-    let viewport_id = egui::ViewportId::from_hash_of("rustnotes_settings_viewport");
-    let builder = egui::ViewportBuilder::default()
-        .with_title(state.tab.label())
-        .with_inner_size([780.0, 560.0])
-        .with_min_inner_size([620.0, 440.0]);
-
-    ctx.show_viewport_immediate(viewport_id, builder, |ctx, class| {
-        viewport_class = class;
-        let child_had_popup_open = ctx.memory(|m| m.any_popup_open());
-        if ctx.input(|i| i.viewport().close_requested())
-            || (!child_had_popup_open && ctx.input(|i| i.key_pressed(Key::Escape)))
-        {
-            closed = true;
-            return;
-        }
-
-        let win_w = ctx.screen_rect().width().max(620.0);
-
-        egui::TopBottomPanel::top("settings_mac_toolbar")
-            .frame(
-                Frame::new()
-                    .fill(c.toolbar_bg)
-                    .inner_margin(Margin::symmetric(14, 10)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let gap = 6.0;
-                    ui.spacing_mut().item_spacing.x = gap;
-                    let n = SettingsTab::ALL.len() as f32;
-                    let avail = (win_w - 28.0).max(560.0);
-                    let tab_w = ((avail - gap * (n - 1.0)) / n).clamp(58.0, 78.0);
-                    let total_w = tab_w * n + gap * (n - 1.0);
-                    let lead = ((avail - total_w) * 0.5).max(0.0);
-                    if lead > 0.0 {
-                        ui.add_space(lead);
-                    }
-                    for tab in SettingsTab::ALL {
-                        let selected = state.tab == tab;
-                        let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(tab_w, 48.0), Sense::click());
-                        if selected {
-                            ui.painter().rect_filled(
-                                rect,
-                                CornerRadius::same(8),
-                                if c.dark {
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 22)
-                                } else {
-                                    Color32::from_rgba_unmultiplied(0, 0, 0, 16)
-                                },
-                            );
-                            ui.painter().rect_stroke(
-                                rect,
-                                CornerRadius::same(8),
-                                Stroke::new(
-                                    1.0_f32,
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 26),
-                                ),
-                                egui::StrokeKind::Inside,
-                            );
-                        } else if resp.hovered() {
-                            ui.painter().rect_filled(
-                                rect,
-                                CornerRadius::same(8),
-                                if c.dark {
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 10)
-                                } else {
-                                    Color32::from_rgba_unmultiplied(0, 0, 0, 8)
-                                },
-                            );
-                        }
-                        let icon_color = if selected { MAC_BLUE } else { c.subtle };
-                        paint_tab_icon(
-                            ui.painter(),
-                            tab,
-                            Pos2::new(rect.center().x, rect.top() + 17.0),
-                            icon_color,
-                        );
-                        ui.painter().text(
-                            Pos2::new(rect.center().x, rect.bottom() - 10.0),
-                            egui::Align2::CENTER_CENTER,
-                            tab.label(),
-                            FontId::proportional(10.5),
-                            icon_color,
-                        );
-                        if resp.clicked() {
-                            state.tab = tab;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Title(
-                                tab.label().to_owned(),
-                            ));
-                        }
-                    }
-                });
-            });
-
-        egui::CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(c.win_bg)
-                    .inner_margin(Margin::symmetric(32, 14)),
-            )
-            .show(ctx, |ui| {
-                let top_r = ui.max_rect();
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(top_r.left() - 32.0, top_r.top() - 14.0),
-                        Pos2::new(top_r.right() + 32.0, top_r.top() - 14.0),
-                    ],
-                    Stroke::new(1.0_f32, c.divider),
-                );
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false; 2])
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width().max(480.0));
-                        match state.tab {
-                            SettingsTab::General => {
-                                render_general_tab(ui, settings, c, &mut changed);
-                            }
-                            SettingsTab::Appearance => {
-                                render_appearance_tab(
-                                    ui,
-                                    settings,
-                                    themes,
-                                    c,
-                                    state,
-                                    &mut changed,
-                                    &mut actions,
-                                );
-                            }
-                            SettingsTab::Editor => {
-                                render_editor_tab(ui, settings, c, &mut changed);
-                            }
-                            SettingsTab::Notes => {
-                                render_notes_tab(
-                                    ui,
-                                    settings,
-                                    data_dir,
-                                    c,
-                                    state,
-                                    &mut changed,
-                                    &mut actions,
-                                );
-                            }
-                            SettingsTab::Keywords => {
-                                render_keywords_tab(
-                                    ui,
-                                    settings,
-                                    c,
-                                    state,
-                                    &mut changed,
-                                    &mut actions,
-                                );
-                            }
-                            SettingsTab::Shortcuts => {
-                                render_shortcuts_tab(ui, c, &mut actions);
-                            }
-                            SettingsTab::Export => {
-                                render_export_tab(ui, settings, c, &mut changed, &mut actions);
-                            }
-                            SettingsTab::Extensions => {
-                                render_extensions_tab(
-                                    ui,
-                                    settings,
-                                    extensions,
-                                    data_dir,
-                                    c,
-                                    state,
-                                    &mut changed,
-                                    &mut actions,
-                                );
-                            }
-                            SettingsTab::Privacy => {
-                                render_privacy_tab(ui, settings, c, &mut changed);
-                            }
-                        }
-                        ui.add_space(16.0);
-                    });
-            });
-    });
-
-    if !closed && !dismiss.had_popup_open && ctx.input(|i| i.key_pressed(Key::Escape)) {
-        closed = true;
+    // Top tab toolbar
+    let mut tabs_row = row()
+        .key("settings-tabs")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(4.0)
+        .items_center()
+        .flex_wrap();
+    for tab in SettingsTab::ALL {
+        let active = tab == state.tab;
+        tabs_row = tabs_row.child(
+            el()
+                .key(format!("settings-tab-{}", tab.label()))
+                .role("tab")
+                .label(tab.label())
+                .px(9.0)
+                .py(5.0)
+                .radius(6.0)
+                .fill(if active {
+                    MAC_BLUE.alpha(0.18)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(c.ctrl_bg.alpha(0.6))
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut RustNotesApp| {
+                    s.settings_ui.tab = tab;
+                })
+                .child(
+                    text(tab.label())
+                        .font(ui_text_style(11.5, active))
+                        .color(if active { MAC_BLUE } else { c.fg }),
+                ),
+        );
     }
 
-    if !closed
-        && !dismiss.opened_this_frame
-        && viewport_class != egui::ViewportClass::Embedded
-        && pointer_pressed_outside(ctx, Rect::NOTHING, dismiss.trigger_rect)
-    {
-        closed = true;
-    }
+    let toolbar = row()
+        .key("settings-toolbar")
+        .w_full()
+        .px(14.0)
+        .py(10.0)
+        .gap(10.0)
+        .items_center()
+        .justify_between()
+        .fill(c.toolbar_bg)
+        .border(1.0, c.divider)
+        .child(tabs_row)
+        .child(
+            el()
+                .key("settings-close")
+                .role("button")
+                .label("Close Settings")
+                .px(10.0)
+                .py(5.0)
+                .radius(6.0)
+                .fill(c.ctrl_bg)
+                .hover(MAC_BLUE.alpha(0.2))
+                .cursor(Cursor::Pointer)
+                .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+                    s.settings_ui.open = false;
+                    s.focus_active_editor(tx);
+                })
+                .child(text("Done").font(ui_text_style(11.5, true)).color(c.fg)),
+        );
 
-    if changed {
-        settings.normalize();
-        actions.push(SettingsAction::SettingsChanged);
-    }
-    (actions, closed)
+    let tab_body = match state.tab {
+        SettingsTab::General => view_tab_general(settings, c),
+        SettingsTab::Appearance => view_tab_appearance(settings, themes, state, c),
+        SettingsTab::Editor => view_tab_editor(settings, c),
+        SettingsTab::Notes => view_tab_notes(settings, data_dir, state, c),
+        SettingsTab::Keywords => view_tab_keywords(settings, state, c),
+        SettingsTab::Shortcuts => view_tab_shortcuts(c),
+        SettingsTab::Export => view_tab_export(settings, state, c),
+        SettingsTab::Extensions => view_tab_extensions(settings, extensions, data_dir, c),
+        SettingsTab::Privacy => view_tab_privacy(settings, c),
+    };
+
+    let scroll = col()
+        .key("settings-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(col().w_full().padding(16.0).gap(12.0).child(tab_body));
+
+    let panel = col()
+        .key("settings-modal-panel")
+        .w(720.0)
+        .h(520.0)
+        .max_w_frac(1.0)
+        .max_h_frac(1.0)
+        .radius(12.0)
+        .fill(c.win_bg)
+        .border(1.0, c.card_border)
+        .shadow(12.0, 32.0, Color::srgba_u8(0, 0, 0, 120))
+        .clip_rounded(12.0)
+        .on_press(|_: &mut RustNotesApp| {})
+        .child(toolbar)
+        .child(scroll);
+
+    Some(
+        el()
+            .key("settings-modal-backdrop")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .pt(40.0)
+            .pb(16.0)
+            .px(12.0)
+            .center()
+            .fill(Color::srgba_u8(0, 0, 0, 115))
+            .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+                s.settings_ui.open = false;
+                s.focus_active_editor(tx);
+            })
+            .child(panel),
+    )
 }
 
-fn section_title(ui: &mut egui::Ui, title: &str, c: SettingsColors) {
-    ui.add_space(10.0);
-    ui.label(RichText::new(title).size(13.0).strong().color(c.fg));
-    ui.add_space(6.0);
-}
-
-fn settings_card(ui: &mut egui::Ui, c: SettingsColors, add_contents: impl FnOnce(&mut egui::Ui)) {
-    Frame::new()
+fn card(key: &str, title: &str, c: SettingsColors, rows: Vec<El>) -> El {
+    let mut inner = col()
+        .w_full()
+        .radius(9.0)
         .fill(c.card_bg)
-        .stroke(Stroke::new(1.0_f32, c.card_border))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(14, 10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 8.0;
-                add_contents(ui);
-            });
-        });
-}
-
-fn row_divider(ui: &mut egui::Ui, c: SettingsColors) {
-    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().line_segment(
-        [Pos2::new(r.left(), r.center().y), Pos2::new(r.right(), r.center().y)],
-        Stroke::new(1.0_f32, c.divider),
-    );
-}
-
-fn mac_toggle(ui: &mut egui::Ui, on: &mut bool) -> bool {
-    let size = Vec2::new(38.0, 21.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let clicked = resp.clicked();
-    if clicked {
-        *on = !*on;
+        .border(1.0, c.card_border);
+    let len = rows.len();
+    for (i, r) in rows.into_iter().enumerate() {
+        inner = inner.child(r);
+        if i + 1 < len {
+            inner = inner.child(el().w_full().h(1.0).fill(c.divider));
+        }
     }
-    let track_bg = if *on {
-        MAC_BLUE
-    } else {
-        Color32::from_rgb(76, 78, 82)
-    };
-    let radius = size.y * 0.5;
-    ui.painter().rect_filled(rect, CornerRadius::same(radius as u8), track_bg);
-    let thumb_x = if *on {
-        rect.right() - radius
-    } else {
-        rect.left() + radius
-    };
-    ui.painter()
-        .circle_filled(Pos2::new(thumb_x, rect.center().y), radius - 2.2, Color32::WHITE);
-    clicked
+    col()
+        .key(key)
+        .w_full()
+        .gap(6.0)
+        .child(
+            text(title)
+                .font(ui_text_style(11.5, true))
+                .color(c.subtle)
+                .pl(4.0),
+        )
+        .child(inner)
 }
 
-fn row_toggle(
-    ui: &mut egui::Ui,
-    title: &str,
-    subtitle: Option<&str>,
-    value: &mut bool,
+fn toggle_row(
+    key: &str,
+    label: &str,
+    desc: Option<&str>,
+    on: bool,
     c: SettingsColors,
-    changed: &mut bool,
-) {
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(RichText::new(title).size(13.0).color(c.fg));
-            if let Some(sub) = subtitle {
-                ui.label(RichText::new(sub).size(11.0).color(c.subtle));
-            }
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if mac_toggle(ui, value) {
-                *changed = true;
-            }
-        });
-    });
+    on_toggle: impl Fn(&mut RustNotesApp, &mut rune::Tx) + 'static,
+) -> El {
+    let mut left = col().grow(1.0).min_w(0.0).gap(2.0).child(
+        text(label)
+            .font(ui_text_style(12.5, false))
+            .color(c.fg),
+    );
+    if let Some(d) = desc {
+        left = left.child(
+            text(d)
+                .font(ui_text_style(11.0, false))
+                .color(c.subtle)
+                .wrap(),
+        );
+    }
+
+    let knob = el()
+        .key(format!("{key}-knob"))
+        .size(16.0, 16.0)
+        .radius(8.0)
+        .fill(Color::WHITE)
+        .absolute(if on { 18.0 } else { 2.0 }, 2.0)
+        .motion(motion::SNAPPY);
+
+    let switch = el()
+        .key(key)
+        .role("switch")
+        .label(label)
+        .checked(on)
+        .size(36.0, 20.0)
+        .radius(10.0)
+        .fill(if on { MAC_BLUE } else { c.ctrl_bg })
+        .cursor(Cursor::Pointer)
+        .motion(motion::SNAPPY)
+        .on_press(on_toggle)
+        .child(knob);
+
+    row()
+        .w_full()
+        .px(12.0)
+        .py(9.0)
+        .gap(12.0)
+        .items_center()
+        .justify_between()
+        .child(left)
+        .child(switch)
 }
 
-fn row_control(
-    ui: &mut egui::Ui,
-    title: &str,
-    subtitle: Option<&str>,
+fn choice_row<T: Copy + PartialEq + 'static>(
+    key: &str,
+    label: &str,
+    current: T,
+    options: &[(&str, T)],
     c: SettingsColors,
-    add_ctrl: impl FnOnce(&mut egui::Ui),
-) {
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(RichText::new(title).size(13.0).color(c.fg));
-            if let Some(sub) = subtitle {
-                ui.label(RichText::new(sub).size(11.0).color(c.subtle));
-            }
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            add_ctrl(ui);
-        });
-    });
+    on_pick: impl Fn(&mut RustNotesApp, T, &mut rune::Tx) + Copy + 'static,
+) -> El {
+    let mut chips = row().gap(4.0).flex_wrap().items_center();
+    for (idx, &(opt_label, val)) in options.iter().enumerate() {
+        let active = current == val;
+        chips = chips.child(
+            el()
+                .key(format!("{key}-{idx}"))
+                .role("button")
+                .label(opt_label)
+                .px(8.0)
+                .py(4.0)
+                .radius(6.0)
+                .fill(if active { MAC_BLUE } else { c.ctrl_bg })
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| on_pick(s, val, tx))
+                .child(
+                    text(opt_label)
+                        .font(ui_text_style(11.0, active))
+                        .color(if active { Color::WHITE } else { c.fg }),
+                ),
+        );
+    }
+
+    row()
+        .w_full()
+        .px(12.0)
+        .py(9.0)
+        .gap(8.0)
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .child(text(label).font(ui_text_style(12.5, false)).color(c.fg))
+        .child(chips)
 }
 
-fn segmented_control<T: Copy + PartialEq>(
-    ui: &mut egui::Ui,
-    current: &mut T,
-    options: &[(T, &str)],
+fn action_btn(
+    key: &str,
+    label: &str,
+    primary: bool,
     c: SettingsColors,
-) -> bool {
-    let mut changed = false;
-    let font = FontId::proportional(12.0);
-    let widths: Vec<f32> = options
-        .iter()
-        .map(|(_, lbl)| {
-            let text_w = ui
-                .fonts(|f| f.layout_no_wrap((*lbl).to_owned(), font.clone(), c.fg))
-                .size()
-                .x;
-            (text_w + 22.0).max(38.0)
+    on_press: impl Fn(&mut RustNotesApp, &mut rune::Tx) + 'static,
+) -> El {
+    el()
+        .key(key)
+        .role("button")
+        .label(label)
+        .px(10.0)
+        .py(5.0)
+        .radius(6.0)
+        .fill(if primary { MAC_BLUE } else { c.ctrl_bg })
+        .hover(if primary {
+            MAC_BLUE.brightness(1.08)
+        } else {
+            c.ctrl_bg.mix(c.fg, 0.1)
         })
-        .collect();
-    let total_w: f32 = widths.iter().sum::<f32>() + (options.len().saturating_sub(1) as f32) * 2.0;
-
-    Frame::new()
-        .fill(c.ctrl_bg)
-        .corner_radius(CornerRadius::same(7))
-        .inner_margin(Margin::same(2))
-        .show(ui, |ui| {
-            ui.allocate_ui_with_layout(
-                Vec2::new(total_w, 22.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    for (&(val, label), &w) in options.iter().zip(widths.iter()) {
-                        let active = *current == val;
-                        let btn = egui::Button::new(
-                            RichText::new(label)
-                                .size(12.0)
-                                .color(if active { Color32::WHITE } else { c.fg }),
-                        )
-                        .fill(if active { MAC_BLUE } else { Color32::TRANSPARENT })
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(5))
-                        .min_size(Vec2::new(w, 22.0));
-                        if ui.add(btn).clicked() && !active {
-                            *current = val;
-                            changed = true;
-                        }
-                    }
-                },
-            );
-        });
-    changed
+        .cursor(Cursor::Pointer)
+        .on_press(on_press)
+        .child(
+            text(label)
+                .font(ui_text_style(11.5, primary))
+                .color(if primary { Color::WHITE } else { c.fg }),
+        )
 }
 
-fn render_general_tab(
-    ui: &mut egui::Ui,
-    settings: &mut Settings,
-    c: SettingsColors,
-    changed: &mut bool,
-) {
-    section_title(ui, "Startup & Focus", c);
-    settings_card(ui, c, |ui| {
-        row_toggle(
-            ui,
-            "Start with a new note",
-            None,
-            &mut settings.start_with_new_note,
+fn view_tab_general(settings: &Settings, c: SettingsColors) -> El {
+    col()
+        .w_full()
+        .gap(12.0)
+        .child(card(
+            "gen-startup",
+            "Startup & Window",
             c,
-            changed,
-        );
-        row_divider(ui, c);
-        row_control(
-            ui,
-            "Create a new note after",
-            Some("Timer starts whenever the window loses focus."),
-            c,
-            |ui| {
-                egui::ComboBox::from_id_salt("new_note_after")
-                    .selected_text(format!("{:?}", settings.new_note_after))
-                    .show_ui(ui, |ui| {
-                        for opt in [
-                            NewNoteAfter::Never,
-                            NewNoteAfter::Always,
-                            NewNoteAfter::Mins3,
-                            NewNoteAfter::Mins30,
-                            NewNoteAfter::Hour1,
-                            NewNoteAfter::Day1,
-                        ] {
-                            *changed |= ui
-                                .selectable_value(&mut settings.new_note_after, opt, format!("{opt:?}"))
-                                .changed();
-                        }
-                    });
-            },
-        );
-        row_divider(ui, c);
-        row_toggle(
-            ui,
-            "Restore pinned state on launch",
-            None,
-            &mut settings.restore_pin_state,
-            c,
-            changed,
-        );
-        row_divider(ui, c);
-        row_toggle(
-            ui,
-            "Hide window when focus is lost",
-            Some("Only applies when the window is not pinned."),
-            &mut settings.hide_on_blur,
-            c,
-            changed,
-        );
-    });
-
-    section_title(ui, "Timer & Alerts", c);
-    settings_card(ui, c, |ui| {
-        row_toggle(
-            ui,
-            "Pause active timer on quit",
-            None,
-            &mut settings.pause_timer_on_quit,
-            c,
-            changed,
-        );
-        row_divider(ui, c);
-        row_toggle(
-            ui,
-            "Desktop notification on timer finish",
-            None,
-            &mut settings.timer_finish_notification,
-            c,
-            changed,
-        );
-        row_divider(ui, c);
-        row_toggle(
-            ui,
-            "Fullscreen alert on timer finish",
-            None,
-            &mut settings.timer_finish_fullscreen,
-            c,
-            changed,
-        );
-        row_divider(ui, c);
-        row_toggle(
-            ui,
-            "Play alert sound on timer finish",
-            None,
-            &mut settings.timer_finish_sound,
-            c,
-            changed,
-        );
-        row_divider(ui, c);
-        row_control(ui, "Alert volume", None, c, |ui| {
-            *changed |= ui
-                .add(egui::Slider::new(&mut settings.timer_alert_volume, 0.0..=1.0).show_value(false))
-                .changed();
-            ui.label(
-                RichText::new(format!("{:.0}%", settings.timer_alert_volume * 100.0))
-                    .size(12.0)
-                    .color(c.subtle),
-            );
-        });
-    });
-
-    section_title(ui, "Global Hotkey", c);
-    settings_card(ui, c, |ui| {
-        row_control(
-            ui,
-            "Preferred global hotkey",
-            Some("Bind rustnotes --url antinote://x-callback-url/hotkey in your WM."),
-            c,
-            |ui| {
-                *changed |= ui
-                    .add(egui::TextEdit::singleline(&mut settings.global_hotkey).desired_width(110.0))
-                    .changed();
-            },
-        );
-    });
-}
-
-fn render_appearance_tab(
-    ui: &mut egui::Ui,
-    settings: &mut Settings,
-    themes: &ThemeRegistry,
-    c: SettingsColors,
-    state: &mut SettingsUiState,
-    changed: &mut bool,
-    actions: &mut Vec<SettingsAction>,
-) {
-    section_title(ui, "Text", c);
-    settings_card(ui, c, |ui| {
-        row_control(ui, "Font size", None, c, |ui| {
-            *changed |= segmented_control(
-                ui,
-                &mut settings.text_size,
-                &[
-                    (TextSize::Xs, "XS"),
-                    (TextSize::S, "S"),
-                    (TextSize::M, "M"),
-                    (TextSize::L, "L"),
-                    (TextSize::Xl, "XL"),
-                ],
-                c,
-            );
-        });
-        row_divider(ui, c);
-        row_toggle(
-            ui,
-            "Double font size",
-            None,
-            &mut settings.double_font_size,
-            c,
-            changed,
-        );
-    });
-
-    section_title(ui, "Paper", c);
-    settings_card(ui, c, |ui| {
-        row_control(ui, "Paper type", None, c, |ui| {
-            *changed |= segmented_control(
-                ui,
-                &mut settings.paper_type,
-                &[
-                    (PaperType::Blank, "Blank"),
-                    (PaperType::Lines, "Lined"),
-                    (PaperType::Dots, "Dotted"),
-                    (PaperType::SmallGrid, "Mini Squared"),
-                    (PaperType::LargeGrid, "Squared"),
-                ],
-                c,
-            );
-        });
-        row_divider(ui, c);
-        row_control(
-            ui,
-            "Paper opacity",
-            Some("Select a non-blank paper type to adjust grid strength."),
-            c,
-            |ui| {
-                *changed |= segmented_control(
-                    ui,
-                    &mut settings.paper_opacity,
+            vec![
+                toggle_row(
+                    "set-start-new",
+                    "Start with a new note",
+                    Some("Create a fresh blank ephemeral note on launch when front note has text."),
+                    settings.start_with_new_note,
+                    c,
+                    |s, _| {
+                        s.settings.start_with_new_note = !s.settings.start_with_new_note;
+                        s.save_settings();
+                    },
+                ),
+                choice_row(
+                    "set-new-after",
+                    "New note after focus loss",
+                    settings.new_note_after,
                     &[
-                        (PaperOpacity::Subtle, "Subtle"),
-                        (PaperOpacity::Clear, "Clear"),
-                        (PaperOpacity::Bold, "Bold"),
+                        ("Never", NewNoteAfter::Never),
+                        ("Always", NewNoteAfter::Always),
+                        ("3m", NewNoteAfter::Mins3),
+                        ("30m", NewNoteAfter::Mins30),
+                        ("1h", NewNoteAfter::Hour1),
+                        ("1d", NewNoteAfter::Day1),
                     ],
                     c,
-                );
-            },
-        );
-    });
-
-    section_title(ui, "Window", c);
-    settings_card(ui, c, |ui| {
-        row_control(ui, "Color mode", None, c, |ui| {
-            *changed |= segmented_control(
-                ui,
-                &mut settings.color_mode,
-                &[
-                    (ColorMode::System, "System"),
-                    (ColorMode::Light, "Light"),
-                    (ColorMode::Dark, "Dark"),
-                ],
-                c,
-            );
-        });
-        row_divider(ui, c);
-        row_toggle(
-            ui,
-            "Make RustNotes translucent",
-            Some("Applies translucent background opacity."),
-            &mut settings.translucent_mode,
+                    |s, v, _| {
+                        s.settings.new_note_after = v;
+                        s.save_settings();
+                    },
+                ),
+                toggle_row(
+                    "set-restore-pin",
+                    "Restore always-on-top pin state",
+                    None,
+                    settings.restore_pin_state,
+                    c,
+                    |s, _| {
+                        s.settings.restore_pin_state = !s.settings.restore_pin_state;
+                        s.save_settings();
+                    },
+                ),
+                toggle_row(
+                    "set-slotted-main",
+                    "Open in Slotted space by default",
+                    None,
+                    settings.use_slotted_as_main,
+                    c,
+                    |s, _| {
+                        s.settings.use_slotted_as_main = !s.settings.use_slotted_as_main;
+                        s.save_settings();
+                    },
+                ),
+                toggle_row(
+                    "set-split-orient",
+                    "Horizontal split screen (left / right)",
+                    Some("Off splits vertically (top / bottom)."),
+                    settings.split_horizontally,
+                    c,
+                    |s, _| {
+                        s.settings.split_horizontally = !s.settings.split_horizontally;
+                        s.save_settings();
+                    },
+                ),
+                toggle_row(
+                    "set-always-slot-bar",
+                    "Always show floating planet slot bar",
+                    None,
+                    settings.always_show_slot_bar,
+                    c,
+                    |s, _| {
+                        s.settings.always_show_slot_bar = !s.settings.always_show_slot_bar;
+                        s.save_settings();
+                    },
+                ),
+                toggle_row(
+                    "set-slot-shortcuts",
+                    "Enable Cmd+1..9 slotted shortcuts",
+                    None,
+                    settings.enable_slot_number_shortcuts,
+                    c,
+                    |s, _| {
+                        s.settings.enable_slot_number_shortcuts =
+                            !s.settings.enable_slot_number_shortcuts;
+                        s.save_settings();
+                    },
+                ),
+            ],
+        ))
+        .child(card(
+            "gen-timer",
+            "Timer Alerts",
             c,
-            changed,
-        );
-        row_divider(ui, c);
-        row_control(ui, "Translucency opacity", None, c, |ui| {
-            ui.label(
-                RichText::new(format!("{:.0}%", settings.translucency_opacity * 100.0))
-                    .size(12.0)
-                    .color(c.subtle),
-            );
-            *changed |= ui
-                .add(
-                    egui::Slider::new(&mut settings.translucency_opacity, 0.25..=1.0)
-                        .show_value(false),
-                )
-                .changed();
-        });
-        row_divider(ui, c);
-        row_toggle(
-            ui,
-            "Use solid colors for floating bars when translucent",
-            None,
-            &mut settings.solid_bars_when_translucent,
-            c,
-            changed,
-        );
-        row_divider(ui, c);
-        row_toggle(
-            ui,
-            "Show corner note indicator dot",
-            None,
-            &mut settings.show_note_count,
-            c,
-            changed,
-        );
-    });
-
-    section_title(ui, "Themes", c);
-    // 2-column visual theme cards matching Antinote's Appearance theme picker
-    let all_themes = themes.all_themes();
-    let card_w = ((ui.available_width() - 14.0) * 0.5).max(160.0);
-    for pair in all_themes.chunks(2) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 14.0;
-            for t in pair {
-                render_theme_card(ui, t, card_w, settings, changed);
-            }
-        });
-        ui.add_space(10.0);
-    }
-
-    settings_card(ui, c, |ui| {
-        row_control(
-            ui,
-            "Slotted theme override",
-            Some("Optional separate theme for the nine slotted notes."),
-            c,
-            |ui| {
-                let current = settings.slotted_theme.as_deref().unwrap_or("Follow main");
-                egui::ComboBox::from_id_salt("slotted_theme_combo")
-                    .selected_text(current)
-                    .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_label(settings.slotted_theme.is_none(), "Follow main")
-                            .clicked()
-                        {
-                            settings.slotted_theme = None;
-                            *changed = true;
-                        }
-                        for t in themes.all_themes() {
-                            let sel = settings.slotted_theme.as_deref() == Some(t.name.as_str());
-                            if ui.selectable_label(sel, &t.name).clicked() {
-                                settings.slotted_theme = Some(t.name.clone());
-                                *changed = true;
-                            }
-                        }
-                    });
-            },
-        );
-        row_divider(ui, c);
-        row_control(
-            ui,
-            "Custom themes",
-            Some("Drop Antinote-compatible JSON theme files into the themes folder."),
-            c,
-            |ui| {
-                if ui.button("Open Folder").clicked() {
-                    actions.push(SettingsAction::OpenFolder(themes.themes_dir().clone()));
-                }
-                if ui.button("Reload").clicked() {
-                    actions.push(SettingsAction::ReloadCustomThemes);
-                }
-            },
-        );
-    });
-
-    section_title(ui, "Theme Maker", c);
-    settings_card(ui, c, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Base theme").size(12.5).color(c.fg));
-            egui::ComboBox::from_id_salt("theme_maker_base")
-                .selected_text(&state.theme_draft_base)
-                .show_ui(ui, |ui| {
-                    for t in themes.all_themes() {
-                        if ui
-                            .selectable_label(state.theme_draft_base == t.name, &t.name)
-                            .clicked()
-                        {
-                            state.theme_draft_base = t.name.clone();
-                            let mut draft = t.clone();
-                            draft.name = format!("{} Custom", t.name);
-                            state.theme_draft = draft;
-                        }
-                    }
-                });
-            ui.add_space(10.0);
-            ui.label(RichText::new("Name").size(12.5).color(c.fg));
-            ui.add(egui::TextEdit::singleline(&mut state.theme_draft.name).desired_width(150.0));
-            ui.add_space(6.0);
-            ui.label(RichText::new("Dark").size(12.0).color(c.subtle));
-            let _ = mac_toggle(ui, &mut state.theme_draft.is_dark_theme);
-        });
-        row_divider(ui, c);
-
-        let color_fields: [(&str, &mut String); 8] = [
-            ("Background", &mut state.theme_draft.background),
-            ("Code / Fade", &mut state.theme_draft.background_fade),
-            ("Text Main", &mut state.theme_draft.type_main),
-            ("Text Subtle", &mut state.theme_draft.type_subtle),
-            ("Accent 1 (List)", &mut state.theme_draft.accent1_main),
-            ("Accent 2 (Math)", &mut state.theme_draft.accent2_main),
-            ("Accent 3 (Sum)", &mut state.theme_draft.accent3_main),
-            ("Paper Grid", &mut state.theme_draft.grid_clear),
-        ];
-
-        egui::Grid::new("theme_maker_grid")
-            .num_columns(4)
-            .spacing([10.0, 6.0])
-            .show(ui, |ui| {
-                for (i, (label, value)) in color_fields.into_iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        let swatch = hex_to_color32(value);
-                        let (r, _) =
-                            ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                        ui.painter().circle_filled(r.center(), 7.0, swatch);
-                        ui.painter().circle_stroke(r.center(), 7.0, Stroke::new(1.0_f32, c.card_border));
-                        ui.label(RichText::new(label).size(12.0).color(c.fg));
-                    });
-                    ui.add(egui::TextEdit::singleline(value).desired_width(86.0));
-                    if i % 2 == 1 {
-                        ui.end_row();
-                    }
-                }
-            });
-
-        ui.horizontal(|ui| {
-            if ui
-                .add(
-                    egui::Button::new(RichText::new("Save Custom Theme").color(Color32::WHITE))
-                        .fill(MAC_BLUE)
-                        .corner_radius(CornerRadius::same(6)),
-                )
-                .clicked()
-                && !state.theme_draft.name.trim().is_empty()
-            {
-                actions.push(SettingsAction::SaveCustomTheme(state.theme_draft.clone()));
-            }
-        });
-    });
+            vec![
+                toggle_row(
+                    "set-timer-notif",
+                    "Desktop notification on finish",
+                    None,
+                    settings.timer_finish_notification,
+                    c,
+                    |s, _| {
+                        s.settings.timer_finish_notification =
+                            !s.settings.timer_finish_notification;
+                        s.save_settings();
+                    },
+                ),
+                toggle_row(
+                    "set-timer-full",
+                    "Show fullscreen alert on finish",
+                    None,
+                    settings.timer_finish_fullscreen,
+                    c,
+                    |s, _| {
+                        s.settings.timer_finish_fullscreen = !s.settings.timer_finish_fullscreen;
+                        s.save_settings();
+                    },
+                ),
+            ],
+        ))
 }
 
-fn render_theme_card(
-    ui: &mut egui::Ui,
-    theme: &ThemePalette,
-    width: f32,
-    settings: &mut Settings,
-    changed: &mut bool,
-) {
-    let is_light_selected = settings.light_theme.eq_ignore_ascii_case(&theme.name);
-    let is_dark_selected = settings.dark_theme.eq_ignore_ascii_case(&theme.name);
-    let is_any_selected = is_light_selected || is_dark_selected;
+fn view_tab_appearance(
+    settings: &Settings,
+    themes: &ThemeRegistry,
+    state: &SettingsUiState,
+    c: SettingsColors,
+) -> El {
+    let mut light_chips = row().gap(6.0).flex_wrap();
+    for th in themes.light_themes() {
+        let active = settings.light_theme.eq_ignore_ascii_case(&th.name);
+        let name = th.name.clone();
+        let bg_sw = hex_to_color(&th.background);
+        let fg_sw = hex_to_color(&th.type_main);
+        light_chips = light_chips.child(
+            el()
+                .key(format!("theme-light-{}", th.name))
+                .role("button")
+                .label(th.name.clone())
+                .px(9.0)
+                .py(5.0)
+                .radius(7.0)
+                .fill(bg_sw)
+                .border(if active { 2.0 } else { 1.0 }, if active { MAC_BLUE } else { c.card_border })
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut RustNotesApp| {
+                    s.settings.light_theme = name.clone();
+                    s.save_settings();
+                })
+                .child(text(th.name.clone()).font(ui_text_style(11.0, active)).color(fg_sw)),
+        );
+    }
 
-    let bg = hex_to_color32(&theme.background);
-    let fg = hex_to_color32(&theme.type_main);
-    let border_stroke = if is_any_selected {
-        Stroke::new(2.0_f32, MAC_BLUE)
-    } else {
-        Stroke::new(
-            1.0_f32,
-            if theme.is_dark_theme {
-                Color32::from_rgba_unmultiplied(255, 255, 255, 26)
-            } else {
-                Color32::from_rgba_unmultiplied(0, 0, 0, 26)
-            },
+    let mut dark_chips = row().gap(6.0).flex_wrap();
+    for th in themes.dark_themes() {
+        let active = settings.dark_theme.eq_ignore_ascii_case(&th.name);
+        let name = th.name.clone();
+        let bg_sw = hex_to_color(&th.background);
+        let fg_sw = hex_to_color(&th.type_main);
+        dark_chips = dark_chips.child(
+            el()
+                .key(format!("theme-dark-{}", th.name))
+                .role("button")
+                .label(th.name.clone())
+                .px(9.0)
+                .py(5.0)
+                .radius(7.0)
+                .fill(bg_sw)
+                .border(if active { 2.0 } else { 1.0 }, if active { MAC_BLUE } else { c.card_border })
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut RustNotesApp| {
+                    s.settings.dark_theme = name.clone();
+                    s.save_settings();
+                })
+                .child(text(th.name.clone()).font(ui_text_style(11.0, active)).color(fg_sw)),
+        );
+    }
+
+    let theme_maker = row()
+        .w_full()
+        .px(12.0)
+        .py(9.0)
+        .gap(8.0)
+        .items_center()
+        .flex_wrap()
+        .child(
+            text_input(&state.theme_name_edit, ui_text_style(11.5, false).mono())
+                .key("tm-name")
+                .label("Theme name")
+                .single_line()
+                .placeholder("Theme name", c.subtle.alpha(0.6))
+                .color(c.fg)
+                .w(140.0)
+                .px(7.0)
+                .py(4.0)
+                .radius(5.0)
+                .fill(c.ctrl_bg)
+                .on_edit(|s: &mut RustNotesApp| &mut s.settings_ui.theme_name_edit),
         )
-    };
-
-    Frame::new()
-        .fill(bg)
-        .stroke(border_stroke)
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(14, 12))
-        .show(ui, |ui| {
-            ui.set_min_width(width - 28.0);
-            ui.set_max_width(width - 28.0);
-            ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    let short_name: String = if theme.name.chars().count() > 14 {
-                        format!("{}...", theme.name.chars().take(12).collect::<String>())
+        .child(
+            text_input(&state.theme_bg_edit, ui_text_style(11.5, false).mono())
+                .key("tm-bg")
+                .label("Theme background hex")
+                .single_line()
+                .placeholder("#222626", c.subtle.alpha(0.6))
+                .color(c.fg)
+                .w(86.0)
+                .px(7.0)
+                .py(4.0)
+                .radius(5.0)
+                .fill(c.ctrl_bg)
+                .on_edit(|s: &mut RustNotesApp| &mut s.settings_ui.theme_bg_edit),
+        )
+        .child(
+            text_input(&state.theme_fg_edit, ui_text_style(11.5, false).mono())
+                .key("tm-fg")
+                .label("Theme text hex")
+                .single_line()
+                .placeholder("#d6e3e3", c.subtle.alpha(0.6))
+                .color(c.fg)
+                .w(86.0)
+                .px(7.0)
+                .py(4.0)
+                .radius(5.0)
+                .fill(c.ctrl_bg)
+                .on_edit(|s: &mut RustNotesApp| &mut s.settings_ui.theme_fg_edit),
+        )
+        .child(
+            text_input(&state.theme_accent_edit, ui_text_style(11.5, false).mono())
+                .key("tm-accent")
+                .label("Theme accent hex")
+                .single_line()
+                .placeholder("#88c0d0", c.subtle.alpha(0.6))
+                .color(c.fg)
+                .w(86.0)
+                .px(7.0)
+                .py(4.0)
+                .radius(5.0)
+                .fill(c.ctrl_bg)
+                .on_edit(|s: &mut RustNotesApp| &mut s.settings_ui.theme_accent_edit),
+        )
+        .child(action_btn("tm-save", "Save Theme", true, c, |s, tx| {
+            let mut draft = s.settings_ui.theme_draft.clone();
+            let name = s.settings_ui.theme_name_edit.text.trim();
+            if !name.is_empty() {
+                draft.name = name.to_owned();
+            }
+            draft.background = s.settings_ui.theme_bg_edit.text.trim().to_owned();
+            draft.type_main = s.settings_ui.theme_fg_edit.text.trim().to_owned();
+            draft.accent1_main = s.settings_ui.theme_accent_edit.text.trim().to_owned();
+            let is_dark = draft.is_dark_theme;
+            let saved_name = draft.name.clone();
+            match s.themes.save_custom_theme(draft) {
+                Ok(_) => {
+                    if is_dark {
+                        s.settings.dark_theme = saved_name.clone();
                     } else {
-                        theme.name.clone()
-                    };
-                    ui.label(
-                        RichText::new(short_name)
-                            .font(FontId::monospace(14.5))
-                            .color(fg),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        // Dark mode assignment (Moon)
-                        if theme_assign_button(ui, is_dark_selected, true, theme.is_dark_theme)
-                            .on_hover_text("Use as Dark theme")
-                            .clicked()
-                        {
-                            settings.dark_theme = theme.name.clone();
-                            *changed = true;
-                        }
-                        // Light mode assignment (Sun)
-                        if theme_assign_button(ui, is_light_selected, false, theme.is_dark_theme)
-                            .on_hover_text("Use as Light theme")
-                            .clicked()
-                        {
-                            settings.light_theme = theme.name.clone();
-                            *changed = true;
-                        }
-                    });
-                });
-
-                ui.add_space(10.0);
-
-                // 8 circular color palette swatches matching Antinote's card preview
-                let swatches = [
-                    hex_to_color32(&theme.accent2_main),
-                    hex_to_color32(&theme.accent1_secondary),
-                    hex_to_color32(&theme.accent1_tertiary),
-                    hex_to_color32(&theme.accent1_main),
-                    hex_to_color32(&theme.accent3_main),
-                    hex_to_color32(&theme.accent4_main),
-                    hex_to_color32(&theme.type_main),
-                    hex_to_color32(&theme.accent5_main),
-                ];
-                let (swatch_rect, _) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), 22.0),
-                    Sense::hover(),
-                );
-                let step = swatch_rect.width() / swatches.len() as f32;
-                for (idx, color) in swatches.into_iter().enumerate() {
-                    let cx = swatch_rect.left() + step * (idx as f32 + 0.5);
-                    ui.painter()
-                        .circle_filled(Pos2::new(cx, swatch_rect.center().y), 9.0, color);
+                        s.settings.light_theme = saved_name.clone();
+                    }
+                    s.save_settings();
+                    s.show_toast(format!("Saved theme '{saved_name}'"), tx.t());
                 }
-            });
-        });
+                Err(e) => s.show_toast(format!("Theme save failed: {e}"), tx.t()),
+            }
+        }));
+
+    col()
+        .w_full()
+        .gap(12.0)
+        .child(card(
+            "app-theme",
+            "Theme & Typography",
+            c,
+            vec![
+                choice_row(
+                    "set-color-mode",
+                    "Color mode",
+                    settings.color_mode,
+                    &[
+                        ("System", ColorMode::System),
+                        ("Light", ColorMode::Light),
+                        ("Dark", ColorMode::Dark),
+                    ],
+                    c,
+                    |s, v, _| {
+                        s.settings.color_mode = v;
+                        s.save_settings();
+                    },
+                ),
+                col()
+                    .w_full()
+                    .px(12.0)
+                    .py(9.0)
+                    .gap(6.0)
+                    .child(text("Light theme").font(ui_text_style(12.0, false)).color(c.subtle))
+                    .child(light_chips),
+                col()
+                    .w_full()
+                    .px(12.0)
+                    .py(9.0)
+                    .gap(6.0)
+                    .child(text("Dark theme").font(ui_text_style(12.0, false)).color(c.subtle))
+                    .child(dark_chips),
+                choice_row(
+                    "set-text-size",
+                    "Text size",
+                    settings.text_size,
+                    &[
+                        ("XS", TextSize::Xs),
+                        ("S", TextSize::S),
+                        ("M", TextSize::M),
+                        ("L", TextSize::L),
+                        ("XL", TextSize::Xl),
+                    ],
+                    c,
+                    |s, v, _| {
+                        s.settings.text_size = v;
+                        s.save_settings();
+                    },
+                ),
+                toggle_row(
+                    "set-double-font",
+                    "Double font size (presentation mode)",
+                    None,
+                    settings.double_font_size,
+                    c,
+                    |s, _| {
+                        s.settings.double_font_size = !s.settings.double_font_size;
+                        s.save_settings();
+                    },
+                ),
+            ],
+        ))
+        .child(card(
+            "app-paper",
+            "Stationery Paper & Translucency",
+            c,
+            vec![
+                choice_row(
+                    "set-paper",
+                    "Paper ruling",
+                    settings.paper_type,
+                    &[
+                        ("Blank", PaperType::Blank),
+                        ("Lines", PaperType::Lines),
+                        ("Dots", PaperType::Dots),
+                        ("Small Grid", PaperType::SmallGrid),
+                        ("Large Grid", PaperType::LargeGrid),
+                    ],
+                    c,
+                    |s, v, _| {
+                        s.settings.paper_type = v;
+                        s.save_settings();
+                    },
+                ),
+                choice_row(
+                    "set-paper-op",
+                    "Paper opacity",
+                    settings.paper_opacity,
+                    &[
+                        ("Subtle", PaperOpacity::Subtle),
+                        ("Clear", PaperOpacity::Clear),
+                        ("Bold", PaperOpacity::Bold),
+                    ],
+                    c,
+                    |s, v, _| {
+                        s.settings.paper_opacity = v;
+                        s.save_settings();
+                    },
+                ),
+                toggle_row(
+                    "set-translucent",
+                    "Translucent window mode",
+                    None,
+                    settings.translucent_mode,
+                    c,
+                    |s, tx| {
+                        s.settings.translucent_mode = !s.settings.translucent_mode;
+                        s.save_settings();
+                        tx.set_window_transparent(s.settings.translucent_mode);
+                    },
+                ),
+                toggle_row(
+                    "set-show-count",
+                    "Show note counter in bottom bar",
+                    None,
+                    settings.show_note_count,
+                    c,
+                    |s, _| {
+                        s.settings.show_note_count = !s.settings.show_note_count;
+                        s.save_settings();
+                    },
+                ),
+            ],
+        ))
+        .child(card("app-theme-maker", "Theme Maker (Name / Bg / Text / Accent)", c, vec![theme_maker]))
 }
 
-fn theme_assign_button(
-    ui: &mut egui::Ui,
-    active: bool,
-    is_moon: bool,
-    dark_card: bool,
-) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
-    let bg = if active {
-        Color32::from_rgba_unmultiplied(10, 132, 255, 42)
-    } else if dark_card {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 16)
-    } else {
-        Color32::from_rgba_unmultiplied(0, 0, 0, 10)
-    };
-    let stroke = if active {
-        Stroke::new(1.2_f32, MAC_BLUE)
-    } else if dark_card {
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36))
-    } else {
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 28))
-    };
-    let fg = if active {
-        MAC_BLUE
-    } else if dark_card {
-        Color32::from_rgb(150, 155, 158)
-    } else {
-        Color32::from_rgb(130, 130, 136)
-    };
-    ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
-    ui.painter()
-        .rect_stroke(rect, CornerRadius::same(6), stroke, egui::StrokeKind::Inside);
-
-    let c = rect.center();
-    if is_moon {
-        ui.painter().circle_stroke(c, 4.8, Stroke::new(1.4_f32, fg));
-        ui.painter().circle_filled(Pos2::new(c.x + 2.6, c.y - 2.0), 3.6, bg);
-    } else {
-        ui.painter().circle_filled(c, 3.2, fg);
-        for i in 0..8 {
-            let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
-            let dx = ang.cos();
-            let dy = ang.sin();
-            ui.painter().line_segment(
-                [
-                    Pos2::new(c.x + dx * 4.8, c.y + dy * 4.8),
-                    Pos2::new(c.x + dx * 6.8, c.y + dy * 6.8),
-                ],
-                Stroke::new(1.1_f32, fg),
-            );
-        }
-    }
-    resp
+fn view_tab_editor(settings: &Settings, c: SettingsColors) -> El {
+    col()
+        .w_full()
+        .gap(12.0)
+        .child(card(
+            "ed-lists",
+            "Lists & Links",
+            c,
+            vec![
+                toggle_row("ed-auto-cb", "Auto checkboxes ([] / [x])", None, settings.auto_checkboxes, c, |s, _| {
+                    s.settings.auto_checkboxes = !s.settings.auto_checkboxes;
+                    s.save_settings();
+                }),
+                toggle_row("ed-auto-bul", "Auto round bullets (- / *)", None, settings.auto_bullets, c, |s, _| {
+                    s.settings.auto_bullets = !s.settings.auto_bullets;
+                    s.save_settings();
+                }),
+                toggle_row("ed-auto-num", "Auto numbered lists (1.)", None, settings.auto_numbered_lists, c, |s, _| {
+                    s.settings.auto_numbered_lists = !s.settings.auto_numbered_lists;
+                    s.save_settings();
+                }),
+                choice_row(
+                    "ed-list-style",
+                    "Default list style",
+                    settings.default_list_style,
+                    &[
+                        ("Checkboxes", ListStyle::Checkboxes),
+                        ("Bullets", ListStyle::Bullets),
+                        ("Numbered", ListStyle::Numbered),
+                    ],
+                    c,
+                    |s, v, _| {
+                        s.settings.default_list_style = v;
+                        s.save_settings();
+                    },
+                ),
+                choice_row(
+                    "ed-checked-act",
+                    "When item is checked",
+                    settings.checked_item_action,
+                    &[
+                        ("Stay", CheckedItemAction::StayInPlace),
+                        ("Move bottom", CheckedItemAction::MoveToBottom),
+                        ("Delete", CheckedItemAction::Delete),
+                    ],
+                    c,
+                    |s, v, _| {
+                        s.settings.checked_item_action = v;
+                        s.save_settings();
+                    },
+                ),
+                toggle_row("ed-links", "Detect and highlight links", None, settings.detect_and_highlight_links, c, |s, _| {
+                    s.settings.detect_and_highlight_links = !s.settings.detect_and_highlight_links;
+                    s.save_settings();
+                }),
+                toggle_row("ed-short-links", "Shorten long links", None, settings.shorten_long_links, c, |s, _| {
+                    s.settings.shorten_long_links = !s.settings.shorten_long_links;
+                    s.save_settings();
+                }),
+            ],
+        ))
+        .child(card(
+            "ed-clip",
+            "Smart Clipboard",
+            c,
+            vec![
+                toggle_row("ed-strip-sp", "Strip leading spaces on paste", None, settings.strip_leading_spaces_on_paste, c, |s, _| {
+                    s.settings.strip_leading_spaces_on_paste = !s.settings.strip_leading_spaces_on_paste;
+                    s.save_settings();
+                }),
+                toggle_row("ed-strip-bul", "Strip bullets on paste", None, settings.strip_bullets_on_paste, c, |s, _| {
+                    s.settings.strip_bullets_on_paste = !s.settings.strip_bullets_on_paste;
+                    s.save_settings();
+                }),
+                toggle_row("ed-strip-num", "Strip list numbers on paste", None, settings.strip_list_numbers_on_paste, c, |s, _| {
+                    s.settings.strip_list_numbers_on_paste = !s.settings.strip_list_numbers_on_paste;
+                    s.save_settings();
+                }),
+                toggle_row("ed-skip-kw", "Skip keywords on copy", None, settings.skip_keywords_on_copy, c, |s, _| {
+                    s.settings.skip_keywords_on_copy = !s.settings.skip_keywords_on_copy;
+                    s.save_settings();
+                }),
+            ],
+        ))
 }
 
-fn render_editor_tab(
-    ui: &mut egui::Ui,
-    settings: &mut Settings,
-    c: SettingsColors,
-    changed: &mut bool,
-) {
-    section_title(ui, "Automatic lists", c);
-    settings_card(ui, c, |ui| {
-        row_toggle(
-            ui,
-            "Checkboxes",
-            Some("Start a line with \"[]\" or \"- [ ]\"."),
-            &mut settings.auto_checkboxes,
-            c,
-            changed,
-        );
-        row_divider(ui, c);
-        row_toggle(
-            ui,
-            "Bullets",
-            Some("Start a line with \"-\"."),
-            &mut settings.auto_bullets,
-            c,
-            changed,
-        );
-        row_divider(ui, c);
-        row_toggle(
-            ui,
-            "Numbered lists",
-            Some("Start a line with \"1.\" to auto-renumber items."),
-            &mut settings.auto_numbered_lists,
-            c,
-            changed,
-        );
-    });
-
-    section_title(ui, "Smart Paste", c);
-    settings_card(ui, c, |ui| {
-        row_toggle(ui, "Strip leading spaces on paste", None, &mut settings.strip_leading_spaces_on_paste, c, changed);
-        row_divider(ui, c);
-        row_toggle(ui, "Strip list numbers on paste", None, &mut settings.strip_list_numbers_on_paste, c, changed);
-        row_divider(ui, c);
-        row_toggle(ui, "Strip bullets and checkboxes on paste", None, &mut settings.strip_bullets_on_paste, c, changed);
-        row_divider(ui, c);
-        row_toggle(ui, "Strip Markdown formatting on paste", None, &mut settings.strip_markdown_on_paste, c, changed);
-        row_divider(ui, c);
-        row_toggle(ui, "Strip empty lines on paste", None, &mut settings.strip_empty_lines_on_paste, c, changed);
-    });
-
-    section_title(ui, "Smart Copy & Links", c);
-    settings_card(ui, c, |ui| {
-        row_toggle(ui, "Skip first-line keywords when copying", None, &mut settings.skip_keywords_on_copy, c, changed);
-        row_divider(ui, c);
-        row_toggle(ui, "Copy checked list items as unchecked", None, &mut settings.copy_list_items_unchecked, c, changed);
-        row_divider(ui, c);
-        row_toggle(ui, "Strip checkboxes and bullets on copy", None, &mut settings.skip_checkboxes_and_bullets_on_copy, c, changed);
-        row_divider(ui, c);
-        row_toggle(ui, "Detect and highlight URLs", None, &mut settings.detect_and_highlight_links, c, changed);
-        row_divider(ui, c);
-        row_control(ui, "Default code language", None, c, |ui| {
-            *changed |= ui
-                .add(egui::TextEdit::singleline(&mut settings.default_code_language).desired_width(80.0))
-                .changed();
-        });
-    });
-}
-
-fn render_notes_tab(
-    ui: &mut egui::Ui,
-    settings: &mut Settings,
+fn view_tab_notes(
+    settings: &Settings,
     data_dir: &Path,
+    state: &SettingsUiState,
     c: SettingsColors,
-    state: &mut SettingsUiState,
-    changed: &mut bool,
-    actions: &mut Vec<SettingsAction>,
-) {
-    section_title(ui, "Slotted Notes & Split Screen", c);
-    settings_card(ui, c, |ui| {
-        row_toggle(ui, "Use Slotted space as main space", None, &mut settings.use_slotted_as_main, c, changed);
-        row_divider(ui, c);
-        row_toggle(ui, "Enable Split Screen", Some("Show Ephemeral and Slotted notes together."), &mut settings.split_screen, c, changed);
-        row_divider(ui, c);
-        row_toggle(ui, "Split horizontally (top / bottom)", None, &mut settings.split_horizontally, c, changed);
-        row_divider(ui, c);
-        row_toggle(ui, "Always show floating planet slot bar", None, &mut settings.always_show_slot_bar, c, changed);
-        row_divider(ui, c);
-        row_toggle(ui, "Allow Cmd+1..9 slot shortcuts everywhere", None, &mut settings.enable_slot_number_shortcuts, c, changed);
-    });
-
-    section_title(ui, "Retention & The Void", c);
-    settings_card(ui, c, |ui| {
-        row_control(ui, "Auto-delete unmodified notes after", None, c, |ui| {
-            egui::ComboBox::from_id_salt("auto_delete_period")
-                .selected_text(format!("{:?}", settings.auto_delete_unmodified))
-                .show_ui(ui, |ui| {
-                    for p in [
-                        AutoDeletePeriod::Never,
-                        AutoDeletePeriod::Today,
-                        AutoDeletePeriod::Week1,
-                        AutoDeletePeriod::Month1,
-                        AutoDeletePeriod::Year1,
-                    ] {
-                        *changed |= ui
-                            .selectable_value(&mut settings.auto_delete_unmodified, p, format!("{p:?}"))
-                            .changed();
-                    }
-                });
-        });
-        row_divider(ui, c);
-        row_control(ui, "Auto-empty The Void", None, c, |ui| {
-            egui::ComboBox::from_id_salt("void_auto_empty")
-                .selected_text(format!("{:?}", settings.void_auto_empty))
-                .show_ui(ui, |ui| {
-                    for p in [
-                        VoidAutoEmpty::Days7,
-                        VoidAutoEmpty::Days30,
-                        VoidAutoEmpty::Days90,
-                        VoidAutoEmpty::Never,
-                    ] {
-                        *changed |= ui
-                            .selectable_value(&mut settings.void_auto_empty, p, format!("{p:?}"))
-                            .changed();
-                    }
-                });
-        });
-        row_divider(ui, c);
-        row_toggle(
-            ui,
-            "Skip delete confirmation dialog",
-            None,
-            &mut settings.suppress_delete_warning,
+) -> El {
+    let mut backup_rows = vec![
+        choice_row(
+            "set-backup-int",
+            "Auto-backup interval",
+            settings.backup_interval,
+            &[
+                ("10m", BackupInterval::Mins10),
+                ("1h", BackupInterval::Hour1),
+                ("1d", BackupInterval::Day1),
+                ("1w", BackupInterval::Week1),
+                ("Never", BackupInterval::Never),
+            ],
             c,
-            changed,
-        );
-        row_divider(ui, c);
-        row_control(ui, "Bulk delete old notes", Some("Move older unmodified notes to The Void."), c, |ui| {
-            if state.confirm_bulk_delete {
-                if ui.button("Cancel").clicked() {
-                    state.confirm_bulk_delete = false;
-                }
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Confirm").color(Color32::WHITE))
-                            .fill(Color32::from_rgb(190, 48, 56)),
-                    )
-                    .clicked()
-                {
-                    actions.push(SettingsAction::BulkDeleteOlderThanDays(state.bulk_delete_days));
-                    state.confirm_bulk_delete = false;
-                }
-            } else if ui.button("Delete Old").clicked() {
-                state.confirm_bulk_delete = true;
-            }
-            ui.label(RichText::new("days").size(12.0).color(c.subtle));
-            ui.add(egui::DragValue::new(&mut state.bulk_delete_days).range(1..=3650));
-        });
-        row_divider(ui, c);
-        row_control(ui, "The Void", Some("Recover or permanently empty deleted notes."), c, |ui| {
-            if ui.button("Empty The Void").clicked() {
-                actions.push(SettingsAction::EmptyVoid);
-            }
-            if ui.button("Open The Void").clicked() {
-                actions.push(SettingsAction::OpenVoid);
-            }
-        });
-    });
-
-    section_title(ui, "Automatic Backups", c);
-    settings_card(ui, c, |ui| {
-        row_control(ui, "Backup interval", None, c, |ui| {
-            *changed |= ui
-                .add(egui::DragValue::new(&mut settings.backups_to_keep).range(1..=100))
-                .changed();
-            ui.label(RichText::new("Keep").size(12.0).color(c.subtle));
-            egui::ComboBox::from_id_salt("backup_interval")
-                .selected_text(format!("{:?}", settings.backup_interval))
-                .show_ui(ui, |ui| {
-                    for iv in [
-                        BackupInterval::Mins10,
-                        BackupInterval::Mins30,
-                        BackupInterval::Hour1,
-                        BackupInterval::Hours3,
-                        BackupInterval::Hours12,
-                        BackupInterval::Day1,
-                        BackupInterval::Days3,
-                        BackupInterval::Week1,
-                        BackupInterval::Month1,
-                        BackupInterval::Never,
-                    ] {
-                        *changed |= ui
-                            .selectable_value(&mut settings.backup_interval, iv, format!("{iv:?}"))
-                            .changed();
-                    }
-                });
-        });
-        row_divider(ui, c);
-        row_control(ui, "Manual backup & data folder", None, c, |ui| {
-            if ui.button("Open Folder").clicked() {
-                actions.push(SettingsAction::OpenFolder(data_dir.to_path_buf()));
-            }
-            if ui.button("Backup Now").clicked() {
-                actions.push(SettingsAction::BackupNow);
-            }
-        });
-        if !state.backups.is_empty() {
-            row_divider(ui, c);
-            for bk in state.backups.iter().take(6) {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} ({:.1} KB)",
-                            bk.filename,
-                            bk.size_bytes as f64 / 1024.0
-                        ))
-                        .size(11.5)
-                        .color(c.subtle),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Restore").clicked() {
-                            actions.push(SettingsAction::RestoreBackup(bk.path.clone()));
-                        }
-                    });
-                });
-            }
-        }
-    });
-}
-
-fn render_keywords_tab(
-    ui: &mut egui::Ui,
-    settings: &mut Settings,
-    c: SettingsColors,
-    state: &mut SettingsUiState,
-    changed: &mut bool,
-    actions: &mut Vec<SettingsAction>,
-) {
-    section_title(ui, "List", c);
-    settings_card(ui, c, |ui| {
-        row_toggle(
-            ui,
-            "Enable first-line keywords",
-            Some("Recognizes list, math, sum, avg, count, and code on line 1."),
-            &mut settings.enable_keywords,
-            c,
-            changed,
-        );
-        row_divider(ui, c);
-        row_control(ui, "Check off items with", Some("Typing this text checks a list item."), c, |ui| {
-            *changed |= ui
-                .add(egui::TextEdit::singleline(&mut settings.list_check_trigger).desired_width(110.0))
-                .changed();
-        });
-        row_divider(ui, c);
-        row_control(ui, "Default list style", Some("What plain lines in a list note become."), c, |ui| {
-            egui::ComboBox::from_id_salt("default_list_style")
-                .selected_text(format!("{:?}", settings.default_list_style))
-                .show_ui(ui, |ui| {
-                    for style in [ListStyle::Checkboxes, ListStyle::Bullets, ListStyle::Numbered] {
-                        *changed |= ui
-                            .selectable_value(&mut settings.default_list_style, style, format!("{style:?}"))
-                            .changed();
-                    }
-                });
-        });
-        row_divider(ui, c);
-        row_control(ui, "When an item is checked", None, c, |ui| {
-            egui::ComboBox::from_id_salt("checked_item_action")
-                .selected_text(format!("{:?}", settings.checked_item_action))
-                .show_ui(ui, |ui| {
-                    for act in [
-                        CheckedItemAction::StayInPlace,
-                        CheckedItemAction::MoveToBottom,
-                        CheckedItemAction::Delete,
-                    ] {
-                        *changed |= ui
-                            .selectable_value(&mut settings.checked_item_action, act, format!("{act:?}"))
-                            .changed();
-                    }
-                });
-        });
-    });
-
-    section_title(ui, "Math & Conversions", c);
-    settings_card(ui, c, |ui| {
-        row_control(ui, "Decimal digits", None, c, |ui| {
-            let mut digits = settings.math_significant_digits;
-            ui.label(RichText::new(format!("{digits}")).size(12.0).color(c.subtle));
-            if ui.add(egui::Slider::new(&mut digits, 0..=7).show_value(false)).changed() {
-                settings.set_math_significant_digits(digits);
-                *changed = true;
-            }
-        });
-        row_divider(ui, c);
-        row_toggle(
-            ui,
-            "Use thousands separators",
-            Some("Formats numbers like 1,234.56."),
-            &mut settings.math_thousands_separator,
-            c,
-            changed,
-        );
-        row_divider(ui, c);
-        row_control(ui, "Previous answer keyword", None, c, |ui| {
-            *changed |= ui
-                .add(egui::TextEdit::singleline(&mut settings.math_ans_keyword).desired_width(90.0))
-                .changed();
-        });
-        row_divider(ui, c);
-        row_control(ui, "Primary & secondary currency", None, c, |ui| {
-            *changed |= ui
-                .add(egui::TextEdit::singleline(&mut settings.math_secondary_currency).desired_width(52.0))
-                .changed();
-            *changed |= ui
-                .add(egui::TextEdit::singleline(&mut settings.math_primary_currency_symbol).desired_width(34.0))
-                .changed();
-            *changed |= ui
-                .add(egui::TextEdit::singleline(&mut settings.math_primary_currency).desired_width(52.0))
-                .changed();
-        });
-        row_divider(ui, c);
-        row_toggle(
-            ui,
-            "Auto-refresh currency rates daily",
-            Some("Requires Currency Rate Fetching enabled in Privacy."),
-            &mut settings.math_update_currency_daily,
-            c,
-            changed,
-        );
-        row_divider(ui, c);
-        let status_copy = state.currency_status.clone();
-        row_control(ui, "Currency rates", status_copy.as_deref(), c, |ui| {
-            if ui.button("Refresh Now").clicked() {
-                if !settings.privacy_allow_currency_rates {
-                    state.currency_privacy_warning = true;
-                    state.currency_status =
-                        Some("Blocked by Privacy settings: enable Currency Rate Fetching first.".into());
-                } else {
-                    state.currency_privacy_warning = false;
-                    actions.push(SettingsAction::RefreshCurrencyRates);
-                }
-            }
-        });
-        row_divider(ui, c);
-        row_control(ui, "Custom currency rates", Some("Units per 1 USD."), c, |ui| {
-            if ui.button("Add").clicked() {
-                let code = state.custom_rate_code.trim().to_ascii_uppercase();
-                if !code.is_empty() {
-                    if let Ok(rate) = state.custom_rate_val.trim().parse::<f64>() {
-                        if rate.is_finite() && rate > 0.0 {
-                            settings.math_custom_rates.insert(code, rate);
-                            state.custom_rate_code.clear();
-                            state.custom_rate_val.clear();
-                            *changed = true;
-                        }
-                    }
-                }
-            }
-            ui.add(egui::TextEdit::singleline(&mut state.custom_rate_val).hint_text("155.0").desired_width(70.0));
-            ui.add(egui::TextEdit::singleline(&mut state.custom_rate_code).hint_text("JPY").desired_width(60.0));
-        });
-        let mut remove_code: Option<String> = None;
-        for (code, rate) in &settings.math_custom_rates {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{code} = {rate}")).monospace().size(12.0).color(c.subtle));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Remove").clicked() {
-                        remove_code = Some(code.clone());
-                    }
-                });
-            });
-        }
-        if let Some(code) = remove_code {
-            settings.math_custom_rates.remove(&code);
-            *changed = true;
-        }
-    });
-}
-
-fn render_shortcuts_tab(
-    ui: &mut egui::Ui,
-    c: SettingsColors,
-    actions: &mut Vec<SettingsAction>,
-) {
-    section_title(ui, "Keyboard Shortcuts", c);
-    let rows: &[(&str, &str)] = &[
-        ("New Note", "Cmd+N"),
-        ("Previous / Next Note", "Cmd+[ / Cmd+]"),
-        ("Jump to Front", "Cmd+1"),
-        ("Move Note to Front", "Cmd+Shift+1"),
-        ("Delete Note", "Cmd+D"),
-        ("Search Notes", "Cmd+F"),
-        ("Find and Replace", "Cmd+Shift+F"),
-        ("Swap Ephemeral / Slotted", "Cmd+T"),
-        ("Toggle Split Screen", "Cmd+Shift+T"),
-        ("Jump to Planet Slot 1..9", "Cmd+1 .. Cmd+9"),
-        ("Pin Window to Top", "Cmd+P"),
-        ("Increase / Decrease Text Size", "Cmd++ / Cmd+-"),
-        ("Quick Export", "Cmd+S"),
-        ("Open Settings", "Cmd+,"),
-        ("Bold / Italic / Underline", "Cmd+B / Cmd+I / Cmd+U"),
-        ("Strikethrough / Heading / Comment", "Cmd+Shift+X / Cmd+Shift+H / Cmd+/"),
-        ("Move Line Up / Down", "Alt+Up / Alt+Down"),
-        ("Toggle Checkbox / Cycle Marker", "Cmd+Shift+K / Cmd+Shift+M"),
-        ("Raw Paste", "Cmd+Shift+V"),
+            |s, v, _| {
+                s.settings.backup_interval = v;
+                s.save_settings();
+            },
+        ),
+        row()
+            .w_full()
+            .px(12.0)
+            .py(9.0)
+            .gap(8.0)
+            .items_center()
+            .justify_between()
+            .child(
+                text(format!("Data dir: {}", data_dir.display()))
+                    .font(ui_text_style(11.0, false).mono())
+                    .color(c.subtle)
+                    .truncate(),
+            )
+            .child(action_btn("set-backup-now", "Backup Now", true, c, |s, tx| {
+                s.backup_now(tx.t());
+            })),
     ];
-    settings_card(ui, c, |ui| {
-        for (idx, (title, keys)) in rows.iter().enumerate() {
-            if idx > 0 {
-                row_divider(ui, c);
-            }
-            row_control(ui, title, None, c, |ui| {
-                Frame::new()
-                    .fill(c.ctrl_bg)
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::symmetric(10, 4))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(*keys).monospace().size(11.5).color(c.fg));
-                    });
-            });
-        }
-    });
 
-    section_title(ui, "Wayland / Hyprland Global Hotkey", c);
-    let snippet = "bind = ALT, A, exec, rustnotes --url antinote://x-callback-url/hotkey";
-    settings_card(ui, c, |ui| {
-        row_control(ui, snippet, None, c, |ui| {
-            if ui.button("Copy").clicked() {
-                actions.push(SettingsAction::CopyText {
-                    text: snippet.to_owned(),
-                    label: "Hyprland bind".to_owned(),
-                });
-            }
-        });
-    });
-}
-
-fn render_export_tab(
-    ui: &mut egui::Ui,
-    settings: &mut Settings,
-    c: SettingsColors,
-    changed: &mut bool,
-    actions: &mut Vec<SettingsAction>,
-) {
-    section_title(ui, "Export Options", c);
-    settings_card(ui, c, |ui| {
-        row_toggle(ui, "Omit first-line keyword on export", None, &mut settings.export_omit_keyword, c, changed);
-        row_divider(ui, c);
-        row_toggle(ui, "Use first non-empty line as title", None, &mut settings.export_first_line_as_title, c, changed);
-        row_divider(ui, c);
-        row_control(ui, "Quick Export (Cmd+S)", None, c, |ui| {
-            let current = settings
-                .quick_export_destination
-                .map(|d| format!("{d:?}"))
-                .unwrap_or_else(|| "PlainText".into());
-            egui::ComboBox::from_id_salt("quick_export_dest")
-                .selected_text(current)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(settings.quick_export_destination.is_none(), "Default (.txt)")
-                        .clicked()
-                    {
-                        settings.quick_export_destination = None;
-                        *changed = true;
-                    }
-                    for dest in [
-                        ExportDestination::PlainText,
-                        ExportDestination::Markdown,
-                        ExportDestination::Pdf,
-                        ExportDestination::Obsidian,
-                        ExportDestination::Bear,
-                        ExportDestination::CustomUrl,
-                    ] {
-                        if ui
-                            .selectable_label(settings.quick_export_destination == Some(dest), format!("{dest:?}"))
-                            .clicked()
-                        {
-                            settings.quick_export_destination = Some(dest);
-                            *changed = true;
-                        }
-                    }
-                });
-        });
-        row_divider(ui, c);
-        row_control(ui, "Obsidian vault name", None, c, |ui| {
-            *changed |= ui
-                .add(egui::TextEdit::singleline(&mut settings.obsidian_vault).desired_width(180.0))
-                .changed();
-        });
-        row_divider(ui, c);
-        row_control(ui, "Custom URL template", Some("Supports {TITLE}, {CONTENT}, {DATE}."), c, |ui| {
-            *changed |= ui
-                .add(
-                    egui::TextEdit::singleline(&mut settings.custom_export_url_scheme)
-                        .hint_text("myapp://new?title={TITLE}&body={CONTENT}")
-                        .desired_width(240.0),
+    for b in state.backups.iter().take(6) {
+        let p = b.path.clone();
+        let name = b
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("backup")
+            .to_owned();
+        backup_rows.push(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(7.0)
+                .items_center()
+                .justify_between()
+                .child(
+                    text(format!("{} ({} KB)", name, b.size_bytes / 1024))
+                        .font(ui_text_style(11.5, false).mono())
+                        .color(c.fg),
                 )
-                .changed();
-        });
-    });
+                .child(action_btn(
+                    &format!("restore-{name}"),
+                    "Restore",
+                    false,
+                    c,
+                    move |s, tx| s.restore_backup_path(&p, tx.t()),
+                )),
+        );
+    }
 
-    section_title(ui, "Export Now", c);
-    settings_card(ui, c, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            for (label, dest) in [
-                ("Export .txt", ExportDestination::PlainText),
-                ("Export .md", ExportDestination::Markdown),
-                ("Export .pdf", ExportDestination::Pdf),
-                ("Obsidian", ExportDestination::Obsidian),
-                ("Bear", ExportDestination::Bear),
-                ("Custom URL", ExportDestination::CustomUrl),
-            ] {
-                if ui.button(label).clicked() {
-                    actions.push(SettingsAction::ExportNote(dest));
-                }
-            }
-            if ui.button("Export All (.zip)").clicked() {
-                actions.push(SettingsAction::ExportAllZip);
-            }
-        });
-    });
+    col()
+        .w_full()
+        .gap(12.0)
+        .child(card(
+            "notes-retention",
+            "Retention & The Void",
+            c,
+            vec![
+                choice_row(
+                    "set-auto-del",
+                    "Auto-delete unmodified ephemeral notes",
+                    settings.auto_delete_unmodified,
+                    &[
+                        ("Never", AutoDeletePeriod::Never),
+                        ("1d", AutoDeletePeriod::Today),
+                        ("7d", AutoDeletePeriod::Week1),
+                        ("30d", AutoDeletePeriod::Month1),
+                        ("1y", AutoDeletePeriod::Year1),
+                    ],
+                    c,
+                    |s, v, _| {
+                        s.settings.auto_delete_unmodified = v;
+                        s.save_settings();
+                    },
+                ),
+                choice_row(
+                    "set-void-empty",
+                    "Auto-empty The Void",
+                    settings.void_auto_empty,
+                    &[
+                        ("7d", VoidAutoEmpty::Days7),
+                        ("30d", VoidAutoEmpty::Days30),
+                        ("90d", VoidAutoEmpty::Days90),
+                        ("Never", VoidAutoEmpty::Never),
+                    ],
+                    c,
+                    |s, v, _| {
+                        s.settings.void_auto_empty = v;
+                        s.save_settings();
+                    },
+                ),
+                toggle_row(
+                    "set-suppress-del",
+                    "Skip delete confirmation warning",
+                    None,
+                    settings.suppress_delete_warning,
+                    c,
+                    |s, _| {
+                        s.settings.suppress_delete_warning = !s.settings.suppress_delete_warning;
+                        s.save_settings();
+                    },
+                ),
+                row()
+                    .w_full()
+                    .px(12.0)
+                    .py(9.0)
+                    .gap(8.0)
+                    .items_center()
+                    .child(action_btn("set-open-void", "Open The Void", false, c, |s, _| {
+                        s.settings_ui.open = false;
+                        s.void_notes_cache = s.store.list_void().unwrap_or_default();
+                        s.void_modal.open = true;
+                    })),
+            ],
+        ))
+        .child(card("notes-backups", "SQLite Backups", c, backup_rows))
 }
 
-fn render_extensions_tab(
-    ui: &mut egui::Ui,
-    settings: &mut Settings,
+fn view_tab_keywords(settings: &Settings, state: &SettingsUiState, c: SettingsColors) -> El {
+    let mut math_rows = vec![
+        toggle_row("kw-enable", "Enable line-0 keywords (list, math, sum, avg, count, code)", None, settings.enable_keywords, c, |s, _| {
+            s.settings.enable_keywords = !s.settings.enable_keywords;
+            s.save_settings();
+        }),
+        choice_row(
+            "kw-digits",
+            "Math significant digits",
+            settings.math_significant_digits,
+            &[("0", 0), ("2", 2), ("3", 3), ("4", 4), ("6", 6)],
+            c,
+            |s, v, _| {
+                s.settings.math_significant_digits = v;
+                s.save_settings();
+            },
+        ),
+        toggle_row("kw-thousands", "Thousands separator", None, settings.math_thousands_separator, c, |s, _| {
+            s.settings.math_thousands_separator = !s.settings.math_thousands_separator;
+            s.save_settings();
+        }),
+        row()
+            .w_full()
+            .px(12.0)
+            .py(9.0)
+            .gap(8.0)
+            .items_center()
+            .child(
+                text_input(&state.custom_rate_code, ui_text_style(11.5, false).mono())
+                    .key("rate-code")
+                    .label("Currency code")
+                    .single_line()
+                    .placeholder("Code (e.g. JPY)", c.subtle.alpha(0.6))
+                    .color(c.fg)
+                    .w(110.0)
+                    .px(7.0)
+                    .py(4.0)
+                    .radius(5.0)
+                    .fill(c.ctrl_bg)
+                    .on_edit(|s: &mut RustNotesApp| &mut s.settings_ui.custom_rate_code),
+            )
+            .child(
+                text_input(&state.custom_rate_val, ui_text_style(11.5, false).mono())
+                    .key("rate-val")
+                    .label("Currency rate")
+                    .single_line()
+                    .placeholder("Rate per USD", c.subtle.alpha(0.6))
+                    .color(c.fg)
+                    .w(110.0)
+                    .px(7.0)
+                    .py(4.0)
+                    .radius(5.0)
+                    .fill(c.ctrl_bg)
+                    .on_edit(|s: &mut RustNotesApp| &mut s.settings_ui.custom_rate_val),
+            )
+            .child(action_btn("rate-add", "Add Rate", false, c, |s, tx| {
+                let code = s.settings_ui.custom_rate_code.text.trim().to_uppercase();
+                if let Ok(val) = s.settings_ui.custom_rate_val.text.trim().parse::<f64>() {
+                    if !code.is_empty() && val > 0.0 {
+                        s.settings.math_custom_rates.insert(code.clone(), val);
+                        s.save_settings();
+                        s.settings_ui.custom_rate_code.replace_text("");
+                        s.settings_ui.custom_rate_val.replace_text("");
+                        s.show_toast(format!("Set 1 USD = {val} {code}"), tx.t());
+                    }
+                }
+            }))
+            .child(action_btn("rate-refresh", "Refresh Daily Rates", true, c, |s, tx| {
+                s.refresh_currency_rates(tx.t());
+            })),
+    ];
+
+    if let Some(status) = &state.currency_status {
+        math_rows.push(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(6.0)
+                .child(text(status.clone()).font(ui_text_style(11.0, false)).color(c.subtle)),
+        );
+    }
+
+    card("kw-math", "Keywords & Math", c, math_rows)
+}
+
+fn view_tab_shortcuts(c: SettingsColors) -> El {
+    let pairs = [
+        ("Cmd+[ / Cmd+]", "Previous / next note (creates new note at end when page has text)"),
+        ("Cmd+N", "Create fresh ephemeral note"),
+        ("Cmd+1 / Cmd+Shift+1", "Jump to front / promote note to front"),
+        ("Cmd+T / Cmd+Shift+T", "Swap Ephemeral & Slotted / toggle split screen"),
+        ("Cmd+F / Cmd+Shift+F", "Search notes / Find & Replace"),
+        ("Cmd+D", "Move current ephemeral note to The Void"),
+        ("Cmd+B / I / U / Shift+X", "Bold / Italic / Underline / Strikethrough"),
+        ("Cmd+Shift+H / Cmd+/", "Cycle heading / toggle comment"),
+        ("Cmd+Shift+K / Cmd+Shift+M", "Toggle checkbox / cycle list marker"),
+        ("Alt+Up / Alt+Down", "Move line or code block up / down"),
+        ("Cmd+P / Cmd+, / Cmd+S", "Pin window / Settings / Quick Export"),
+    ];
+    let rows = pairs
+        .into_iter()
+        .map(|(k, d)| {
+            row()
+                .w_full()
+                .px(12.0)
+                .py(7.0)
+                .justify_between()
+                .items_center()
+                .child(text(k).font(ui_text_style(11.5, true).mono()).color(c.fg))
+                .child(text(d).font(ui_text_style(11.5, false)).color(c.subtle))
+        })
+        .collect();
+    card("sc-list", "Keyboard Shortcuts", c, rows)
+}
+
+fn view_tab_export(settings: &Settings, state: &SettingsUiState, c: SettingsColors) -> El {
+    col()
+        .w_full()
+        .gap(12.0)
+        .child(card(
+            "exp-opts",
+            "Export Options",
+            c,
+            vec![
+                toggle_row("exp-omit-kw", "Omit line-0 keyword on export", None, settings.export_omit_keyword, c, |s, _| {
+                    s.settings.export_omit_keyword = !s.settings.export_omit_keyword;
+                    s.save_settings();
+                }),
+                toggle_row("exp-title", "Use first line as export title", None, settings.export_first_line_as_title, c, |s, _| {
+                    s.settings.export_first_line_as_title = !s.settings.export_first_line_as_title;
+                    s.save_settings();
+                }),
+                row()
+                    .w_full()
+                    .px(12.0)
+                    .py(9.0)
+                    .gap(8.0)
+                    .items_center()
+                    .child(text("Obsidian vault").font(ui_text_style(12.0, false)).color(c.fg).w(120.0))
+                    .child(
+                        text_input(&state.obsidian_vault_edit, ui_text_style(11.5, false).mono())
+                            .key("exp-obs-vault")
+                            .label("Obsidian vault name")
+                            .single_line()
+                            .placeholder("Vault name", c.subtle.alpha(0.6))
+                            .color(c.fg)
+                            .grow(1.0)
+                            .px(8.0)
+                            .py(4.0)
+                            .radius(5.0)
+                            .fill(c.ctrl_bg)
+                            .on_edit(|s: &mut RustNotesApp| &mut s.settings_ui.obsidian_vault_edit)
+                            .on_input_change(|s: &mut RustNotesApp, _| {
+                                s.settings.obsidian_vault = s.settings_ui.obsidian_vault_edit.text.clone();
+                                s.save_settings();
+                            }),
+                    ),
+                row()
+                    .w_full()
+                    .px(12.0)
+                    .py(9.0)
+                    .gap(8.0)
+                    .items_center()
+                    .child(text("Custom URL").font(ui_text_style(12.0, false)).color(c.fg).w(120.0))
+                    .child(
+                        text_input(&state.custom_export_url_edit, ui_text_style(11.5, false).mono())
+                            .key("exp-custom-url")
+                            .label("Custom export URL")
+                            .single_line()
+                            .placeholder("myapp://new?title={TITLE}&body={CONTENT}", c.subtle.alpha(0.6))
+                            .color(c.fg)
+                            .grow(1.0)
+                            .px(8.0)
+                            .py(4.0)
+                            .radius(5.0)
+                            .fill(c.ctrl_bg)
+                            .on_edit(|s: &mut RustNotesApp| &mut s.settings_ui.custom_export_url_edit)
+                            .on_input_change(|s: &mut RustNotesApp, _| {
+                                s.settings.custom_export_url_scheme =
+                                    s.settings_ui.custom_export_url_edit.text.clone();
+                                s.save_settings();
+                            }),
+                    ),
+                row()
+                    .w_full()
+                    .px(12.0)
+                    .py(9.0)
+                    .gap(8.0)
+                    .flex_wrap()
+                    .child(action_btn("exp-txt", "Export .txt", false, c, |s, tx| {
+                        s.export_current_note(ExportDestination::PlainText, tx.t());
+                    }))
+                    .child(action_btn("exp-md", "Export .md", false, c, |s, tx| {
+                        s.export_current_note(ExportDestination::Markdown, tx.t());
+                    }))
+                    .child(action_btn("exp-pdf", "Export .pdf", false, c, |s, tx| {
+                        s.export_current_note(ExportDestination::Pdf, tx.t());
+                    }))
+                    .child(action_btn("exp-zip", "Export All (.zip)", true, c, |s, tx| {
+                        s.export_all_zip(tx.t());
+                    })),
+            ],
+        ))
+}
+
+fn view_tab_extensions(
+    settings: &Settings,
     extensions: &ExtensionRegistry,
     data_dir: &Path,
     c: SettingsColors,
-    state: &mut SettingsUiState,
-    changed: &mut bool,
-    actions: &mut Vec<SettingsAction>,
-) {
-    section_title(ui, "Extensions", c);
-    settings_card(ui, c, |ui| {
-        row_toggle(
-            ui,
-            "Enable :: command extensions",
-            None,
-            &mut settings.enable_extensions,
+) -> El {
+    let mut rows = vec![
+        toggle_row(
+            "ext-enable",
+            "Enable :: extensions",
+            Some("Built-in commands and sandboxed Boa JS extensions."),
+            settings.enable_extensions,
             c,
-            changed,
-        );
-        row_divider(ui, c);
-        row_control(ui, "Extension folder & reload", None, c, |ui| {
-            if ui.button("Open Folder").clicked() {
-                let ext_dir = settings
-                    .custom_extensions_dir
-                    .as_deref()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| data_dir.join("extensions"));
-                actions.push(SettingsAction::OpenFolder(ext_dir));
-            }
-            if ui.button("Reload").clicked() {
-                actions.push(SettingsAction::ReloadExtensions);
-            }
-            ui.add(
-                egui::TextEdit::singleline(&mut state.ext_filter)
-                    .hint_text("Filter...")
-                    .desired_width(140.0),
-            );
-        });
-    });
-
-    if !extensions.warnings().is_empty() {
-        ui.add_space(6.0);
-        for w in extensions.warnings() {
-            ui.label(RichText::new(format!("Warning: {w}")).size(11.5).color(Color32::from_rgb(235, 160, 72)));
-        }
-    }
-
-    section_title(ui, "Available Commands", c);
-    settings_card(ui, c, |ui| {
-        let cmds = extensions.autocomplete(&state.ext_filter);
-        for (idx, cmd) in cmds.iter().enumerate() {
-            if idx > 0 {
-                row_divider(ui, c);
-            }
-            let type_badge = match cmd.command_type {
-                CommandType::Insert => "Insert",
-                CommandType::ReplaceLine => "Line",
-                CommandType::ReplaceAll => "Note",
-                CommandType::OpenUrl => "URL",
-            };
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("::{}", cmd.name))
-                        .monospace()
-                        .size(12.0)
-                        .color(Color32::from_rgb(155, 198, 211)),
-                );
-                ui.label(RichText::new(&cmd.description).size(12.0).color(c.subtle));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(type_badge).size(10.5).color(c.subtle));
-                });
-            });
-        }
-    });
-}
-
-fn render_privacy_tab(
-    ui: &mut egui::Ui,
-    settings: &mut Settings,
-    c: SettingsColors,
-    changed: &mut bool,
-) {
-    section_title(ui, "Network & Privacy Gates", c);
-    settings_card(ui, c, |ui| {
-        row_toggle(
-            ui,
-            "Daily currency rates",
-            Some(DEFAULT_RATES_ENDPOINT),
-            &mut settings.privacy_allow_currency_rates,
-            c,
-            changed,
-        );
-        row_divider(ui, c);
-        row_toggle(
-            ui,
-            "Extension updates",
-            Some("https://api.github.com"),
-            &mut settings.privacy_allow_extension_updates,
-            c,
-            changed,
-        );
-        row_divider(ui, c);
-        row_toggle(
-            ui,
-            "Extension declared APIs",
-            Some("Manifest officialEndpoints only."),
-            &mut settings.privacy_allow_extension_network,
-            c,
-            changed,
-        );
-        row_divider(ui, c);
-        row_control(
-            ui,
-            "Offline lockdown",
-            Some("Disable all network permissions in one click."),
-            c,
-            |ui| {
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Turn Everything Off").color(Color32::WHITE))
-                            .fill(Color32::from_rgb(190, 48, 56))
-                            .corner_radius(CornerRadius::same(6)),
-                    )
-                    .clicked()
-                {
-                    settings.turn_everything_off();
-                    *changed = true;
-                }
+            |s, _| {
+                s.settings.enable_extensions = !s.settings.enable_extensions;
+                s.save_settings();
             },
+        ),
+        row()
+            .w_full()
+            .px(12.0)
+            .py(9.0)
+            .items_center()
+            .justify_between()
+            .child(
+                text(format!("Folder: {}", data_dir.join("extensions").display()))
+                    .font(ui_text_style(11.0, false).mono())
+                    .color(c.subtle)
+                    .truncate(),
+            )
+            .child(action_btn("ext-reload", "Reload Extensions", false, c, |s, tx| {
+                s.extensions.reload();
+                s.show_toast("Reloaded extensions", tx.t());
+            })),
+    ];
+
+    for cmd in extensions.all_commands().iter().take(16) {
+        rows.push(
+            row()
+                .w_full()
+                .px(12.0)
+                .py(6.0)
+                .justify_between()
+                .items_center()
+                .child(
+                    text(format!("::{}", cmd.name))
+                        .font(ui_text_style(11.5, true).mono())
+                        .color(c.fg),
+                )
+                .child(
+                    text(cmd.description.clone())
+                        .font(ui_text_style(11.0, false))
+                        .color(c.subtle)
+                        .truncate(),
+                ),
         );
-    });
+    }
+
+    card("ext-card", "Extensions", c, rows)
 }
 
-fn paint_tab_icon(p: &egui::Painter, tab: SettingsTab, c: Pos2, color: Color32) {
-    let st = Stroke::new(1.3_f32, color);
-    match tab {
-        SettingsTab::General => {
-            p.circle_stroke(c, 5.2, st);
-            p.circle_stroke(c, 2.0, st);
-            for i in 0..8 {
-                let a = (i as f32) * std::f32::consts::FRAC_PI_4;
-                p.line_segment(
-                    [
-                        Pos2::new(c.x + a.cos() * 5.2, c.y + a.sin() * 5.2),
-                        Pos2::new(c.x + a.cos() * 7.2, c.y + a.sin() * 7.2),
-                    ],
-                    st,
-                );
-            }
-        }
-        SettingsTab::Appearance => {
-            for dx in [-4.5_f32, 0.0, 4.5] {
-                let r = Rect::from_center_size(Pos2::new(c.x + dx, c.y), Vec2::new(4.2, 11.0));
-                p.rect_stroke(r, CornerRadius::same(1), st, egui::StrokeKind::Inside);
-            }
-        }
-        SettingsTab::Editor => {
-            p.text(
-                Pos2::new(c.x - 2.0, c.y),
-                egui::Align2::CENTER_CENTER,
-                "A",
-                FontId::proportional(13.0),
-                color,
-            );
-            p.line_segment([Pos2::new(c.x + 5.0, c.y - 6.0), Pos2::new(c.x + 5.0, c.y + 6.0)], st);
-        }
-        SettingsTab::Notes => {
-            let r = Rect::from_center_size(c, Vec2::new(10.0, 12.5));
-            p.rect_stroke(r, CornerRadius::same(2), st, egui::StrokeKind::Inside);
-            p.line_segment([Pos2::new(c.x - 2.5, c.y - 2.0), Pos2::new(c.x + 2.5, c.y - 2.0)], st);
-            p.line_segment([Pos2::new(c.x - 2.5, c.y + 1.5), Pos2::new(c.x + 2.5, c.y + 1.5)], st);
-        }
-        SettingsTab::Keywords => {
-            p.line_segment([Pos2::new(c.x - 5.5, c.y + 5.5), Pos2::new(c.x + 5.5, c.y - 5.5)], st);
-            p.circle_filled(Pos2::new(c.x + 4.5, c.y - 4.5), 1.8, color);
-        }
-        SettingsTab::Shortcuts => {
-            let r = Rect::from_center_size(c, Vec2::splat(11.0));
-            p.rect_stroke(r, CornerRadius::same(2), st, egui::StrokeKind::Inside);
-            p.circle_stroke(c, 2.4, st);
-        }
-        SettingsTab::Export => {
-            let r = Rect::from_min_max(Pos2::new(c.x - 5.0, c.y - 1.0), Pos2::new(c.x + 5.0, c.y + 6.0));
-            p.line_segment([r.left_top(), r.left_bottom()], st);
-            p.line_segment([r.left_bottom(), r.right_bottom()], st);
-            p.line_segment([r.right_bottom(), r.right_top()], st);
-            p.line_segment([Pos2::new(c.x, c.y + 2.0), Pos2::new(c.x, c.y - 6.0)], st);
-            p.line_segment([Pos2::new(c.x - 3.0, c.y - 3.0), Pos2::new(c.x, c.y - 6.0)], st);
-            p.line_segment([Pos2::new(c.x + 3.0, c.y - 3.0), Pos2::new(c.x, c.y - 6.0)], st);
-        }
-        SettingsTab::Extensions => {
-            let r = Rect::from_center_size(c, Vec2::splat(10.0));
-            p.rect_stroke(r, CornerRadius::same(2), st, egui::StrokeKind::Inside);
-            p.circle_filled(Pos2::new(c.x + 5.5, c.y), 2.2, color);
-        }
-        SettingsTab::Privacy => {
-            p.circle_stroke(c, 5.2, st);
-            p.line_segment([Pos2::new(c.x - 6.0, c.y - 5.0), Pos2::new(c.x + 6.0, c.y + 5.0)], st);
-        }
-    }
+fn view_tab_privacy(settings: &Settings, c: SettingsColors) -> El {
+    card(
+        "priv-card",
+        "Network & Privacy Gates (all default to off)",
+        c,
+        vec![
+            toggle_row(
+                "priv-currency",
+                "Allow daily currency rate fetches",
+                Some(DEFAULT_RATES_ENDPOINT),
+                settings.privacy_allow_currency_rates,
+                c,
+                |s, _| {
+                    s.settings.privacy_allow_currency_rates =
+                        !s.settings.privacy_allow_currency_rates;
+                    s.save_settings();
+                },
+            ),
+            toggle_row(
+                "priv-ext-net",
+                "Allow JS extension network endpoints",
+                Some("Enforced against each extension manifest's endpoints allowlist."),
+                settings.privacy_allow_extension_network,
+                c,
+                |s, _| {
+                    s.settings.privacy_allow_extension_network =
+                        !s.settings.privacy_allow_extension_network;
+                    s.save_settings();
+                },
+            ),
+            toggle_row(
+                "priv-ext-upd",
+                "Allow extension update checks",
+                None,
+                settings.privacy_allow_extension_updates,
+                c,
+                |s, _| {
+                    s.settings.privacy_allow_extension_updates =
+                        !s.settings.privacy_allow_extension_updates;
+                    s.save_settings();
+                },
+            ),
+            row()
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .items_center()
+                .justify_between()
+                .child(
+                    text("Disable every outbound network gate at once.")
+                        .font(ui_text_style(11.5, false))
+                        .color(c.subtle),
+                )
+                .child(action_btn("priv-kill-all", "Turn Everything Off", true, c, |s, tx| {
+                    s.settings.turn_everything_off();
+                    s.save_settings();
+                    s.show_toast("All network features disabled", tx.t());
+                })),
+        ],
+    )
 }

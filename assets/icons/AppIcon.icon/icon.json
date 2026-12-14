@@ -1,0 +1,94 @@
+{
+  "fill" : {
+    "linear-gradient" : [
+      "srgb:0.20000,0.18400,0.17200,1.00000",
+      "srgb:0.11400,0.10600,0.10000,1.00000"
+    ]
+  },
+  "fill-specializations" : [
+    {
+      "appearance" : "dark",
+      "value" : {
+        "linear-gradient" : [
+          "srgb:0.12500,0.11600,0.11000,1.00000",
+          "srgb:0.06200,0.05800,0.05500,1.00000"
+        ]
+      }
+    }
+  ],
+  "groups" : [
+    {
+      "layers" : [
+        {
+          "glass" : true,
+          "image-name" : "stylus.svg",
+          "name" : "Stylus"
+        }
+      ],
+      "name" : "Stylus",
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.48
+      },
+      "specular" : true
+    },
+    {
+      "layers" : [
+        {
+          "glass" : true,
+          "image-name" : "copper-bar.svg",
+          "name" : "Copper Header"
+        }
+      ],
+      "name" : "Header",
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.28
+      },
+      "specular" : true,
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.14
+      }
+    },
+    {
+      "layers" : [
+        {
+          "image-name" : "ink-content.svg",
+          "name" : "Ink Content"
+        },
+        {
+          "image-name" : "paper-sheet.svg",
+          "name" : "Paper Sheet"
+        }
+      ],
+      "name" : "Main Pad",
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.52
+      },
+      "specular" : true
+    },
+    {
+      "layers" : [
+        {
+          "image-name" : "back-pages.svg",
+          "name" : "Ephemeral Stack"
+        }
+      ],
+      "name" : "Back Stack",
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.44
+      },
+      "specular" : true,
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.20
+      }
+    }
+  ],
+  "supported-platforms" : {
+    "squares" : "shared"
+  }
+}

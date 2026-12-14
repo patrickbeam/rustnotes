@@ -59,9 +59,11 @@ jobs:
             libxcb-shape0-dev \
             libxcb-xfixes0-dev \
             libxkbcommon-dev \
+            libxkbcommon-x11-0 \
             libwayland-dev \
             libgl1-mesa-dev \
-            libegl1-mesa-dev
+            libegl1-mesa-dev \
+            mesa-vulkan-drivers
 
       - name: Run test suite
         if: matrix.run_tests
@@ -87,6 +89,8 @@ jobs:
           mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
           cp target/${{ matrix.target }}/release/rustnotes "${STAGE}/rustnotes"
           cp target/${{ matrix.target }}/release/rustnotes "${APP}/Contents/MacOS/rustnotes"
+          cp assets/icons/Assets.car "${APP}/Contents/Resources/Assets.car"
+          cp assets/icons/AppIcon.icns "${APP}/Contents/Resources/AppIcon.icns"
           cp README.md "${STAGE}/README.md"
           chmod +x "${STAGE}/rustnotes" "${APP}/Contents/MacOS/rustnotes"
           cat > "${APP}/Contents/Info.plist" <<'PLIST'
@@ -108,7 +112,17 @@ jobs:
             <string>rustnotes</string>
             <key>CFBundlePackageType</key>
             <string>APPL</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>CFBundleIconName</key>
+            <string>AppIcon</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>13.0</string>
+            <key>LSApplicationCategoryType</key>
+            <string>public.app-category.productivity</string>
             <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>NSSupportsAutomaticGraphicsSwitching</key>
             <true/>
             <key>CFBundleURLTypes</key>
             <array>

@@ -213,6 +213,32 @@ impl NoteStore {
         })
     }
 
+    pub fn create_ephemeral_at_end(&self, content: &str) -> Result<Note, StoreError> {
+        let now = Utc::now();
+        let now_str = format_ts(now);
+        let id = NoteId::new();
+        let next_order: i64 = self.conn.query_row(
+            "SELECT COALESCE(MIN(stack_order), 1) - 1 FROM notes WHERE slot_index IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+
+        self.conn.execute(
+            "INSERT INTO notes (id, slot_index, content, stack_order, created_at, updated_at)
+             VALUES (?1, NULL, ?2, ?3, ?4, ?5)",
+            params![id.as_str(), content, next_order, &now_str, &now_str],
+        )?;
+
+        Ok(Note {
+            id,
+            space: NoteSpace::Ephemeral,
+            content: content.to_owned(),
+            stack_order: next_order,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
     pub fn update_note_content(&self, id: &NoteId, content: &str) -> Result<(), StoreError> {
         let now_str = format_ts(Utc::now());
         self.conn.execute(
@@ -831,6 +857,10 @@ mod tests {
             .unwrap();
         let ids: Vec<_> = store.list_ephemeral().unwrap().into_iter().map(|n| n.id).collect();
         assert_eq!(ids, vec![n3.id.clone(), n1.id.clone(), n2.id.clone(), initial.id.clone()]);
+
+        let tail = store.create_ephemeral_at_end("tail").unwrap();
+        let ids: Vec<_> = store.list_ephemeral().unwrap().into_iter().map(|n| n.id).collect();
+        assert_eq!(ids.last(), Some(&tail.id));
     }
 
     #[test]

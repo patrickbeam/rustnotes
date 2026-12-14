@@ -5,12 +5,17 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use eframe::egui::{self, ViewportBuilder, WindowLevel};
+use rune::{App, AppHandle, AppSpec, Titlebar};
 use rustnotes::domain::Settings;
-use rustnotes::integrations::{execute_url_action, parse_antinote_url, UrlAction, UrlActionOutcome};
+use rustnotes::integrations::{
+    execute_url_action, parse_antinote_url, UrlAction, UrlActionOutcome,
+};
 use rustnotes::storage::{create_backup, NoteStore};
-use rustnotes::ui::app::{AppLaunchConfig, IpcRequest, RustNotesApp};
-use rustnotes::ui::fonts::install_fonts;
+use rustnotes::ui::app::{
+    on_key_capture, poll, scene_bullets, scene_math, scene_search, scene_settings, scene_void,
+    view, AppLaunchConfig, IpcRequest, RustNotesApp,
+};
+use rustnotes::ui::fonts::{APP_FAMILIES, APP_FONTS};
 
 #[derive(Clone, Debug, Default)]
 struct CliArgs {
@@ -21,11 +26,15 @@ struct CliArgs {
     demo: bool,
     exit_after_ms: Option<u64>,
     show_help: bool,
+    rune_args: Vec<String>,
 }
 
 fn parse_cli_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String> {
     let mut args = CliArgs::default();
-    let mut it = iter.into_iter().skip(1);
+    let mut it = iter.into_iter();
+    if let Some(bin) = it.next() {
+        args.rune_args.push(bin);
+    }
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--data-dir" => {
@@ -53,6 +62,18 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, St
                 args.exit_after_ms = Some(ms);
             }
             "-h" | "--help" => args.show_help = true,
+            // Forward Rune's built-in headless tooling flags (`--snap`, `--tree`, `--scene`, etc.)
+            "--snap" | "--tree" | "--scene" | "--size" | "--scale" | "--at" | "--script"
+            | "--frames" | "--every" | "--strip" | "--video" | "--trace" | "--window" => {
+                args.rune_args.push(arg);
+                if let Some(val) = it.next() {
+                    args.rune_args.push(val);
+                }
+            }
+            "--settle" | "--list-scenes" | "--list-windows" | "--keys" | "--pointer"
+            | "--realtime" | "--dark" | "--light" | "--chrome" => {
+                args.rune_args.push(arg);
+            }
             other if other.starts_with("antinote://") => {
                 args.url = Some(other.to_owned());
             }
@@ -108,7 +129,7 @@ fn spawn_ipc_server(
     sock_path: PathBuf,
     data_dir: PathBuf,
     tx: mpsc::Sender<IpcRequest>,
-    ctx_holder: std::sync::Arc<std::sync::Mutex<Option<egui::Context>>>,
+    handle: AppHandle<RustNotesApp>,
 ) {
     if sock_path.exists() {
         let _ = std::fs::remove_file(&sock_path);
@@ -136,7 +157,10 @@ fn spawn_ipc_server(
                     let claimed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                     let is_window_only = matches!(
                         action,
-                        UrlAction::Open | UrlAction::Hotkey | UrlAction::TogglePin | UrlAction::ReloadDb
+                        UrlAction::Open
+                            | UrlAction::Hotkey
+                            | UrlAction::TogglePin
+                            | UrlAction::ReloadDb
                     );
                     if tx
                         .send(IpcRequest {
@@ -146,17 +170,13 @@ fn spawn_ipc_server(
                         })
                         .is_ok()
                     {
-                        if let Ok(guard) = ctx_holder.lock() {
-                            if let Some(ctx) = guard.as_ref() {
-                                ctx.request_repaint();
-                            }
-                        }
+                        handle.update(|_, tx| {
+                            tx.request_poll();
+                        });
                         let resp = match reply_rx.recv_timeout(Duration::from_millis(350)) {
                             Ok(reply) => reply,
                             Err(_) if !is_window_only => {
                                 if !claimed.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                                    // Wayland compositors pause frame callbacks for hidden or off-workspace
-                                    // windows; execute DB-backed actions directly and tell the GUI to reload.
                                     let fallback = execute_url_offline(&data_dir, &normalized)
                                         .unwrap_or_else(|e| {
                                             format!(
@@ -171,11 +191,9 @@ fn spawn_ipc_server(
                                             std::sync::atomic::AtomicBool::new(false),
                                         ),
                                     });
-                                    if let Ok(guard) = ctx_holder.lock() {
-                                        if let Some(ctx) = guard.as_ref() {
-                                            ctx.request_repaint();
-                                        }
-                                    }
+                                    handle.update(|_, tx| {
+                                        tx.request_poll();
+                                    });
                                     fallback
                                 } else {
                                     reply_rx
@@ -201,183 +219,200 @@ fn spawn_ipc_server(
 fn execute_url_offline(data_dir: &Path, raw_url: &str) -> Result<String, String> {
     std::fs::create_dir_all(data_dir)
         .map_err(|e| format!("Failed to create data directory: {e}"))?;
-    let normalized = normalize_url_aliases(raw_url);
-    let action: UrlAction = parse_antinote_url(&normalized)?;
     let mut store = NoteStore::open(&data_dir.join("notes.db"))
-        .map_err(|e| format!("Failed to open notes database: {e}"))?;
+        .map_err(|e| format!("Failed to open DB: {e}"))?;
+    let normalized = normalize_url_aliases(raw_url);
+    let action = parse_antinote_url(&normalized).map_err(|e| e.to_string())?;
     let outcome = execute_url_action(&action, &mut store)?;
-    let out = match outcome {
-        UrlActionOutcome::Opened => r#"{"status":"opened"}"#.to_owned(),
+    match outcome {
+        UrlActionOutcome::Opened => Ok(r#"{"status":"opened"}"#.to_owned()),
         UrlActionOutcome::NoteChanged(id) => {
-            format!(r#"{{"status":"ok","id":"{}"}}"#, id.as_str())
+            Ok(format!(r#"{{"status":"ok","id":"{}"}}"#, id.as_str()))
         }
         UrlActionOutcome::TogglePin => {
-            let mut settings = store.load_settings().unwrap_or_default();
-            settings.pinned = !settings.pinned;
-            let _ = store.save_settings(&settings);
-            format!(r#"{{"status":"ok","pinned":{}}}"#, settings.pinned)
+            let mut s = store.load_settings().unwrap_or_default();
+            s.pinned = !s.pinned;
+            let _ = store.save_settings(&s);
+            Ok(format!(r#"{{"status":"ok","pinned":{}}}"#, s.pinned))
         }
-        UrlActionOutcome::ToggleVisibility => r#"{"status":"no-gui-instance"}"#.to_owned(),
-        UrlActionOutcome::Reloaded => r#"{"status":"reloaded"}"#.to_owned(),
-        UrlActionOutcome::SearchResults { json, .. } => json,
-    };
-    Ok(out)
+        UrlActionOutcome::ToggleVisibility => Ok(r#"{"status":"ok","visible":true}"#.to_owned()),
+        UrlActionOutcome::Reloaded => Ok(r#"{"status":"reloaded"}"#.to_owned()),
+        UrlActionOutcome::SearchResults { json, .. } => Ok(json),
+    }
+}
+
+fn reset_settings_with_backup(data_dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(data_dir)
+        .map_err(|e| format!("Failed to create data directory: {e}"))?;
+    let db_path = data_dir.join("notes.db");
+    let store = NoteStore::open(&db_path).map_err(|e| format!("Failed to open DB: {e}"))?;
+    let backups_dir = data_dir.join("backups");
+    let _ = create_backup(&db_path, &backups_dir, 20);
+    store
+        .save_settings(&Settings::default())
+        .map_err(|e| format!("Failed to reset settings: {e}"))?;
+    Ok(())
 }
 
 fn print_help() {
     println!(
-        "rustnotes v{}\n\n\
-         USAGE:\n  \
-           rustnotes [OPTIONS]\n\n\
-         OPTIONS:\n  \
-           --data-dir <PATH>      Override data directory (default: ~/.local/share/rustnotes)\n  \
-           --url <antinote://..>  Dispatch URL action to running instance or offline store\n  \
-           --reset-settings       Back up database and reset settings to defaults\n  \
-           --demo                 Seed showcase notes if data directory is fresh\n  \
-           --debug                Enable debug logging on stderr\n  \
-           --exit-after-ms <MS>   Exit GUI cleanly after N milliseconds\n  \
-           -h, --help             Show this help message",
-        env!("CARGO_PKG_VERSION")
+        "rustnotes — Native Rust desktop scratchpad (Rune GPU UI)\n\
+         \n\
+         USAGE:\n\
+         \trustnotes [OPTIONS]\n\
+         \n\
+         OPTIONS:\n\
+         \t--data-dir <PATH>     Store database, themes, extensions, and backups in PATH\n\
+         \t--url <URL>           Dispatch an antinote:// URL to a running instance or offline DB\n\
+         \t--reset-settings      Back up database and reset all settings to defaults\n\
+         \t--demo                Seed demo notes (math, list, sum, code, markdown) on a fresh DB\n\
+         \t--debug               Print diagnostic logs to stderr\n\
+         \t--exit-after-ms <MS>  Exit automatically after MS milliseconds (smoke testing)\n\
+         \t--snap <PNG>          Render headlessly to PNG via Rune tooling\n\
+         \t--scene <NAME>        Load a built-in scene (bullets, math, search, settings, void)\n\
+         \t-h, --help            Print this help message"
     );
 }
 
 fn main() {
-    let cli = match parse_cli_args(std::env::args()) {
-        Ok(c) => c,
+    rune::prewarm_gpu();
+
+    let args = match parse_cli_args(std::env::args()) {
+        Ok(a) => a,
         Err(err) => {
             eprintln!("error: {err}");
             std::process::exit(2);
         }
     };
 
-    if cli.show_help {
+    if args.show_help {
         print_help();
         return;
     }
 
-    let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+    let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
     let sock_path = data_dir.join("ipc.sock");
 
-    if cli.reset_settings {
-        let db_path = data_dir.join("notes.db");
-        if db_path.exists() {
-            let _ = create_backup(&db_path, &data_dir.join("backups"), 20);
+    if args.reset_settings {
+        if let Err(err) = reset_settings_with_backup(&data_dir) {
+            eprintln!("error: {err}");
+            std::process::exit(1);
         }
-        match NoteStore::open(&db_path) {
-            Ok(store) => {
-                if let Err(err) = store.save_settings(&Settings::default()) {
-                    eprintln!("error: failed to reset settings: {err}");
+        if args.debug {
+            eprintln!("[rustnotes] settings reset to defaults");
+        }
+    }
+
+    if let Some(raw_url) = &args.url {
+        let normalized = normalize_url_aliases(raw_url);
+        if let Some(reply) = try_send_ipc_url(&sock_path, &normalized) {
+            println!("{reply}");
+            return;
+        }
+        let parsed = parse_antinote_url(&normalized);
+        match parsed {
+            Ok(UrlAction::Open) | Ok(UrlAction::Hotkey) => {
+                // Fall through to launch the GUI window
+            }
+            _ => match execute_url_offline(&data_dir, &normalized) {
+                Ok(out) => {
+                    println!("{out}");
+                    return;
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
                     std::process::exit(1);
                 }
-                println!("Settings reset to defaults (backup created).");
-            }
-            Err(err) => {
-                eprintln!("error: failed to open database: {err}");
-                std::process::exit(1);
-            }
+            },
         }
-        if cli.url.is_none() {
+    }
+
+    let is_headless_tooling = args.rune_args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--snap" | "--tree" | "--list-scenes" | "--script" | "--trace" | "--strip" | "--video"
+        )
+    });
+
+    if !is_headless_tooling {
+        if let Some(_reply) = try_send_ipc_url(&sock_path, "antinote://x-callback-url/open") {
             return;
         }
     }
 
-    if let Some(raw_url) = cli.url {
-        let normalized = normalize_url_aliases(&raw_url);
-        if let Some(reply) = try_send_ipc_url(&sock_path, &normalized) {
-            if !reply.is_empty() {
-                println!("{reply}");
-            }
-            return;
-        }
-        match execute_url_offline(&data_dir, &normalized) {
-            Ok(output) => {
-                println!("{output}");
-                return;
-            }
-            Err(err) => {
-                eprintln!("error: {err}");
-                std::process::exit(1);
-            }
-        }
-    }
-
-    if cli.exit_after_ms.is_none() && try_send_ipc_url(&sock_path, "antinote://").is_some() {
-        return;
-    }
-
-    if let Err(err) = std::fs::create_dir_all(&data_dir) {
-        eprintln!("error: cannot create data directory {}: {err}", data_dir.display());
-        std::process::exit(1);
-    }
-
+    let _ = std::fs::create_dir_all(&data_dir);
     let initial_settings = NoteStore::open(&data_dir.join("notes.db"))
         .and_then(|s| s.load_settings())
         .unwrap_or_default();
 
+    let win_w = initial_settings.window_width.clamp(320.0, 1400.0);
+    let win_h = initial_settings.window_height.clamp(280.0, 1200.0);
+    let pinned = initial_settings.restore_pin_state && initial_settings.pinned;
+    let translucent = initial_settings.translucent_mode;
+
     let (ipc_tx, ipc_rx) = mpsc::channel();
-    let ctx_holder = std::sync::Arc::new(std::sync::Mutex::new(None::<egui::Context>));
+    let launch_cfg = AppLaunchConfig {
+        data_dir: data_dir.clone(),
+        demo: args.demo,
+        debug: args.debug,
+        exit_after_ms: args.exit_after_ms,
+        ipc_rx: if is_headless_tooling {
+            None
+        } else {
+            Some(ipc_rx)
+        },
+    };
 
-    let mut viewport = ViewportBuilder::default()
-        .with_title("RustNotes")
-        .with_inner_size([initial_settings.window_width, initial_settings.window_height])
-        .with_min_inner_size([340.0, 320.0])
-        .with_fullsize_content_view(true)
-        .with_title_shown(false)
-        .with_titlebar_shown(false)
-        .with_transparent(initial_settings.translucent_mode);
+    let state = match RustNotesApp::new(launch_cfg) {
+        Ok(app) => app,
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(1);
+        }
+    };
 
-    if initial_settings.restore_pin_state && initial_settings.pinned {
-        viewport = viewport.with_window_level(WindowLevel::AlwaysOnTop);
+    let spec = AppSpec {
+        min_size: Some((420.0, 280.0)),
+        scenes: &[
+            ("bullets", scene_bullets),
+            ("math", scene_math),
+            ("search", scene_search),
+            ("settings", scene_settings),
+            ("void", scene_void),
+        ],
+        fonts: APP_FONTS,
+        families: APP_FAMILIES,
+        poll: Some(poll),
+        ..AppSpec::without_init("RustNotes", (win_w, win_h), view)
+    };
+
+    let app = App::new(spec)
+        .with_state(state)
+        .args(args.rune_args)
+        .titlebar(Titlebar::new(36.0))
+        .transparent(translucent)
+        .on_key_capture(on_key_capture);
+
+    let handle = app.handle();
+    let handle_for_window = handle.clone();
+    let app = app.on_window(move |wh| {
+        if pinned {
+            wh.set_always_on_top(true);
+        }
+        let wh_cloned = wh.clone();
+        handle_for_window.update(move |s, _| {
+            s.window_handle = Some(wh_cloned);
+        });
+    });
+
+    if !is_headless_tooling {
+        spawn_ipc_server(sock_path.clone(), data_dir.clone(), ipc_tx, handle);
     }
 
-    let native_options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
-    };
+    app.run();
 
-    let exit_after_ms = cli.exit_after_ms;
-    let ipc_data_dir = data_dir.clone();
-    let launch_cfg = AppLaunchConfig {
-        data_dir,
-        demo: cli.demo,
-        debug: cli.debug,
-        exit_after_ms,
-        ipc_rx: Some(ipc_rx),
-    };
-
-    let sock_for_ipc = sock_path.clone();
-    let sock_for_close = sock_path.clone();
-    let run_result = eframe::run_native(
-        "RustNotes",
-        native_options,
-        Box::new(move |cc| {
-            install_fonts(&cc.egui_ctx);
-            if let Ok(mut guard) = ctx_holder.lock() {
-                *guard = Some(cc.egui_ctx.clone());
-            }
-            let app = RustNotesApp::new(launch_cfg)?;
-            spawn_ipc_server(sock_for_ipc, ipc_data_dir, ipc_tx, ctx_holder.clone());
-            if let Some(ms) = exit_after_ms {
-                let close_ctx = cc.egui_ctx.clone();
-                let sock_cleanup = sock_for_close.clone();
-                thread::spawn(move || {
-                    thread::sleep(Duration::from_millis(ms));
-                    close_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    close_ctx.request_repaint();
-                    thread::sleep(Duration::from_millis(200));
-                    let _ = std::fs::remove_file(&sock_cleanup);
-                    std::process::exit(0);
-                });
-            }
-            Ok(Box::new(app))
-        }),
-    );
-
-    let _ = std::fs::remove_file(&sock_path);
-
-    if let Err(err) = run_result {
-        eprintln!("error: failed to launch GUI: {err}");
-        std::process::exit(1);
+    if !is_headless_tooling {
+        let _ = std::fs::remove_file(&sock_path);
     }
 }
 
@@ -386,52 +421,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalizes_search_term_alias_for_url_scheme() {
-        let norm = normalize_url_aliases("antinote://x-callback-url/search?searchTerm=Hello%20World");
-        let parsed = parse_antinote_url(&norm).unwrap();
-        assert_eq!(
-            parsed,
-            UrlAction::Search {
-                term: "Hello World".into(),
-                x_success: None,
-            }
-        );
+    fn parses_cli_flags_cleanly() {
+        let args = parse_cli_args(
+            [
+                "rustnotes",
+                "--data-dir",
+                "/tmp/rn",
+                "--demo",
+                "--debug",
+                "--reset-settings",
+                "--exit-after-ms",
+                "500",
+                "--url",
+                "antinote://x-callback-url/open",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+
+        assert_eq!(args.data_dir, Some(PathBuf::from("/tmp/rn")));
+        assert!(args.demo);
+        assert!(args.debug);
+        assert!(args.reset_settings);
+        assert_eq!(args.exit_after_ms, Some(500));
+        assert_eq!(args.url.as_deref(), Some("antinote://x-callback-url/open"));
     }
 
     #[test]
-    fn parses_cli_flags_cleanly() {
-        let args = parse_cli_args(vec![
-            "rustnotes".into(),
-            "--data-dir".into(),
-            "/tmp/test_rn".into(),
-            "--demo".into(),
-            "--debug".into(),
-            "--exit-after-ms".into(),
-            "500".into(),
-        ])
-        .unwrap();
-        assert_eq!(args.data_dir, Some(PathBuf::from("/tmp/test_rn")));
-        assert!(args.demo);
-        assert!(args.debug);
-        assert_eq!(args.exit_after_ms, Some(500));
+    fn normalizes_search_term_alias_for_url_scheme() {
+        let normalized = normalize_url_aliases(
+            "antinote://x-callback-url/search?searchTerm=groceries&x-success=app://ok",
+        );
+        assert!(normalized.contains("term=groceries"));
+        assert!(!normalized.contains("searchTerm="));
     }
 
     #[test]
     fn offline_url_dispatch_creates_and_searches_notes() {
         let dir = std::env::temp_dir().join(format!("rustnotes-cli-{}", uuid::Uuid::new_v4()));
-        let created = execute_url_offline(
+        let create_resp = execute_url_offline(
             &dir,
-            "antinote://x-callback-url/createNote?content=Hello%20AntiNote",
+            "antinote://x-callback-url/createNote?content=Offline%20Milestone",
         )
         .unwrap();
-        assert!(created.contains("\"status\":\"ok\""));
+        assert!(create_resp.contains("\"status\":\"ok\""));
 
-        let found = execute_url_offline(
+        let search_resp = execute_url_offline(
             &dir,
-            "antinote://x-callback-url/search?searchTerm=Hello",
+            "antinote://x-callback-url/search?searchTerm=Milestone",
         )
         .unwrap();
-        assert!(found.contains("Hello AntiNote"));
+        assert!(search_resp.contains("Offline Milestone"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,55 +1,58 @@
 use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
-use eframe::egui::{
-    self, Align, Color32, CornerRadius, Frame, Key, Layout, Margin, Order, RichText, Sense, Stroke,
-    Vec2,
-};
+use rune::{col, el, row, text, text_input, Color, Cursor, El, Key, ScrollSpec, TextEdit, Tx};
 
 use crate::domain::{Note, NoteId, NoteSpace, Settings};
 use crate::engine::keyword::parse_header;
-use crate::ui::pointer_pressed_outside;
-use crate::ui::theme::{hex_to_color32, ThemePalette};
+use crate::ui::app::RustNotesApp;
+use crate::ui::fonts::ui_text_style;
+use crate::ui::theme::{hex_to_color, ThemePalette};
+
+pub const SEARCH_INPUT_KEY: &str = "search-pane-query";
 
 #[derive(Clone, Debug, Default)]
 pub struct SearchPaneState {
-    pub query: String,
+    pub open: bool,
+    pub query_edit: TextEdit,
     pub show_slotted: bool,
     pub selected_idx: usize,
     pub select_mode: bool,
     pub selected_ids: HashSet<NoteId>,
-    pub dragging_id: Option<NoteId>,
-    pub focus_input: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SearchPaneAction {
-    None,
-    OpenNote(NoteId),
-    CreateFromQuery(String),
-    PromoteNote(NoteId),
-    DeleteNote(NoteId),
-    PromoteSelected(Vec<NoteId>),
-    DeleteSelected(Vec<NoteId>),
-    ReorderEphemeral(Vec<NoteId>),
-    ToggleCardView,
 }
 
 impl SearchPaneState {
-    pub fn prepare_open(&mut self, show_slotted: bool) {
+    pub fn open_pane(&mut self, show_slotted: bool) {
+        self.open = true;
         self.show_slotted = show_slotted;
         self.selected_idx = 0;
-        self.focus_input = true;
         if self.show_slotted {
             self.select_mode = false;
             self.selected_ids.clear();
         }
     }
 
-    pub fn clear_transient(&mut self) {
+    pub fn close(&mut self) {
+        self.open = false;
         self.select_mode = false;
         self.selected_ids.clear();
-        self.dragging_id = None;
+    }
+
+    pub fn query(&self) -> &str {
+        &self.query_edit.text
+    }
+
+    pub fn filtered_notes<'a>(&self, ephemeral: &'a [Note], slotted: &'a [Note]) -> Vec<&'a Note> {
+        let source: &[Note] = if self.show_slotted { slotted } else { ephemeral };
+        let needle = self.query_edit.text.trim().to_lowercase();
+        if needle.is_empty() {
+            source.iter().collect()
+        } else {
+            source
+                .iter()
+                .filter(|n| n.content.to_lowercase().contains(&needle))
+                .collect()
+        }
     }
 }
 
@@ -81,677 +84,501 @@ fn note_title_and_preview(note: &Note) -> (String, String) {
     };
     let preview: String = lines
         .take(2)
+        .map(|l| {
+            if let Some(rest) = l.strip_prefix("- ") {
+                format!("• {rest}")
+            } else {
+                l.to_owned()
+            }
+        })
         .collect::<Vec<_>>()
         .join(" · ")
         .chars()
-        .take(44)
+        .take(48)
         .collect();
     (title, preview)
 }
 
-pub fn render_search_pane(
-    ctx: &egui::Context,
+pub fn view_search_pane(
     ephemeral: &[Note],
     slotted: &[Note],
     settings: &Settings,
     theme: &ThemePalette,
-    state: &mut SearchPaneState,
-    opened_this_frame: bool,
-) -> (SearchPaneAction, bool) {
-    let mut action = SearchPaneAction::None;
-    let mut closed = false;
+    state: &SearchPaneState,
+) -> Option<El> {
+    if !state.open {
+        return None;
+    }
 
-    let source: &[Note] = if state.show_slotted { slotted } else { ephemeral };
-    let needle = state.query.trim().to_lowercase();
-    let filtered: Vec<&Note> = if needle.is_empty() {
-        source.iter().collect()
+    let filtered = state.filtered_notes(ephemeral, slotted);
+    let selected_idx = if filtered.is_empty() {
+        0
     } else {
-        source
-            .iter()
-            .filter(|n| n.content.to_lowercase().contains(&needle))
-            .collect()
+        state.selected_idx.min(filtered.len() - 1)
+    };
+
+    let bg = hex_to_color(&theme.background);
+    let fade = hex_to_color(&theme.background_fade);
+    let border = hex_to_color(&theme.type_hyper_light);
+    let fg = hex_to_color(&theme.type_main);
+    let subtle = hex_to_color(&theme.type_subtle);
+    let light = hex_to_color(&theme.type_light);
+    let accent = hex_to_color(&theme.accent2_main);
+    let now = Utc::now();
+
+    let scrim = if theme.is_dark_theme {
+        Color::srgba_u8(0, 0, 0, 130)
+    } else {
+        Color::srgba_u8(24, 20, 16, 75)
+    };
+
+    let pill_btn = |key: &str, label: &str, active: bool| {
+        el()
+            .key(key)
+            .role("button")
+            .label(label)
+            .px(9.0)
+            .h(26.0)
+            .center()
+            .radius(6.0)
+            .fill(if active { accent.alpha(0.22) } else { fade })
+            .border(1.0, if active { accent } else { border })
+            .hover(accent.alpha(0.14))
+            .cursor(Cursor::Pointer)
+            .child(
+                text(label)
+                    .font(ui_text_style(11.5, active))
+                    .color(if active { accent } else { fg }),
+            )
+    };
+
+    let search_input = text_input(&state.query_edit, ui_text_style(13.0, false).mono())
+        .key(SEARCH_INPUT_KEY)
+        .label("Search notes")
+        .single_line()
+        .placeholder("Search notes...", light)
+        .color(fg)
+        .caret(accent, accent.alpha(0.28))
+        .grow(1.0)
+        .min_w(120.0)
+        .h(28.0)
+        .px(10.0)
+        .py(4.0)
+        .radius(6.0)
+        .fill(fade)
+        .border(1.0, border)
+        .on_edit(|s: &mut RustNotesApp| &mut s.search_pane.query_edit)
+        .on_input_change(|s: &mut RustNotesApp, _| {
+            s.search_pane.selected_idx = 0;
+        })
+        .on_input_key(|s: &mut RustNotesApp, ev, tx| s.handle_search_key(ev, tx));
+
+    let mut top_row = row()
+        .key("search-top-row")
+        .w_full()
+        .gap(6.0)
+        .items_center()
+        .child(search_input)
+        .child(
+            pill_btn(
+                "search-space-toggle",
+                if state.show_slotted { "Slotted" } else { "Ephemeral" },
+                state.show_slotted,
+            )
+            .on_press(|s: &mut RustNotesApp| {
+                s.search_pane.show_slotted = !s.search_pane.show_slotted;
+                s.search_pane.selected_idx = 0;
+                if s.search_pane.show_slotted {
+                    s.search_pane.select_mode = false;
+                    s.search_pane.selected_ids.clear();
+                }
+            }),
+        )
+        .child(
+            pill_btn(
+                "search-view-toggle",
+                if settings.search_card_view { "Grid" } else { "List" },
+                settings.search_card_view,
+            )
+            .on_press(|s: &mut RustNotesApp| {
+                s.settings.search_card_view = !s.settings.search_card_view;
+                s.save_settings();
+            }),
+        );
+
+    if !state.show_slotted {
+        top_row = top_row.child(
+            pill_btn("search-select-toggle", "Select", state.select_mode).on_press(
+                |s: &mut RustNotesApp| {
+                    s.search_pane.select_mode = !s.search_pane.select_mode;
+                    if !s.search_pane.select_mode {
+                        s.search_pane.selected_ids.clear();
+                    }
+                },
+            ),
+        );
+    }
+
+    let mut modal_children = vec![top_row];
+
+    // Multi-select bulk bar
+    if state.select_mode && !state.show_slotted {
+        let count = state.selected_ids.len();
+        let bulk = row()
+            .key("search-bulk-bar")
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .justify_between()
+            .px(8.0)
+            .py(5.0)
+            .radius(6.0)
+            .fill(fade)
+            .child(
+                text(format!("{count} selected"))
+                    .font(ui_text_style(11.5, true))
+                    .color(subtle),
+            )
+            .child(
+                row()
+                    .gap(6.0)
+                    .child(
+                        pill_btn("search-bulk-promote", "Promote", false).on_press(
+                            |s: &mut RustNotesApp, tx: &mut Tx| {
+                                let ids: Vec<NoteId> =
+                                    s.search_pane.selected_ids.iter().cloned().collect();
+                                if !ids.is_empty() {
+                                    let _ = s.store.promote_many_to_front(&ids);
+                                    s.reload_notes();
+                                    s.search_pane.selected_ids.clear();
+                                    s.search_pane.select_mode = false;
+                                    s.show_toast("Promoted selected notes", tx.t());
+                                }
+                            },
+                        ),
+                    )
+                    .child(
+                        pill_btn("search-bulk-delete", "Delete to Void", false).on_press(
+                            |s: &mut RustNotesApp, tx: &mut Tx| {
+                                let ids: Vec<NoteId> =
+                                    s.search_pane.selected_ids.iter().cloned().collect();
+                                if !ids.is_empty() {
+                                    let _ = s.store.delete_many_to_void(&ids);
+                                    s.reload_notes();
+                                    s.search_pane.selected_ids.clear();
+                                    s.search_pane.select_mode = false;
+                                    s.show_toast("Moved selected notes to The Void", tx.t());
+                                }
+                            },
+                        ),
+                    ),
+            );
+        modal_children.push(bulk);
+    }
+
+    // Results list or grid
+    let mut results_container = if settings.search_card_view {
+        row()
+            .key("search-results-grid")
+            .w_full()
+            .flex_wrap()
+            .gap(8.0)
+    } else {
+        col().key("search-results-list").w_full().gap(5.0)
     };
 
     if filtered.is_empty() {
-        state.selected_idx = 0;
-    } else if state.selected_idx >= filtered.len() {
-        state.selected_idx = filtered.len() - 1;
-    }
-
-    // Keyboard navigation while search pane is open
-    let ctrl = ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
-    let shift = ctx.input(|i| i.modifiers.shift);
-
-    if ctrl && ctx.input(|i| i.key_pressed(Key::T)) {
-        state.show_slotted = !state.show_slotted;
-        state.selected_idx = 0;
-        if state.show_slotted {
-            state.select_mode = false;
-            state.selected_ids.clear();
+        let q = state.query_edit.text.trim().to_owned();
+        let mut empty_col = col()
+            .key("search-empty")
+            .w_full()
+            .py(32.0)
+            .items_center()
+            .gap(10.0)
+            .child(
+                text("No matching notes")
+                    .font(ui_text_style(13.0, false))
+                    .color(subtle),
+            );
+        if !q.is_empty() {
+            let q_clone = q.clone();
+            empty_col = empty_col.child(
+                pill_btn("search-create-query", &format!("Create note \"{q}\""), true).on_press(
+                    move |s: &mut RustNotesApp, tx: &mut Tx| {
+                        s.create_note_from_search(&q_clone, tx);
+                    },
+                ),
+            );
         }
-    }
+        results_container = col().key("search-empty-wrap").w_full().child(empty_col);
+    } else {
+        for (idx, note) in filtered.iter().enumerate() {
+            let is_sel = idx == selected_idx;
+            let is_checked = state.selected_ids.contains(&note.id);
+            let (title, preview) = note_title_and_preview(note);
+            let header = parse_header(&note.content, settings);
+            let rel = format_relative_time(note.updated_at, now);
+            let id_open = note.id.clone();
+            let id_del = note.id.clone();
+            let select_mode = state.select_mode;
 
-    if ctx.input(|i| i.key_pressed(Key::Escape)) {
-        if !state.query.is_empty() {
-            state.query.clear();
-            state.selected_idx = 0;
-            state.focus_input = true;
-            return (SearchPaneAction::None, false);
-        } else if state.select_mode {
-            state.select_mode = false;
-            state.selected_ids.clear();
-            return (SearchPaneAction::None, false);
-        } else {
-            state.clear_transient();
-            return (SearchPaneAction::None, true);
-        }
-    }
-
-    if ctx.input(|i| i.key_pressed(Key::ArrowDown)) && !filtered.is_empty() {
-        state.selected_idx = (state.selected_idx + 1).min(filtered.len() - 1);
-    }
-    if ctx.input(|i| i.key_pressed(Key::ArrowUp)) && !filtered.is_empty() {
-        state.selected_idx = state.selected_idx.saturating_sub(1);
-    }
-    if ctx.input(|i| i.key_pressed(Key::Enter)) {
-        if filtered.is_empty() {
-            if !state.query.trim().is_empty() {
-                let q = state.query.trim().to_owned();
-                state.clear_transient();
-                return (SearchPaneAction::CreateFromQuery(q), true);
-            }
-        } else if let Some(target) = filtered.get(state.selected_idx) {
-            if shift && !state.show_slotted {
-                action = SearchPaneAction::PromoteNote(target.id.clone());
+            let row_bg = if is_sel {
+                accent.alpha(0.14)
             } else {
-                let id = target.id.clone();
-                state.clear_transient();
-                return (SearchPaneAction::OpenNote(id), true);
-            }
-        }
-    }
-
-    let screen = ctx.screen_rect();
-    let modal_w = (screen.width() - 32.0).clamp(320.0, 560.0);
-    let modal_h = (screen.height() - 60.0).clamp(280.0, 520.0);
-
-    egui::Area::new(egui::Id::new("search_pane_backdrop"))
-        .fixed_pos(screen.min)
-        .order(Order::Middle)
-        .show(ctx, |ui| {
-            let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
-            let scrim = if theme.is_dark_theme {
-                Color32::from_rgba_unmultiplied(0, 0, 0, 125)
-            } else {
-                Color32::from_rgba_unmultiplied(24, 20, 16, 70)
+                fade
             };
-            ui.painter().rect_filled(rect, CornerRadius::ZERO, scrim);
-        });
+            let row_border = if is_sel { accent } else { border };
 
-    let bg = hex_to_color32(&theme.background);
-    let fade = hex_to_color32(&theme.background_fade);
-    let border = hex_to_color32(&theme.type_hyper_light);
-    let fg = hex_to_color32(&theme.type_main);
-    let subtle = hex_to_color32(&theme.type_subtle);
-    let light = hex_to_color32(&theme.type_light);
-    let accent = hex_to_color32(&theme.accent2_main);
-    let now = Utc::now();
-    let can_reorder = !state.show_slotted && needle.is_empty() && !state.select_mode;
+            let mut badge_row = row().gap(6.0).items_center();
+            if select_mode {
+                badge_row = badge_row.child(
+                    text(if is_checked { "☑" } else { "☐" })
+                        .font(ui_text_style(12.5, false))
+                        .color(if is_checked { accent } else { subtle }),
+                );
+            }
+            if let NoteSpace::Slotted(slot) = note.space {
+                badge_row = badge_row.child(
+                    text(format!("{} {}", slot.get() + 1, slot.planet_name()))
+                        .font(ui_text_style(10.5, true).mono())
+                        .color(accent),
+                );
+            } else if let Some(kind) = header.kind {
+                let k_color = theme.accent_for_keyword(kind);
+                let kw_name = settings.keyword_aliases.primary_for(kind).unwrap_or("note");
+                badge_row = badge_row.child(
+                    el()
+                        .px(5.0)
+                        .py(1.0)
+                        .radius(4.0)
+                        .fill(k_color.alpha(0.16))
+                        .child(
+                            text(kw_name)
+                                .font(ui_text_style(10.0, true).mono())
+                                .color(k_color),
+                        ),
+                );
+            }
 
-    let modal_resp = egui::Area::new(egui::Id::new("search_pane_modal"))
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .order(Order::Foreground)
-        .show(ctx, |ui| {
-            Frame::new()
-                .fill(bg)
-                .stroke(Stroke::new(1.0_f32, border))
-                .corner_radius(CornerRadius::same(12))
-                .inner_margin(Margin::same(14))
-                .shadow(egui::Shadow {
-                    offset: [0, 8],
-                    blur: 24,
-                    spread: 0,
-                    color: Color32::from_black_alpha(64),
-                })
-                .show(ui, |ui| {
-                    ui.set_width(modal_w);
-                    ui.set_max_height(modal_h);
-
-                    // Top controls row
-                    ui.horizontal(|ui| {
-                        let input_id = ui.make_persistent_id("search_pane_query_input");
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut state.query)
-                                .id(input_id)
-                                .hint_text("Search notes...")
-                                .desired_width((modal_w - 220.0).max(120.0)),
-                        );
-                        if state.focus_input {
-                            resp.request_focus();
-                            state.focus_input = false;
+            let mut item_el = col()
+                .key(format!("search-item-{}", note.id.as_str()))
+                .role("button")
+                .label(title.clone())
+                .px(10.0)
+                .py(8.0)
+                .gap(3.0)
+                .radius(8.0)
+                .fill(row_bg)
+                .border(1.0, row_border)
+                .hover(accent.alpha(0.18))
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                    if select_mode {
+                        if !s.search_pane.selected_ids.remove(&id_open) {
+                            s.search_pane.selected_ids.insert(id_open.clone());
                         }
-                        if resp.changed() {
-                            state.selected_idx = 0;
-                        }
-
-                        // Ephemeral / Slotted toggle
-                        let space_label = if state.show_slotted {
-                            "Slotted"
-                        } else {
-                            "Ephemeral"
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new(space_label).size(11.5).color(fg))
-                                    .fill(fade)
-                                    .corner_radius(CornerRadius::same(6)),
-                            )
-                            .on_hover_text("Toggle Ephemeral / Slotted (Ctrl+T)")
-                            .clicked()
-                        {
-                            state.show_slotted = !state.show_slotted;
-                            state.selected_idx = 0;
-                            if state.show_slotted {
-                                state.select_mode = false;
-                                state.selected_ids.clear();
-                            }
-                        }
-
-                        // Select mode toggle (disabled in Slotted)
-                        let select_btn = egui::Button::new(
-                            RichText::new("Select").size(11.5).color(if state.select_mode {
-                                hex_to_color32(&theme.type_reverse)
-                            } else {
-                                fg
-                            }),
-                        )
-                        .fill(if state.select_mode { accent } else { fade })
-                        .corner_radius(CornerRadius::same(6));
-                        if ui
-                            .add_enabled(!state.show_slotted, select_btn)
-                            .on_hover_text("Multi-select ephemeral notes")
-                            .clicked()
-                        {
-                            state.select_mode = !state.select_mode;
-                            if !state.select_mode {
-                                state.selected_ids.clear();
-                            }
-                        }
-
-                        // List / Card view toggle
-                        let view_label = if settings.search_card_view {
-                            "List"
-                        } else {
-                            "Cards"
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new(view_label).size(11.5).color(subtle))
-                                    .fill(fade)
-                                    .corner_radius(CornerRadius::same(6)),
-                            )
-                            .on_hover_text("Switch between list and card grid view")
-                            .clicked()
-                        {
-                            action = SearchPaneAction::ToggleCardView;
-                        }
-                    });
-
-                    // Multi-select bar
-                    if state.select_mode && !state.show_slotted {
-                        ui.add_space(6.0);
-                        Frame::new()
-                            .fill(fade)
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::symmetric(8, 4))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} selected",
-                                            state.selected_ids.len()
-                                        ))
-                                        .size(11.5)
-                                        .color(subtle),
-                                    );
-                                    let has_sel = !state.selected_ids.is_empty();
-                                    if ui
-                                        .add_enabled(
-                                            has_sel,
-                                            egui::Button::new("Promote selected to front").small(),
-                                        )
-                                        .clicked()
-                                    {
-                                        let ordered: Vec<NoteId> = ephemeral
-                                            .iter()
-                                            .filter(|n| state.selected_ids.contains(&n.id))
-                                            .map(|n| n.id.clone())
-                                            .collect();
-                                        state.selected_ids.clear();
-                                        state.select_mode = false;
-                                        action = SearchPaneAction::PromoteSelected(ordered);
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            has_sel,
-                                            egui::Button::new(
-                                                RichText::new("Delete selected").color(accent),
-                                            )
-                                            .small(),
-                                        )
-                                        .clicked()
-                                    {
-                                        let ids: Vec<NoteId> =
-                                            state.selected_ids.iter().cloned().collect();
-                                        state.selected_ids.clear();
-                                        state.select_mode = false;
-                                        action = SearchPaneAction::DeleteSelected(ids);
-                                    }
-                                });
-                            });
+                    } else {
+                        s.search_pane.close();
+                        s.open_note_by_id(&id_open);
+                        s.focus_active_editor(tx);
                     }
-
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-
-                    // Empty search state
-                    if filtered.is_empty() {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(36.0);
-                            if !state.query.trim().is_empty() {
-                                let q = state.query.trim();
-                                ui.label(
-                                    RichText::new(format!("No notes match \"{q}\""))
-                                        .size(13.5)
-                                        .color(subtle),
-                                );
-                                ui.add_space(10.0);
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(format!(
-                                                "Press Enter to create note from '{q}'"
-                                            ))
-                                            .color(hex_to_color32(&theme.type_reverse)),
-                                        )
-                                        .fill(accent)
-                                        .corner_radius(CornerRadius::same(8)),
-                                    )
-                                    .clicked()
-                                {
-                                    let content = q.to_owned();
-                                    state.clear_transient();
-                                    action = SearchPaneAction::CreateFromQuery(content);
-                                    closed = true;
-                                }
-                            } else {
-                                ui.label(RichText::new("No notes found.").color(subtle));
-                            }
-                            ui.add_space(36.0);
-                        });
-                        return;
-                    }
-
-                    let scroll_h = (modal_h - 95.0).max(140.0);
-                    egui::ScrollArea::vertical()
-                        .max_height(scroll_h)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            if settings.search_card_view {
-                                render_card_grid(
-                                    ui,
-                                    &filtered,
-                                    modal_w,
-                                    settings,
-                                    theme,
-                                    state,
-                                    now,
-                                    &mut action,
-                                );
-                            } else {
-                                render_list_rows(
-                                    ui,
-                                    &filtered,
-                                    ephemeral,
-                                    can_reorder,
-                                    settings,
-                                    theme,
-                                    state,
-                                    now,
-                                    &mut action,
-                                );
-                            }
-                        });
-
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(
-                                "Up/Down navigate · Enter open · Shift+Enter promote · Cmd+T swap · Esc close",
-                            )
-                            .size(10.5)
-                            .color(light),
-                        );
-                    });
                 });
-        });
 
-    if matches!(
-        action,
-        SearchPaneAction::OpenNote(_) | SearchPaneAction::CreateFromQuery(_)
-    ) {
-        closed = true;
+            if settings.search_card_view {
+                item_el = item_el.w(166.0).h(94.0);
+            } else {
+                item_el = item_el.w_full();
+            }
+
+            let mut top_line = row()
+                .w_full()
+                .gap(6.0)
+                .items_center()
+                .justify_between()
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .items_center()
+                        .child(badge_row)
+                        .child(
+                            text(title)
+                                .font(ui_text_style(12.5, true).mono())
+                                .color(fg)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .items_center()
+                        .child(
+                            text(rel)
+                                .font(ui_text_style(10.5, false).mono())
+                                .color(light),
+                        ),
+                );
+
+            if !state.show_slotted && !select_mode && !settings.search_card_view {
+                top_line = top_line.child(
+                    el()
+                        .key(format!("search-del-{}", note.id.as_str()))
+                        .role("button")
+                        .label("Delete note")
+                        .px(5.0)
+                        .py(1.0)
+                        .radius(4.0)
+                        .hover(Color::srgba_u8(210, 70, 70, 50))
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                            s.delete_ephemeral_note(&id_del);
+                            s.show_toast("Moved note to The Void", tx.t());
+                        })
+                        .child(text("×").font(ui_text_style(12.0, true)).color(subtle)),
+                );
+            }
+
+            item_el = item_el.child(top_line);
+            if !preview.is_empty() {
+                item_el = item_el.child(
+                    text(preview)
+                        .font(ui_text_style(11.0, false).mono())
+                        .color(subtle)
+                        .truncate(),
+                );
+            }
+
+            results_container = results_container.child(item_el);
+        }
     }
 
-    if !closed
-        && !opened_this_frame
-        && pointer_pressed_outside(ctx, modal_resp.response.rect, None)
-    {
-        state.clear_transient();
-        closed = true;
+    let scroll = col()
+        .key("search-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(results_container);
+
+    modal_children.push(scroll);
+
+    let footer = row()
+        .key("search-footer")
+        .w_full()
+        .justify_between()
+        .items_center()
+        .pt(4.0)
+        .child(
+            text("Up/Down navigate · Enter open · Shift+Enter promote · Cmd+T swap · Esc close")
+                .font(ui_text_style(10.5, false))
+                .color(light)
+                .truncate(),
+        );
+    modal_children.push(footer);
+
+    let mut panel = col()
+        .key("search-pane-modal")
+        .w(540.0)
+        .h(460.0)
+        .max_w_frac(1.0)
+        .max_h_frac(1.0)
+        .padding(14.0)
+        .gap(10.0)
+        .radius(12.0)
+        .fill(bg)
+        .border(1.0, border)
+        .shadow(10.0, 26.0, Color::srgba_u8(0, 0, 0, 100))
+        .on_press(|_: &mut RustNotesApp| {});
+
+    for child in modal_children {
+        panel = panel.child(child);
     }
 
-    (action, closed)
+    Some(
+        el()
+            .key("search-pane-backdrop")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .pt(40.0)
+            .pb(16.0)
+            .px(16.0)
+            .center()
+            .fill(scrim)
+            .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+                s.search_pane.close();
+                s.focus_active_editor(tx);
+            })
+            .child(panel),
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_list_rows(
-    ui: &mut egui::Ui,
-    filtered: &[&Note],
-    ephemeral: &[Note],
-    can_reorder: bool,
-    settings: &Settings,
-    theme: &ThemePalette,
-    state: &mut SearchPaneState,
-    now: DateTime<Utc>,
-    action: &mut SearchPaneAction,
-) {
-    let fade = hex_to_color32(&theme.background_fade);
-    let border = hex_to_color32(&theme.type_hyper_light);
-    let fg = hex_to_color32(&theme.type_main);
-    let subtle = hex_to_color32(&theme.type_subtle);
-    let light = hex_to_color32(&theme.type_light);
-    let accent = hex_to_color32(&theme.accent2_main);
-    let mut reorder_swap: Option<(NoteId, NoteId)> = None;
+pub fn handle_search_pane_key(
+    s: &mut RustNotesApp,
+    ev: &rune::KeyEvent,
+    tx: &mut rune::Tx,
+) -> bool {
+    if ev.is_command('t') {
+        s.search_pane.show_slotted = !s.search_pane.show_slotted;
+        s.search_pane.selected_idx = 0;
+        if s.search_pane.show_slotted {
+            s.search_pane.select_mode = false;
+            s.search_pane.selected_ids.clear();
+        }
+        return true;
+    }
 
-    for (idx, note) in filtered.iter().enumerate() {
-        let is_selected_row = idx == state.selected_idx;
-        let header = parse_header(&note.content, settings);
-        let dot_color = header
-            .kind
-            .map(|k| theme.accent_for_keyword(k))
-            .unwrap_or(light);
-        let (title, preview) = note_title_and_preview(note);
+    let filtered_ids: Vec<NoteId> = s
+        .search_pane
+        .filtered_notes(&s.ephemeral, &s.slotted)
+        .into_iter()
+        .map(|n| n.id.clone())
+        .collect();
 
-        let row_fill = if is_selected_row {
-            hex_to_color32(&theme.accent1_tertiary)
-        } else {
-            fade
-        };
-
-        let frame_resp = Frame::new()
-            .fill(row_fill)
-            .stroke(Stroke::new(
-                1.0_f32,
-                if is_selected_row { accent } else { border },
-            ))
-            .corner_radius(CornerRadius::same(7))
-            .inner_margin(Margin::symmetric(10, 6))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if state.select_mode && !state.show_slotted {
-                        let mut checked = state.selected_ids.contains(&note.id);
-                        if ui.checkbox(&mut checked, "").changed() {
-                            if checked {
-                                state.selected_ids.insert(note.id.clone());
-                            } else {
-                                state.selected_ids.remove(&note.id);
-                            }
-                        }
-                    } else if can_reorder {
-                        let (grip_rect, drag_resp) =
-                            ui.allocate_exact_size(Vec2::new(12.0, 16.0), Sense::drag());
-                        for dy in [-3.5_f32, 0.0, 3.5] {
-                            for dx in [-2.0_f32, 2.0] {
-                                ui.painter().circle_filled(
-                                    egui::Pos2::new(
-                                        grip_rect.center().x + dx,
-                                        grip_rect.center().y + dy,
-                                    ),
-                                    1.1,
-                                    light,
-                                );
-                            }
-                        }
-                        let drag_resp = drag_resp.on_hover_text("Drag to reorder");
-                        if drag_resp.drag_started() {
-                            state.dragging_id = Some(note.id.clone());
-                        }
-                    }
-
-                    // Keyword dot
-                    let (dot_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
-                    ui.painter()
-                        .circle_filled(dot_rect.center(), 3.5, dot_color);
-
-                    if let NoteSpace::Slotted(slot) = note.space {
-                        ui.label(
-                            RichText::new(format!("{}·", slot.planet_name()))
-                                .size(11.0)
-                                .color(subtle),
-                        );
-                    }
-
-                    let body_resp = ui
-                        .vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.label(RichText::new(&title).size(12.5).strong().color(fg));
-                            if !preview.is_empty() {
-                                ui.label(RichText::new(&preview).size(11.0).color(subtle));
-                            }
-                        })
-                        .response
-                        .interact(Sense::click());
-
-                    if body_resp.clicked() {
-                        if state.select_mode {
-                            if !state.selected_ids.remove(&note.id) {
-                                state.selected_ids.insert(note.id.clone());
-                            }
-                        } else {
-                            let id = note.id.clone();
-                            state.clear_transient();
-                            *action = SearchPaneAction::OpenNote(id);
-                        }
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !state.show_slotted {
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new("×").size(12.0).color(accent))
-                                        .frame(false),
-                                )
-                                .on_hover_text("Delete to Void")
-                                .clicked()
-                            {
-                                *action = SearchPaneAction::DeleteNote(note.id.clone());
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new("^").size(12.0).color(subtle))
-                                        .frame(false),
-                                )
-                                .on_hover_text("Promote to front (Shift+Enter)")
-                                .clicked()
-                            {
-                                *action = SearchPaneAction::PromoteNote(note.id.clone());
-                            }
-                        }
-                        ui.label(
-                            RichText::new(format_relative_time(note.updated_at, now))
-                                .size(10.5)
-                                .color(light),
-                        );
-                    });
-                });
-            });
-
-        if can_reorder {
-            if let Some(dragged) = &state.dragging_id {
-                if dragged != &note.id && frame_resp.response.hovered() && ui.input(|i| i.pointer.any_released()) {
-                    reorder_swap = Some((dragged.clone(), note.id.clone()));
+    match ev.key {
+        Key::Escape => {
+            if !s.search_pane.query_edit.text.is_empty() {
+                s.search_pane.query_edit.replace_text("");
+                s.search_pane.selected_idx = 0;
+            } else if s.search_pane.select_mode {
+                s.search_pane.select_mode = false;
+                s.search_pane.selected_ids.clear();
+            } else {
+                s.search_pane.close();
+                s.focus_active_editor(tx);
+            }
+            true
+        }
+        Key::Down => {
+            if !filtered_ids.is_empty() {
+                s.search_pane.selected_idx =
+                    (s.search_pane.selected_idx + 1).min(filtered_ids.len() - 1);
+            }
+            true
+        }
+        Key::Up => {
+            s.search_pane.selected_idx = s.search_pane.selected_idx.saturating_sub(1);
+            true
+        }
+        Key::Enter => {
+            if filtered_ids.is_empty() {
+                let q = s.search_pane.query_edit.text.trim().to_owned();
+                if !q.is_empty() {
+                    s.create_note_from_search(&q, tx);
+                }
+            } else if let Some(target_id) = filtered_ids.get(s.search_pane.selected_idx) {
+                if ev.mods.shift && !s.search_pane.show_slotted {
+                    let _ = s.store.promote_to_front(target_id);
+                    s.reload_notes();
+                    s.show_toast("Promoted note to front", tx.t());
+                } else {
+                    let id = target_id.clone();
+                    s.search_pane.close();
+                    s.open_note_by_id(&id);
+                    s.focus_active_editor(tx);
                 }
             }
+            true
         }
-
-        ui.add_space(4.0);
-    }
-
-    if ui.input(|i| i.pointer.any_released()) {
-        if let Some((from_id, to_id)) = reorder_swap {
-            let mut ids: Vec<NoteId> = ephemeral.iter().map(|n| n.id.clone()).collect();
-            if let (Some(from_i), Some(to_i)) = (
-                ids.iter().position(|id| id == &from_id),
-                ids.iter().position(|id| id == &to_id),
-            ) {
-                let item = ids.remove(from_i);
-                ids.insert(to_i, item);
-                *action = SearchPaneAction::ReorderEphemeral(ids);
-            }
-        }
-        state.dragging_id = None;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_card_grid(
-    ui: &mut egui::Ui,
-    filtered: &[&Note],
-    modal_w: f32,
-    settings: &Settings,
-    theme: &ThemePalette,
-    state: &mut SearchPaneState,
-    now: DateTime<Utc>,
-    action: &mut SearchPaneAction,
-) {
-    let cols = if modal_w >= 480.0 { 3 } else { 2 };
-    let card_w = ((modal_w - 36.0) / cols as f32 - 8.0).max(120.0);
-    let fade = hex_to_color32(&theme.background_fade);
-    let border = hex_to_color32(&theme.type_hyper_light);
-    let fg = hex_to_color32(&theme.type_main);
-    let subtle = hex_to_color32(&theme.type_subtle);
-    let light = hex_to_color32(&theme.type_light);
-    let accent = hex_to_color32(&theme.accent2_main);
-
-    for (row_idx, chunk) in filtered.chunks(cols).enumerate() {
-        ui.horizontal(|ui| {
-            for (col_idx, note) in chunk.iter().enumerate() {
-                let idx = row_idx * cols + col_idx;
-                let is_selected = idx == state.selected_idx;
-                let header = parse_header(&note.content, settings);
-                let strip_color = header
-                    .kind
-                    .map(|k| theme.accent_for_keyword(k))
-                    .unwrap_or(border);
-                let (title, preview) = note_title_and_preview(note);
-
-                Frame::new()
-                    .fill(if is_selected {
-                        hex_to_color32(&theme.accent1_tertiary)
-                    } else {
-                        fade
-                    })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if is_selected { accent } else { border },
-                    ))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(8))
-                    .show(ui, |ui| {
-                        ui.set_width(card_w);
-                        ui.set_min_height(88.0);
-
-                        // Colored top header strip
-                        let (strip_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(card_w - 4.0, 3.0), Sense::hover());
-                        ui.painter()
-                            .rect_filled(strip_rect, CornerRadius::same(2), strip_color);
-                        ui.add_space(4.0);
-
-                        let card_click = ui
-                            .vertical(|ui| {
-                                if state.select_mode && !state.show_slotted {
-                                    let mut checked = state.selected_ids.contains(&note.id);
-                                    if ui.checkbox(&mut checked, "").changed() {
-                                        if checked {
-                                            state.selected_ids.insert(note.id.clone());
-                                        } else {
-                                            state.selected_ids.remove(&note.id);
-                                        }
-                                    }
-                                }
-                                let short_title: String = title.chars().take(24).collect();
-                                ui.label(RichText::new(short_title).size(12.0).strong().color(fg));
-                                if !preview.is_empty() {
-                                    let short_prev: String = preview.chars().take(54).collect();
-                                    ui.label(RichText::new(short_prev).size(10.5).color(subtle));
-                                }
-                            })
-                            .response
-                            .interact(Sense::click());
-
-                        if card_click.clicked() {
-                            if state.select_mode {
-                                if !state.selected_ids.remove(&note.id) {
-                                    state.selected_ids.insert(note.id.clone());
-                                }
-                            } else {
-                                let id = note.id.clone();
-                                state.clear_transient();
-                                *action = SearchPaneAction::OpenNote(id);
-                            }
-                        }
-
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format_relative_time(note.updated_at, now))
-                                    .size(9.5)
-                                    .color(light),
-                            );
-                            if !state.show_slotted {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("×").size(11.0).color(accent),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .clicked()
-                                    {
-                                        *action = SearchPaneAction::DeleteNote(note.id.clone());
-                                    }
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("^").size(11.0).color(subtle),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .clicked()
-                                    {
-                                        *action = SearchPaneAction::PromoteNote(note.id.clone());
-                                    }
-                                });
-                            }
-                        });
-                    });
-            }
-        });
-        ui.add_space(6.0);
+        _ => false,
     }
 }

@@ -1,4 +1,4 @@
-use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
+use rune::{canvas_with, el, Color, El, LineCap, Shape};
 
 use crate::domain::{PaperOpacity, PaperType};
 use crate::ui::theme::ThemePalette;
@@ -32,88 +32,82 @@ pub fn repeating_positions(
     out
 }
 
-/// Paint Japanese/Korean stationery paper ruling or dot grid behind the note canvas.
-pub fn paint_paper_background(
-    painter: &egui::Painter,
-    rect: Rect,
+/// Build a Rune vector canvas painting Japanese/Korean stationery paper ruling or dot grid.
+pub fn paper_canvas(
+    key: &str,
     paper: PaperType,
     opacity: PaperOpacity,
     theme: &ThemePalette,
     line_height: f32,
     scroll_offset_y: f32,
-) {
-    if matches!(paper, PaperType::Blank) || rect.width() <= 0.0 || rect.height() <= 0.0 {
-        return;
+) -> El {
+    if matches!(paper, PaperType::Blank) {
+        return el().key(key).w_full().h_full();
     }
-
     let step = line_height.max(14.0);
-    let color: Color32 = theme.grid_color(opacity);
-    let clipped = painter.with_clip_rect(rect);
+    let color = theme.grid_color(opacity);
+    canvas_with(move |[w, h], _scale| build_paper_shape(w, h, paper, step, scroll_offset_y, color))
+        .key(key)
+        .w_full()
+        .h_full()
+}
 
+fn build_paper_shape(
+    w: f32,
+    h: f32,
+    paper: PaperType,
+    step: f32,
+    scroll_offset_y: f32,
+    color: Color,
+) -> Shape {
+    if w <= 0.0 || h <= 0.0 {
+        return Shape::new();
+    }
+    let mut shape = Shape::new();
     match paper {
         PaperType::Blank => {}
         PaperType::Lines => {
-            let stroke = Stroke::new(1.0_f32, color);
-            for y in repeating_positions(rect.top(), rect.bottom(), step, scroll_offset_y) {
-                let snapped_y = y.round() + 0.5;
-                clipped.line_segment(
-                    [Pos2::new(rect.left(), snapped_y), Pos2::new(rect.right(), snapped_y)],
-                    stroke,
-                );
+            for y in repeating_positions(0.0, h, step, scroll_offset_y) {
+                let sy = y.round() + 0.5;
+                shape = shape.line([0.0, sy], [w, sy], 1.0, LineCap::Butt, color);
             }
         }
         PaperType::Dots => {
-            let ys = repeating_positions(rect.top(), rect.bottom(), step, scroll_offset_y);
-            let xs = repeating_positions(rect.left(), rect.right(), step, 0.0);
-            let radius = 1.25;
+            let ys = repeating_positions(0.0, h, step, scroll_offset_y);
+            let xs = repeating_positions(0.0, w, step, 0.0);
+            let r = 1.25;
             for &y in &ys {
                 for &x in &xs {
-                    clipped.circle_filled(Pos2::new(x, y), radius, color);
+                    shape = shape.rounded_rect([x - r, y - r, r * 2.0, r * 2.0], r, color);
                 }
             }
         }
         PaperType::SmallGrid => {
-            paint_square_grid(&clipped, rect, step * 0.75, scroll_offset_y, color);
+            shape = build_square_grid(w, h, step * 0.75, scroll_offset_y, color);
         }
         PaperType::LargeGrid => {
-            paint_square_grid(&clipped, rect, step * 1.5, scroll_offset_y, color);
+            shape = build_square_grid(w, h, step * 1.5, scroll_offset_y, color);
         }
     }
+    shape
 }
 
-fn paint_square_grid(
-    painter: &egui::Painter,
-    rect: Rect,
-    spacing: f32,
-    scroll_offset_y: f32,
-    color: Color32,
-) {
-    let stroke = Stroke::new(1.0_f32, color);
-    for y in repeating_positions(rect.top(), rect.bottom(), spacing, scroll_offset_y) {
-        let snapped_y = y.round() + 0.5;
-        painter.line_segment(
-            [Pos2::new(rect.left(), snapped_y), Pos2::new(rect.right(), snapped_y)],
-            stroke,
-        );
+fn build_square_grid(w: f32, h: f32, spacing: f32, scroll_offset_y: f32, color: Color) -> Shape {
+    let mut shape = Shape::new();
+    for y in repeating_positions(0.0, h, spacing, scroll_offset_y) {
+        let sy = y.round() + 0.5;
+        shape = shape.line([0.0, sy], [w, sy], 1.0, LineCap::Butt, color);
     }
-    for x in repeating_positions(rect.left(), rect.right(), spacing, 0.0) {
-        let snapped_x = x.round() + 0.5;
-        painter.line_segment(
-            [Pos2::new(snapped_x, rect.top()), Pos2::new(snapped_x, rect.bottom())],
-            stroke,
-        );
+    for x in repeating_positions(0.0, w, spacing, 0.0) {
+        let sx = x.round() + 0.5;
+        shape = shape.line([sx, 0.0], [sx, h], 1.0, LineCap::Butt, color);
     }
+    shape
 }
 
 /// Helper to compute consistent stationery line spacing from font size.
 pub fn paper_line_height(font_px: f32) -> f32 {
     (font_px * 1.48).max(16.0)
-}
-
-/// Draw a subtle hairline divider matching the theme.
-pub fn paint_hairline(painter: &egui::Painter, from: Pos2, to: Pos2, color: Color32) {
-    let _ = Vec2::ZERO;
-    painter.line_segment([from, to], Stroke::new(1.0_f32, color));
 }
 
 #[cfg(test)]

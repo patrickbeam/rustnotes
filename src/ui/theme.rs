@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use eframe::egui::Color32;
+use rune::Color;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{ColorMode, KeywordKind, PaperOpacity, Settings};
@@ -38,22 +38,22 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
-    pub fn accent_for_keyword(&self, kind: KeywordKind) -> Color32 {
+    pub fn accent_for_keyword(&self, kind: KeywordKind) -> Color {
         match kind {
-            KeywordKind::List => hex_to_color32(&self.accent1_main),
-            KeywordKind::Math => hex_to_color32(&self.accent2_main),
-            KeywordKind::Sum => hex_to_color32(&self.accent3_main),
-            KeywordKind::Average => hex_to_color32(&self.accent4_main),
-            KeywordKind::Count => hex_to_color32(&self.accent5_main),
-            KeywordKind::Code => hex_to_color32(&self.accent1_secondary),
+            KeywordKind::List => hex_to_color(&self.accent1_main),
+            KeywordKind::Math => hex_to_color(&self.accent2_main),
+            KeywordKind::Sum => hex_to_color(&self.accent3_main),
+            KeywordKind::Average => hex_to_color(&self.accent4_main),
+            KeywordKind::Count => hex_to_color(&self.accent5_main),
+            KeywordKind::Code => hex_to_color(&self.accent1_secondary),
         }
     }
 
-    pub fn grid_color(&self, opacity: PaperOpacity) -> Color32 {
+    pub fn grid_color(&self, opacity: PaperOpacity) -> Color {
         match opacity {
-            PaperOpacity::Subtle => hex_to_color32(&self.grid_superlight),
-            PaperOpacity::Clear => hex_to_color32(&self.grid_clear),
-            PaperOpacity::Bold => hex_to_color32(&self.grid_bold),
+            PaperOpacity::Subtle => hex_to_color(&self.grid_superlight),
+            PaperOpacity::Clear => hex_to_color(&self.grid_clear),
+            PaperOpacity::Bold => hex_to_color(&self.grid_bold),
         }
     }
 }
@@ -107,14 +107,14 @@ fn parse_hex_nibble(s: &str) -> Option<u8> {
     u8::from_str_radix(s, 16).ok()
 }
 
-pub fn hex_to_color32(hex: &str) -> Color32 {
+pub fn hex_to_color(hex: &str) -> Color {
     let [r, g, b, a] = parse_hex_rgba(hex);
-    Color32::from_rgba_unmultiplied(r, g, b, a)
+    Color::srgba_u8(r, g, b, a)
 }
 
-pub fn hex_to_color32_alpha(hex: &str, alpha: u8) -> Color32 {
+pub fn hex_to_color_alpha(hex: &str, alpha: u8) -> Color {
     let [r, g, b, _] = parse_hex_rgba(hex);
-    Color32::from_rgba_unmultiplied(r, g, b, alpha)
+    Color::srgba_u8(r, g, b, alpha)
 }
 
 pub fn builtin_themes() -> Vec<ThemePalette> {
@@ -612,11 +612,11 @@ mod tests {
         assert_eq!(parse_hex_rgba("#F80C"), [0xFF, 0x88, 0x00, 0xCC]);
         assert_eq!(parse_hex_rgba("invalid"), [0, 0, 0, 255]);
 
-        let c = hex_to_color32("#FABD2F");
-        assert_eq!(c, Color32::from_rgba_unmultiplied(0xFA, 0xBD, 0x2F, 0xFF));
+        let c = hex_to_color("#FABD2F");
+        assert_eq!(c, Color::srgba_u8(0xFA, 0xBD, 0x2F, 0xFF));
 
-        let ca = hex_to_color32_alpha("#FABD2F", 128);
-        assert_eq!(ca, Color32::from_rgba_unmultiplied(0xFA, 0xBD, 0x2F, 128));
+        let ca = hex_to_color_alpha("#FABD2F", 128);
+        assert_eq!(ca, Color::srgba_u8(0xFA, 0xBD, 0x2F, 128));
     }
 
     #[test]
@@ -677,9 +677,9 @@ mod tests {
         assert!(parsed.is_dark_theme);
         assert_eq!(parsed.background, "#282828");
         assert_eq!(parsed.type_hyper_light, "#3c3836");
-        assert_eq!(parsed.accent_for_keyword(KeywordKind::List), hex_to_color32("#fabd2f"));
-        assert_eq!(parsed.accent_for_keyword(KeywordKind::Math), hex_to_color32("#83a598"));
-        assert_eq!(parsed.grid_color(PaperOpacity::Clear), hex_to_color32("#ebdbb226"));
+        assert_eq!(parsed.accent_for_keyword(KeywordKind::List), hex_to_color("#fabd2f"));
+        assert_eq!(parsed.accent_for_keyword(KeywordKind::Math), hex_to_color("#83a598"));
+        assert_eq!(parsed.grid_color(PaperOpacity::Clear), hex_to_color("#ebdbb226"));
     }
 
     #[test]
