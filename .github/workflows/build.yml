@@ -81,6 +81,78 @@ jobs:
           chmod +x dist/rustnotes-${{ matrix.name }}/rustnotes
           tar -C dist -czf dist/rustnotes-${{ matrix.name }}.tar.gz rustnotes-${{ matrix.name }}
 
+      - name: Configure macOS Developer ID signing and notarization
+        if: runner.os == 'macOS'
+        env:
+          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          if [[ -z "${APPLE_DEVELOPER_ID_P12_BASE64}" || -z "${APPLE_DEVELOPER_ID_P12_PASSWORD}" ]]; then
+            echo "Developer ID signing secrets not configured; falling back to ad-hoc signing."
+            exit 0
+          fi
+
+          KEYCHAIN_PATH="${RUNNER_TEMP}/build.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          P12_PATH="${RUNNER_TEMP}/developer_id.p12"
+          G2_CA_PATH="${RUNNER_TEMP}/DeveloperIDG2CA.cer"
+
+          security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+
+          EXISTING_KEYCHAINS=()
+          while IFS= read -r kc; do
+            kc="${kc#"${kc%%[![:space:]]*}"}"
+            kc="${kc//\"/}"
+            [[ -n "${kc}" ]] && EXISTING_KEYCHAINS+=("${kc}")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "${KEYCHAIN_PATH}" "${EXISTING_KEYCHAINS[@]}"
+          security default-keychain -d user -s "${KEYCHAIN_PATH}"
+
+          curl -fsSL "https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer" -o "${G2_CA_PATH}"
+          security import "${G2_CA_PATH}" -k "${KEYCHAIN_PATH}" -A || true
+          rm -f "${G2_CA_PATH}"
+
+          printf '%s' "${APPLE_DEVELOPER_ID_P12_BASE64}" | base64 --decode > "${P12_PATH}"
+          chmod 600 "${P12_PATH}"
+          security import "${P12_PATH}" \
+            -P "${APPLE_DEVELOPER_ID_P12_PASSWORD}" \
+            -A \
+            -t cert \
+            -f pkcs12 \
+            -k "${KEYCHAIN_PATH}"
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -k "${KEYCHAIN_PASS}" \
+            "${KEYCHAIN_PATH}" >/dev/null
+          rm -f "${P12_PATH}"
+
+          SIGN_ID="$(security find-identity -v -p codesigning "${KEYCHAIN_PATH}" | grep 'Developer ID Application:' | head -n 1 | awk '{print $2}')"
+          if [[ -z "${SIGN_ID}" ]]; then
+            echo "error: Developer ID Application identity not found after .p12 import" >&2
+            exit 1
+          fi
+          echo "CODESIGN_IDENTITY=${SIGN_ID}" >> "${GITHUB_ENV}"
+          echo "CI_KEYCHAIN_PATH=${KEYCHAIN_PATH}" >> "${GITHUB_ENV}"
+
+          if [[ -n "${APPLE_NOTARY_KEY_P8_BASE64}" && -n "${APPLE_NOTARY_KEY_ID}" && -n "${APPLE_NOTARY_ISSUER_ID}" ]]; then
+            P8_PATH="${RUNNER_TEMP}/AuthKey_${APPLE_NOTARY_KEY_ID}.p8"
+            printf '%s' "${APPLE_NOTARY_KEY_P8_BASE64}" | base64 --decode > "${P8_PATH}"
+            chmod 600 "${P8_PATH}"
+            xcrun notarytool store-credentials "ci-notary" \
+              --key "${P8_PATH}" \
+              --key-id "${APPLE_NOTARY_KEY_ID}" \
+              --issuer "${APPLE_NOTARY_ISSUER_ID}" \
+              --keychain "${KEYCHAIN_PATH}" \
+              --validate
+            rm -f "${P8_PATH}"
+            echo "NOTARY_PROFILE=ci-notary" >> "${GITHUB_ENV}"
+          fi
+
       - name: Package macOS artifact, .app bundle, and .dmg
         if: runner.os == 'macOS'
         run: |
@@ -139,13 +211,46 @@ jobs:
           </dict>
           </plist>
           PLIST
-          codesign --force --deep --sign - "${APP}"
+          xattr -cr "${APP}"
+          if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
+            codesign --force --options runtime --timestamp --sign "${CODESIGN_IDENTITY}" "${STAGE}/rustnotes"
+            codesign --force --deep --options runtime --timestamp --sign "${CODESIGN_IDENTITY}" "${APP}"
+          else
+            codesign --force --deep --sign - "${APP}"
+          fi
+          codesign --verify --deep --strict --verbose=2 "${APP}"
+
+          if [[ -n "${NOTARY_PROFILE:-}" ]]; then
+            NOTARY_ZIP="dist/RustNotes-${VERSION}-notarize.zip"
+            ditto -c -k --keepParent "${APP}" "${NOTARY_ZIP}"
+            xcrun notarytool submit "${NOTARY_ZIP}" --keychain-profile "${NOTARY_PROFILE}" --wait
+            xcrun stapler staple "${APP}"
+            rm -f "${NOTARY_ZIP}"
+            spctl --assess --type execute --verbose=4 "${APP}"
+          fi
+
           tar -C dist -czf dist/rustnotes-${{ matrix.name }}.tar.gz rustnotes-${{ matrix.name }}
-          ./scripts/create-dmg.sh \
-            --app "${APP}" \
-            --output "dist/RustNotes-${{ matrix.name }}.dmg" \
-            --no-sign \
+
+          DMG_ARGS=(
+            --app "${APP}"
+            --output "dist/RustNotes-${{ matrix.name }}.dmg"
             --no-finder-style
+          )
+          if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
+            DMG_ARGS+=(--identity "${CODESIGN_IDENTITY}")
+          else
+            DMG_ARGS+=(--no-sign)
+          fi
+          if [[ -n "${NOTARY_PROFILE:-}" ]]; then
+            DMG_ARGS+=(--notarize "${NOTARY_PROFILE}")
+          fi
+          ./scripts/create-dmg.sh "${DMG_ARGS[@]}"
+
+      - name: Clean up temporary macOS keychain
+        if: always() && runner.os == 'macOS' && env.CI_KEYCHAIN_PATH != ''
+        run: |
+          security delete-keychain "${CI_KEYCHAIN_PATH}" || true
+          rm -f "${RUNNER_TEMP}/developer_id.p12" "${RUNNER_TEMP}/AuthKey_"*.p8 "${RUNNER_TEMP}/DeveloperIDG2CA.cer"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
