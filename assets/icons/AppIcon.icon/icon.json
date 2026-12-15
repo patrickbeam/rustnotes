@@ -1,8 +1,8 @@
 {
   "fill" : {
     "linear-gradient" : [
-      "srgb:0.20000,0.18400,0.17200,1.00000",
-      "srgb:0.11400,0.10600,0.10000,1.00000"
+      "srgb:0.09500,0.08200,0.10800,1.00000",
+      "srgb:0.04800,0.04800,0.06200,1.00000"
     ]
   },
   "fill-specializations" : [
@@ -10,8 +10,8 @@
       "appearance" : "dark",
       "value" : {
         "linear-gradient" : [
-          "srgb:0.12500,0.11600,0.11000,1.00000",
-          "srgb:0.06200,0.05800,0.05500,1.00000"
+          "srgb:0.07500,0.06500,0.08800,1.00000",
+          "srgb:0.03500,0.03500,0.04800,1.00000"
         ]
       }
     }
@@ -20,72 +20,34 @@
     {
       "layers" : [
         {
-          "glass" : true,
-          "image-name" : "stylus.svg",
-          "name" : "Stylus"
-        }
-      ],
-      "name" : "Stylus",
-      "shadow" : {
-        "kind" : "neutral",
-        "opacity" : 0.48
-      },
-      "specular" : true
-    },
-    {
-      "layers" : [
-        {
-          "glass" : true,
-          "image-name" : "copper-bar.svg",
-          "name" : "Copper Header"
-        }
-      ],
-      "name" : "Header",
-      "shadow" : {
-        "kind" : "neutral",
-        "opacity" : 0.28
-      },
-      "specular" : true,
-      "translucency" : {
-        "enabled" : true,
-        "value" : 0.14
-      }
-    },
-    {
-      "layers" : [
-        {
-          "image-name" : "ink-content.svg",
-          "name" : "Ink Content"
+          "image-name" : "note-bars.svg",
+          "name" : "Scratchpad Bars"
         },
         {
-          "image-name" : "paper-sheet.svg",
-          "name" : "Paper Sheet"
+          "image-name" : "note-outline.svg",
+          "name" : "Folded Note Glyph"
         }
       ],
-      "name" : "Main Pad",
+      "name" : "Neon Glyph",
       "shadow" : {
         "kind" : "neutral",
-        "opacity" : 0.52
+        "opacity" : 0.25
       },
-      "specular" : true
+      "specular" : false
     },
     {
       "layers" : [
         {
-          "image-name" : "back-pages.svg",
-          "name" : "Ephemeral Stack"
+          "image-name" : "ambient-glow.png",
+          "name" : "Ambient Glow"
         }
       ],
-      "name" : "Back Stack",
+      "name" : "Backlight",
       "shadow" : {
-        "kind" : "neutral",
-        "opacity" : 0.44
+        "kind" : "none",
+        "opacity" : 0.0
       },
-      "specular" : true,
-      "translucency" : {
-        "enabled" : true,
-        "value" : 0.20
-      }
+      "specular" : false
     }
   ],
   "supported-platforms" : {

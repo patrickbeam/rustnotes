@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="neonGrad" gradientUnits="userSpaceOnUse" x1="465" y1="155" x2="545" y2="870">
+      <stop offset="0%" stop-color="#FFE24D"/>
+      <stop offset="22%" stop-color="#FF9626"/>
+      <stop offset="42%" stop-color="#FF5B36"/>
+      <stop offset="61%" stop-color="#E63E8A"/>
+      <stop offset="79%" stop-color="#8B6CF2"/>
+      <stop offset="94%" stop-color="#35CAFF"/>
+      <stop offset="100%" stop-color="#4BE3FF"/>
+    </linearGradient>
+  </defs>
+  <g fill="none" stroke="url(#neonGrad)" stroke-width="54" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 340 188 L 564 188 L 776 400 L 776 744 A 92 92 0 0 1 684 836 L 340 836 A 92 92 0 0 1 248 744 L 248 280 A 92 92 0 0 1 340 188 Z"/>
+    <path d="M 564 188 L 564 348 A 52 52 0 0 0 616 400 L 776 400"/>
+  </g>
+</svg>
