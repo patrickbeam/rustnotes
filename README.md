@@ -60,6 +60,21 @@ Use `Cmd` on macOS and `Ctrl` on Linux/Windows.
 | `Cmd/Ctrl++` / `Cmd/Ctrl+-` | Increase / decrease text size |
 | `Cmd/Ctrl+S` / `Cmd/Ctrl+,` / `Cmd/Ctrl+W` | Quick export / Settings / Close window |
 
+## macOS Packaging & DMG
+
+Build, sign, and package `dist/RustNotes.app` alongside a drag-to-Applications `.dmg` (`dist/RustNotes-<version>-<arch>.dmg`):
+
+```bash
+./scripts/package-macos.sh --dmg
+```
+
+Common options:
+
+- `./scripts/package-macos.sh --dmg --skip-build` reuses an existing `target/release/rustnotes` binary.
+- `./scripts/package-macos.sh --dmg --ad-hoc` signs `.app` ad-hoc and skips `.dmg` signing when no Apple certificate is installed.
+- `./scripts/package-macos.sh --dmg --identity "Developer ID Application: ..." --notarize <profile>` signs, notarizes, and staples both `.app` and `.dmg` for Gatekeeper distribution.
+- `./scripts/create-dmg.sh --app dist/RustNotes.app --output dist/RustNotes.dmg` builds a `.dmg` directly from an already-packaged `.app` bundle.
+
 ## Hyprland Global Hotkey
 
 Add this line to `~/.config/hypr/bindings.conf` (or your Hyprland config) to toggle the window with `Alt+A`:

@@ -13,6 +13,9 @@ APP_BUNDLE="${DIST_DIR}/${APP_NAME}.app"
 INSTALL_DEST="/Applications/${APP_NAME}.app"
 
 DO_INSTALL=false
+DO_DMG=false
+DMG_OUT=""
+NO_FINDER_STYLE=false
 SKIP_BUILD=false
 AD_HOC=false
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
@@ -22,9 +25,12 @@ usage() {
   cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
 
-Build, package, sign, and optionally install ${APP_NAME}.app for macOS.
+Build, package, sign, and optionally create a .dmg or install ${APP_NAME}.app for macOS.
 
 Options:
+  --dmg                     Create a distributable .dmg disk image in dist/
+  --dmg-out <PATH>          Output path for the .dmg (implies --dmg)
+  --no-finder-style         Skip Finder AppleScript DMG styling (auto-skipped in CI)
   --install                 Install signed ${APP_NAME}.app into /Applications
   --skip-build              Skip 'cargo build --release' and use existing release binary
   --identity <ID>           Signing identity (SHA-1 hash or certificate common name)
@@ -42,6 +48,19 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --dmg)
+      DO_DMG=true
+      shift
+      ;;
+    --dmg-out)
+      DO_DMG=true
+      DMG_OUT="${2:?--dmg-out requires a path}"
+      shift 2
+      ;;
+    --no-finder-style)
+      NO_FINDER_STYLE=true
+      shift
+      ;;
     --install)
       DO_INSTALL=true
       shift
@@ -227,6 +246,25 @@ if [[ -n "${NOTARY_PROFILE}" ]]; then
   spctl --assess --type execute --verbose=4 "${APP_BUNDLE}"
 fi
 
+if [[ "${DO_DMG}" == "true" ]]; then
+  DMG_ARGS=(--app "${APP_BUNDLE}")
+  if [[ -n "${DMG_OUT}" ]]; then
+    DMG_ARGS+=(--output "${DMG_OUT}")
+  fi
+  if [[ "${SIGN_ID}" == "-" ]]; then
+    DMG_ARGS+=(--no-sign)
+  else
+    DMG_ARGS+=(--identity "${SIGN_ID}")
+  fi
+  if [[ -n "${NOTARY_PROFILE}" ]]; then
+    DMG_ARGS+=(--notarize "${NOTARY_PROFILE}")
+  fi
+  if [[ "${NO_FINDER_STYLE}" == "true" ]]; then
+    DMG_ARGS+=(--no-finder-style)
+  fi
+  "${ROOT_DIR}/scripts/create-dmg.sh" "${DMG_ARGS[@]}"
+fi
+
 if [[ "${DO_INSTALL}" == "true" ]]; then
   echo "==> Installing to ${INSTALL_DEST}..."
   rm -rf "${INSTALL_DEST}"
@@ -241,6 +279,6 @@ if [[ "${DO_INSTALL}" == "true" ]]; then
   echo "==> Verifying installed bundle..."
   codesign --verify --deep --strict --verbose=2 "${INSTALL_DEST}"
   echo "Installed ${INSTALL_DEST}"
-else
-  echo "Packaged ${APP_BUNDLE} (re-run with --install to copy to /Applications)"
+elif [[ "${DO_DMG}" == "false" ]]; then
+  echo "Packaged ${APP_BUNDLE} (re-run with --dmg to create a DMG or --install to copy to /Applications)"
 fi

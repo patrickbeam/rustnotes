@@ -81,9 +81,10 @@ jobs:
           chmod +x dist/rustnotes-${{ matrix.name }}/rustnotes
           tar -C dist -czf dist/rustnotes-${{ matrix.name }}.tar.gz rustnotes-${{ matrix.name }}
 
-      - name: Package macOS artifact and .app bundle
+      - name: Package macOS artifact, .app bundle, and .dmg
         if: runner.os == 'macOS'
         run: |
+          VERSION="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)"
           STAGE="dist/rustnotes-${{ matrix.name }}"
           APP="${STAGE}/RustNotes.app"
           mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
@@ -93,7 +94,7 @@ jobs:
           cp assets/icons/AppIcon.icns "${APP}/Contents/Resources/AppIcon.icns"
           cp README.md "${STAGE}/README.md"
           chmod +x "${STAGE}/rustnotes" "${APP}/Contents/MacOS/rustnotes"
-          cat > "${APP}/Contents/Info.plist" <<'PLIST'
+          cat > "${APP}/Contents/Info.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -105,9 +106,9 @@ jobs:
             <key>CFBundleIdentifier</key>
             <string>io.rustnotes.app</string>
             <key>CFBundleVersion</key>
-            <string>0.1.0</string>
+            <string>${VERSION}</string>
             <key>CFBundleShortVersionString</key>
-            <string>0.1.0</string>
+            <string>${VERSION}</string>
             <key>CFBundleExecutable</key>
             <string>rustnotes</string>
             <key>CFBundlePackageType</key>
@@ -138,13 +139,27 @@ jobs:
           </dict>
           </plist>
           PLIST
+          codesign --force --deep --sign - "${APP}"
           tar -C dist -czf dist/rustnotes-${{ matrix.name }}.tar.gz rustnotes-${{ matrix.name }}
+          ./scripts/create-dmg.sh \
+            --app "${APP}" \
+            --output "dist/RustNotes-${{ matrix.name }}.dmg" \
+            --no-sign \
+            --no-finder-style
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: rustnotes-${{ matrix.name }}
           path: dist/rustnotes-${{ matrix.name }}.tar.gz
+          if-no-files-found: error
+
+      - name: Upload macOS DMG artifact
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustnotes-${{ matrix.name }}-dmg
+          path: dist/RustNotes-${{ matrix.name }}.dmg
           if-no-files-found: error
 
   release:
@@ -166,12 +181,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          shopt -s nullglob
+          ASSETS=(artifacts/*.tar.gz artifacts/*.dmg)
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
             if gh release view "${TAG}" >/dev/null 2>&1; then
-              gh release upload "${TAG}" artifacts/*.tar.gz --clobber
+              gh release upload "${TAG}" "${ASSETS[@]}" --clobber
             else
-              gh release create "${TAG}" artifacts/*.tar.gz \
+              gh release create "${TAG}" "${ASSETS[@]}" \
                 --title "RustNotes ${TAG}" \
                 --generate-notes
             fi
@@ -179,15 +196,16 @@ jobs:
             BODY=$(cat <<EOF
           Automated build from \`${GITHUB_REF_NAME}\` (\`${GITHUB_SHA}\`).
 
+          - **macOS Installer (Apple Silicon):** \`RustNotes-macos-arm64.dmg\`
+          - **macOS Archive (Apple Silicon):** \`rustnotes-macos-arm64.tar.gz\` (includes \`RustNotes.app\` and \`rustnotes\` binary)
           - **Linux (x86_64):** \`rustnotes-linux-x86_64.tar.gz\`
-          - **macOS (Apple Silicon):** \`rustnotes-macos-arm64.tar.gz\` (includes \`RustNotes.app\` and \`rustnotes\` binary)
           EOF
           )
             if gh release view latest >/dev/null 2>&1; then
-              gh release upload latest artifacts/*.tar.gz --clobber
+              gh release upload latest "${ASSETS[@]}" --clobber
               gh release edit latest --title "RustNotes (latest)" --notes "${BODY}" --latest
             else
-              gh release create latest artifacts/*.tar.gz \
+              gh release create latest "${ASSETS[@]}" \
                 --target "${GITHUB_SHA}" \
                 --title "RustNotes (latest)" \
                 --notes "${BODY}" \
