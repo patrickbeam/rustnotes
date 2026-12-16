@@ -29,8 +29,8 @@ Command-line flags:
 - **Keywords on line 0.** Type `list`, `math`, `sum`, `avg`, `count`, or `code` (with optional `: Title` or `code: rs`), or press `/` on an empty first line to pick one by number. Aliases are customizable in Settings.
 - **Inline math and conversions.** Supports arithmetic precedence, powers, colloquial percentages (`100 + 15% =`, `50% of 200 =`), factorials, roots, logs, US and European decimals, reactive multi-word variables with autocomplete, `ans`, subtotal-safe `total =`, 66 built-in fiat and crypto currencies with custom rates, and distance, area, volume, mass, and temperature conversions. Click any right-margin answer to copy it.
 - **Sum, average, and count.** `sum` evaluates trailing `=` lines first and totals all non-comment numbers. `avg` averages numbers across the note. `count` reports items, lines, words, characters, Flesch Reading Ease, and Grade Level.
-- **Checklists, bullets, and numbers.** Works with the `list` keyword (including `/x` check trigger and Stay/MoveToBottom/Delete checked actions) and inline in any note (`[] `, `[x] `, `- `, `1. `), rendering `- ` bullets as round dots (`•`) with hanging indents, with `Tab`/`Shift+Tab` nesting (`1.` to `a.` to `i.`) and automatic renumbering.
-- **Simple Markdown and formatting shortcuts.** `#` through `###` headings, `**bold**`, `*italic*`, `~~strikethrough~~`, `__underline__`, `` `code` ``, and `//` comments. Move lines or fenced code blocks as a unit with `Alt+Up` and `Alt+Down`.
+- **Checklists, bullets, and numbers.** Works with the `list` keyword (including `/x` check trigger and Stay/MoveToBottom/Delete checked actions) and inline in any note (`[] `, `[x] `, `- `, `* `, `+ `, `1. `), rendering `- `, `* `, and `+ ` bullets as round dots (`•`) with hanging indents, with `Tab`/`Shift+Tab` nesting (`1.` to `a.` to `i.`) and automatic renumbering.
+- **Simple Markdown and formatting shortcuts.** `#` through `######` headings, `>` blockquotes, `---` horizontal rules, `[label](url)` links, `**bold**`, `*italic*`, `~~strikethrough~~`, `__underline__`, `` `code` ``, `//` comments, fenced code blocks with multiline syntax highlighting, and cursor-aware live preview that conceals markdown syntax away from the caret. Move lines, selections, or fenced code blocks as a unit with `Alt+Up` and `Alt+Down`.
 - **Links and smart clipboard.** Detects URLs outside code blocks, renders clickable link highlights, strips formatting and list markers on `Cmd/Ctrl+V` (`Cmd/Ctrl+Shift+V` pastes raw), and omits keywords on `Cmd/Ctrl+C` while preserving titles.
 - **Search, Find and Replace, and The Void.** `Cmd/Ctrl+F` opens search with list and card-grid views, drag-to-reorder, multi-select, and Ephemeral/Slotted filtering. `Cmd/Ctrl+Shift+F` opens Find and Replace (`Contains`, `Word`, `Starts`, `Ends`, `Regex`, and `Aa` case sensitivity). Deleting sends notes to The Void for recovery.
 - **Timers and AutoPaste.** Type `timer`, `timer 3.5`, `timer 3:30`, `timer 9AM`, `timer 5: Errands: bank`, `timer 5 1`, or `timer pomo` on any line and press Enter. Type `paste` or `paste(, )` and press Enter to collect clipboard text automatically.
@@ -52,6 +52,7 @@ Use `Cmd` on macOS and `Ctrl` on Linux/Windows.
 | `Cmd/Ctrl+1`..`Cmd/Ctrl+9` | Jump to slotted note (when slot shortcuts enabled) |
 | `Cmd/Ctrl+F` / `Cmd/Ctrl+Shift+F` | Search notes / Find and Replace |
 | `Cmd/Ctrl+B` / `Cmd/Ctrl+I` / `Cmd/Ctrl+U` / `Cmd/Ctrl+Shift+X` | Bold / Italic / Underline / Strikethrough |
+| `Cmd/Ctrl+E` / `Cmd/Ctrl+K` | Inline code / Insert markdown link |
 | `Cmd/Ctrl+Shift+H` / `Cmd/Ctrl+/` | Cycle heading / toggle comment |
 | `Alt+Up` / `Alt+Down` | Move line or code block up / down |
 | `Cmd/Ctrl+Shift+K` / `Cmd/Ctrl+Shift+M` | Toggle checkbox / cycle list marker |
