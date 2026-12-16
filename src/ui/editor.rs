@@ -1,9 +1,12 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
 use rune::{
-    col, el, row, text, text_input, Block, ClipboardContent, Color, Cursor, El, InputPress, Key,
-    KeyEvent, LineFill, RichStyle, ScrollSpec, Span, TextEdit, TextHighlight, Tx, MAX_LIST_LEVEL,
+    col, el, row, text, text_input, Block, ClipboardContent, CodeBlockStyle, Color, Cursor, El,
+    InputPress, Key, KeyEvent, LineFill, RichStyle, ScrollSpec, Span, TextEdit, TextHighlight, Tx,
+    MAX_LIST_LEVEL,
 };
 
 use crate::domain::{KeywordKind, NoteId, PaperType, Settings};
@@ -13,15 +16,16 @@ use crate::engine::aggregate::{
 use crate::engine::autopaste::parse_autopaste_command;
 use crate::engine::checklist::{
     apply_check_trigger_if_typed, cycle_list_marker, handle_enter_in_list, indent_line,
-    outdent_line, parse_list_lines, toggle_check_line, LineMarkerKind, ParsedListLine,
+    indent_lines, outdent_line, outdent_lines, parse_list_lines, toggle_check_lines,
+    LineMarkerKind, ParsedListLine,
 };
 use crate::engine::clipboard::{cut_current_line, prepare_copy, transform_paste};
-use crate::engine::code::{tokenize_line, TokenKind};
+use crate::engine::code::{tokenize_lines, CodeToken, TokenKind};
 use crate::engine::keyword::{apply_slash_keyword, parse_header, slash_command_items, NoteHeader};
-use crate::engine::links::{detect_links, link_at_offset, DetectedLink};
+use crate::engine::links::{detect_links_from_doc, link_at_offset, DetectedLink};
 use crate::engine::markdown::{
-    classify_line, cycle_heading_level, move_lines, parse_inline_markdown, toggle_comment_lines,
-    toggle_wrap_markdown, LineKind,
+    cycle_heading_lines, insert_markdown_link, move_lines, parse_document, parse_inline_slice,
+    toggle_comment_lines, toggle_wrap_markdown, ConcealGroup, LineKind, ParsedDocument, StyledSpan,
 };
 use crate::engine::math::{
     autocomplete_variables, evaluate_math_note_with_start, MathContext, MathEvaluation,
@@ -57,11 +61,72 @@ pub enum PaneSummaryInfo {
 }
 
 #[derive(Clone, Debug)]
+pub struct CachedNoteParse {
+    pub note_id: NoteId,
+    pub text_len: usize,
+    pub text_hash: u64,
+    pub settings_fingerprint: u64,
+    pub header: NoteHeader,
+    pub doc: ParsedDocument,
+    pub list_lines: Vec<ParsedListLine>,
+    pub links: Vec<DetectedLink>,
+}
+
+fn hash_text(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn settings_parse_fingerprint(settings: &Settings) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    settings.enable_keywords.hash(&mut hasher);
+    settings.keyword_aliases.list.hash(&mut hasher);
+    settings.keyword_aliases.math.hash(&mut hasher);
+    settings.keyword_aliases.sum.hash(&mut hasher);
+    settings.keyword_aliases.average.hash(&mut hasher);
+    settings.keyword_aliases.count.hash(&mut hasher);
+    settings.keyword_aliases.code.hash(&mut hasher);
+    settings.auto_bullets.hash(&mut hasher);
+    settings.auto_checkboxes.hash(&mut hasher);
+    settings.auto_numbered_lists.hash(&mut hasher);
+    settings.default_list_style.hash(&mut hasher);
+    settings.detect_and_highlight_links.hash(&mut hasher);
+    settings.default_code_language.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn compute_note_parse(note_id: &NoteId, content: &str, settings: &Settings) -> CachedNoteParse {
+    let header = parse_header(content, settings);
+    let is_code_note = header.kind == Some(KeywordKind::Code);
+    let is_list_note = header.kind == Some(KeywordKind::List);
+    let skip_first_line = header.kind.is_some();
+    let doc = parse_document(content, skip_first_line, is_code_note);
+    let list_lines = parse_list_lines(content, is_list_note, is_code_note, settings);
+    let links = detect_links_from_doc(
+        content,
+        &doc,
+        is_code_note || !settings.detect_and_highlight_links,
+    );
+    CachedNoteParse {
+        note_id: note_id.clone(),
+        text_len: content.len(),
+        text_hash: hash_text(content),
+        settings_fingerprint: settings_parse_fingerprint(settings),
+        header,
+        doc,
+        list_lines,
+        links,
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct NotePaneState {
     pub pane_id: &'static str,
     pub editor_key: &'static str,
     pub note_id: Option<NoteId>,
     pub edit: TextEdit,
+    pub cached_parse: Option<CachedNoteParse>,
     pub scroll_offset_y: f32,
     pub expanded_links: HashSet<String>,
     pub last_cursor_byte: usize,
@@ -87,6 +152,7 @@ impl NotePaneState {
             editor_key,
             note_id: None,
             edit: TextEdit::default(),
+            cached_parse: None,
             scroll_offset_y: 0.0,
             expanded_links: HashSet::new(),
             last_cursor_byte: 0,
@@ -98,6 +164,21 @@ impl NotePaneState {
             selected_popup_idx: 0,
             request_focus: false,
             summary_info: PaneSummaryInfo::None,
+        }
+    }
+
+    pub fn ensure_parse_cache(&mut self, note_id: &NoteId, settings: &Settings) {
+        let text_len = self.edit.text.len();
+        let text_hash = hash_text(&self.edit.text);
+        let fp = settings_parse_fingerprint(settings);
+        let hit = self.cached_parse.as_ref().is_some_and(|c| {
+            &c.note_id == note_id
+                && c.text_len == text_len
+                && c.text_hash == text_hash
+                && c.settings_fingerprint == fp
+        });
+        if !hit {
+            self.cached_parse = Some(compute_note_parse(note_id, &self.edit.text, settings));
         }
     }
 
@@ -127,7 +208,18 @@ impl NotePaneState {
             apply_cursor_placement(&mut self.edit, placement);
         }
 
-        sync_editor_blocks(&mut self.edit, settings);
+        self.ensure_parse_cache(id, settings);
+        if let Some(cached) = &self.cached_parse {
+            let is_code_note = cached.header.kind == Some(KeywordKind::Code);
+            sync_editor_blocks_from_parsed(
+                &mut self.edit,
+                is_code_note,
+                &cached.doc,
+                &cached.list_lines,
+            );
+        } else {
+            sync_editor_blocks(&mut self.edit, settings);
+        }
         self.sync_cursor_tracking();
     }
 
@@ -154,8 +246,7 @@ pub fn apply_cursor_placement(edit: &mut TextEdit, placement: CursorPlacement) {
     edit.set_caret(target);
 }
 
-/// Synchronize Rune paragraph `Block` attributes onto `edit` so every bullet list line
-/// renders as a crisp round bullet dot (`•`) with a hanging indent matching wrapped lines.
+/// Synchronize Rune paragraph `Block` attributes onto `edit` (bullets, blockquotes, fenced code).
 pub fn sync_editor_blocks(edit: &mut TextEdit, settings: &Settings) {
     let header = parse_header(&edit.text, settings);
     let is_code_note = header.kind == Some(KeywordKind::Code);
@@ -164,6 +255,49 @@ pub fn sync_editor_blocks(edit: &mut TextEdit, settings: &Settings) {
     if edit.blocks() != blocks.as_slice() {
         edit.set_blocks(blocks);
     }
+}
+
+pub fn sync_editor_blocks_from_parsed(
+    edit: &mut TextEdit,
+    is_code_note: bool,
+    doc: &ParsedDocument,
+    list_lines: &[ParsedListLine],
+) {
+    let blocks = compute_blocks_for_parsed(is_code_note, doc, list_lines);
+    if edit.blocks() != blocks.as_slice() {
+        edit.set_blocks(blocks);
+    }
+}
+
+pub fn compute_blocks_for_parsed(
+    is_code_note: bool,
+    doc: &ParsedDocument,
+    list_lines: &[ParsedListLine],
+) -> Vec<Block> {
+    let line_count = doc.lines.len();
+    if is_code_note {
+        return vec![Block::Paragraph; line_count];
+    }
+    let mut blocks = vec![Block::Paragraph; line_count];
+    for (i, line) in doc.lines.iter().enumerate() {
+        blocks[i] = match line.kind {
+            LineKind::CodeFence | LineKind::CodeBlockBody => Block::Code,
+            LineKind::BlockQuote => Block::Quote,
+            _ => {
+                if let Some(item) = list_lines.get(i) {
+                    if item.marker == Some(LineMarkerKind::Bullet) {
+                        let lvl = item.indent_level.min(MAX_LIST_LEVEL as usize) as u8;
+                        Block::Bullet(lvl)
+                    } else {
+                        Block::Paragraph
+                    }
+                } else {
+                    Block::Paragraph
+                }
+            }
+        };
+    }
+    blocks
 }
 
 pub fn compute_blocks_for_text(
@@ -176,15 +310,10 @@ pub fn compute_blocks_for_text(
     if is_code_note {
         return vec![Block::Paragraph; line_count];
     }
-    let parsed = parse_list_lines(text, is_list_note, is_code_note, settings);
-    let mut blocks = vec![Block::Paragraph; line_count];
-    for item in parsed {
-        if item.line_index < blocks.len() && item.marker == Some(LineMarkerKind::Bullet) {
-            let lvl = item.indent_level.min(MAX_LIST_LEVEL as usize) as u8;
-            blocks[item.line_index] = Block::Bullet(lvl);
-        }
-    }
-    blocks
+    let skip_first_line = parse_header(text, settings).kind.is_some();
+    let doc = parse_document(text, skip_first_line, is_code_note);
+    let list_lines = parse_list_lines(text, is_list_note, is_code_note, settings);
+    compute_blocks_for_parsed(is_code_note, &doc, &list_lines)
 }
 
 pub fn byte_to_char_idx(s: &str, byte_idx: usize) -> usize {
@@ -325,16 +454,29 @@ pub struct NoteDecorations {
     pub non_equals_math: Vec<(usize, String)>,
 }
 
-/// Compute all visual spans, concealed bullet prefixes (`- ` -> round `Block::Bullet` dot),
-/// checkbox glyph replacements, inline math `=` answers, fenced code fills, and Find highlights.
+fn caret_intersects(sel: (usize, usize), range: &Range<usize>) -> bool {
+    let (lo, hi) = if sel.0 <= sel.1 { sel } else { (sel.1, sel.0) };
+    if lo == hi {
+        lo >= range.start && lo <= range.end
+    } else {
+        lo <= range.end && hi >= range.start
+    }
+}
+
+/// Compute all visual spans, cursor-aware live preview conceals/replacements,
+/// checkbox glyph replacements, inline math `=` answers, multiline code highlighting,
+/// links, and Find highlights.
 #[allow(clippy::too_many_arguments)]
 pub fn build_note_decorations(
     text: &str,
     settings: &Settings,
     theme: &ThemePalette,
     header: &NoteHeader,
+    doc: &ParsedDocument,
     list_lines: &[ParsedListLine],
     links: &[DetectedLink],
+    caret_selection: (usize, usize),
+    expanded_links: &HashSet<String>,
     math_eval: Option<&MathEvaluation>,
     sum_line_calcs: Option<&BTreeMap<usize, MathLineResult>>,
     find_matches: &[Range<usize>],
@@ -353,7 +495,6 @@ pub fn build_note_decorations(
     let accent1 = hex_to_color(&theme.accent1_main);
     let accent3 = hex_to_color(&theme.accent3_main);
     let inline_code_bg = hex_to_color_alpha(&theme.background_fade, 200);
-    let fence_fill = hex_to_color(&theme.background_fade);
 
     let find_bg = hex_to_color_alpha(&theme.accent1_main, 72);
     let active_find_bg = hex_to_color_alpha(&theme.accent5_main, 145);
@@ -370,18 +511,62 @@ pub fn build_note_decorations(
         sum_line_calcs
     };
 
-    let mut in_fence = false;
-    let mut fence_lang = String::new();
-    let mut fence_start_byte: Option<usize> = None;
+    // Pre-tokenize multiline code blocks (whole-note code mode or fenced blocks) so block
+    // comments, triple-quoted strings, and template strings carry lex state across lines.
+    let mut code_line_tokens: Vec<Option<Vec<CodeToken>>> = if is_code_note || !doc.fences.is_empty()
+    {
+        vec![None; doc.lines.len()]
+    } else {
+        Vec::new()
+    };
 
-    let lines: Vec<&str> = text.split('\n').collect();
-    let mut offset = 0usize;
+    if is_code_note {
+        let start_idx = usize::from(header.kind.is_some());
+        if start_idx < doc.lines.len() {
+            let slices: Vec<&str> = doc.lines[start_idx..]
+                .iter()
+                .map(|l| text.get(l.range.clone()).unwrap_or(""))
+                .collect();
+            for (rel, toks) in tokenize_lines(&slices, code_lang).into_iter().enumerate() {
+                code_line_tokens[start_idx + rel] = Some(toks);
+            }
+        }
+    } else if !doc.fences.is_empty() {
+        for fence in &doc.fences {
+            let lang = if fence.language.is_empty() {
+                code_lang
+            } else {
+                fence.language.as_str()
+            };
+            let mut body_indices = Vec::new();
+            let mut body_slices = Vec::new();
+            for line_idx in (fence.start_line + 1)..=fence.end_line {
+                if let Some(l) = doc.lines.get(line_idx) {
+                    if l.kind == LineKind::CodeBlockBody {
+                        body_indices.push(line_idx);
+                        body_slices.push(text.get(l.range.clone()).unwrap_or(""));
+                    }
+                }
+            }
+            if !body_slices.is_empty() {
+                for (idx, toks) in body_indices
+                    .into_iter()
+                    .zip(tokenize_lines(&body_slices, lang))
+                {
+                    code_line_tokens[idx] = Some(toks);
+                }
+            }
+        }
+    }
 
-    for (line_idx, raw_line) in lines.iter().enumerate() {
-        let line_len = raw_line.len();
-        let line_start = offset;
-        let line_end = offset + line_len;
-        let clean_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    let mut inline_span_cursor = 0usize;
+    let mut conceal_cursor = 0usize;
+
+    for line in &doc.lines {
+        let line_idx = line.line_index;
+        let line_start = line.range.start;
+        let clean_end = line.range.end;
+        let clean_line = text.get(line.range.clone()).unwrap_or("");
         let clean_len = clean_line.len();
 
         // Line 0 keyword header
@@ -397,86 +582,103 @@ pub fn build_note_decorations(
                 }
                 if colon_pos + 1 < clean_len {
                     deco.spans.push(
-                        Span::new(line_start + colon_pos + 1, line_start + clean_len)
+                        Span::new(line_start + colon_pos + 1, clean_end)
                             .bold()
                             .color(fg_highlight),
                     );
                 }
             } else if clean_len > 0 {
                 deco.spans.push(
-                    Span::new(line_start, line_start + clean_len)
+                    Span::new(line_start, clean_end)
                         .bold()
                         .color(kw_color),
                 );
             }
-            offset = line_end + 1;
             continue;
         }
 
-        // Whole-note code mode
-        if is_code_note {
-            push_tokenized_spans(
-                &mut deco.spans,
-                clean_line,
-                line_start,
-                code_lang,
-                theme,
-                fg_main,
-                fg_subtle,
-                fg_light,
-            );
-            offset = line_end + 1;
-            continue;
-        }
-
-        // Fenced code blocks inside normal notes
-        let kind = classify_line(clean_line);
-        if kind == LineKind::CodeFence {
-            if in_fence {
-                if let Some(fs) = fence_start_byte.take() {
-                    deco.line_fills.push(LineFill::new(fs, line_end).bg(fence_fill));
-                }
-                in_fence = false;
-                fence_lang.clear();
-            } else {
-                in_fence = true;
-                fence_start_byte = Some(line_start);
-                fence_lang = clean_line
-                    .trim_start()
-                    .trim_start_matches('`')
-                    .trim()
-                    .to_owned();
-            }
-            if clean_len > 0 {
-                deco.spans.push(
-                    Span::new(line_start, line_start + clean_len).color(fg_superlight),
+        // Whole-note code mode or fenced code block body
+        if is_code_note || line.kind == LineKind::CodeBlockBody {
+            if let Some(Some(tokens)) = code_line_tokens.get(line_idx) {
+                push_tokens_as_spans(
+                    &mut deco.spans,
+                    tokens,
+                    line_start,
+                    theme,
+                    fg_main,
+                    fg_subtle,
+                    fg_light,
                 );
             }
-            offset = line_end + 1;
             continue;
         }
 
-        if in_fence {
-            let lang = if fence_lang.is_empty() {
-                code_lang
-            } else {
-                fence_lang.as_str()
-            };
-            push_tokenized_spans(
-                &mut deco.spans,
-                clean_line,
-                line_start,
-                lang,
-                theme,
-                fg_main,
-                fg_subtle,
-                fg_light,
-            );
-            offset = line_end + 1;
+        // Fenced code delimiter lines (` ``` ` / `~~~`)
+        if line.kind == LineKind::CodeFence {
+            if clean_len > 0 {
+                deco.spans
+                    .push(Span::new(line_start, clean_end).color(fg_superlight));
+            }
             continue;
         }
 
-        // List markers (bullets -> concealed `- ` with GPU round dot; checkboxes -> `☐`/`☑`)
+        // Comment lines (`// ...`)
+        if line.kind == LineKind::Comment {
+            if clean_len > 0 {
+                deco.spans.push(
+                    Span::new(line_start, clean_end)
+                        .italic()
+                        .color(fg_light),
+                );
+            }
+            continue;
+        }
+
+        // Horizontal rules (`---`, `***`, `___`)
+        if line.kind == LineKind::HorizontalRule {
+            if let Some(hr_range) = &line.prefix_range {
+                if !caret_intersects(caret_selection, &line.range) {
+                    deco.replacements
+                        .push((hr_range.clone(), "────────────────────────".to_owned()));
+                    deco.spans
+                        .push(Span::new(hr_range.start, hr_range.end).color(fg_superlight));
+                } else {
+                    deco.spans
+                        .push(Span::new(hr_range.start, hr_range.end).color(fg_subtle));
+                }
+            }
+            continue;
+        }
+
+        // Headings (1..=6) and blockquotes: cursor-aware prefix conceal / dim
+        let heading_px = match line.kind {
+            LineKind::Heading(1) => Some(base_px * 1.40),
+            LineKind::Heading(2) => Some(base_px * 1.22),
+            LineKind::Heading(3) => Some(base_px * 1.10),
+            LineKind::Heading(4) => Some(base_px * 1.04),
+            LineKind::Heading(5) => Some(base_px * 1.00),
+            LineKind::Heading(6) => Some(base_px * 0.94),
+            _ => None,
+        };
+        let is_blockquote = line.kind == LineKind::BlockQuote;
+
+        if let Some(prefix_range) = &line.prefix_range {
+            if heading_px.is_some() || is_blockquote {
+                if !caret_intersects(caret_selection, &line.range) {
+                    deco.concealed.push(prefix_range.clone());
+                } else {
+                    let mut prefix_span =
+                        Span::new(prefix_range.start, prefix_range.end).color(fg_superlight);
+                    if let Some(h_px) = heading_px {
+                        prefix_span = prefix_span.size(h_px);
+                    }
+                    deco.spans.push(prefix_span);
+                }
+            }
+        }
+
+        // List markers (bullets -> concealed prefix with GPU round dot; checkboxes -> `☐`/`☑`;
+        // nested numbered lists -> `a.` / `i.` display replacement away from caret)
         let mut is_checked_item = false;
         let mut body_offset_in_line = 0usize;
 
@@ -485,8 +687,6 @@ pub fn build_note_decorations(
                 Some(LineMarkerKind::Bullet) => {
                     let prefix_len = clean_len.saturating_sub(parsed.text.len());
                     if prefix_len > 0 {
-                        // Conceal raw `indent + "- "` so Rune's `Block::Bullet(lvl)` draws the
-                        // round circular dot in the hanging-indent gutter.
                         deco.concealed.push(line_start..(line_start + prefix_len));
                         body_offset_in_line = prefix_len;
                     }
@@ -510,49 +710,96 @@ pub fn build_note_decorations(
                         body_offset_in_line = prefix_len;
                     }
                 }
-                Some(LineMarkerKind::Numbered { .. }) | None => {}
+                Some(LineMarkerKind::Numbered { display_label, .. }) => {
+                    let prefix_len = clean_len.saturating_sub(parsed.text.len());
+                    let indent_len = clean_line
+                        .bytes()
+                        .take_while(|&b| b == b' ' || b == b'\t')
+                        .count();
+                    if prefix_len > indent_len {
+                        let marker_range = (line_start + indent_len)..(line_start + prefix_len);
+                        deco.spans.push(
+                            Span::new(marker_range.start, marker_range.end).color(fg_subtle),
+                        );
+                        let raw_trimmed = clean_line[indent_len..prefix_len].trim();
+                        if raw_trimmed != display_label.as_str()
+                            && !caret_intersects(caret_selection, &marker_range)
+                        {
+                            deco.replacements
+                                .push((marker_range, format!("{display_label} ")));
+                        }
+                        body_offset_in_line = prefix_len;
+                    }
+                }
+                None => {}
             }
         }
 
-        // Comment lines
-        if kind == LineKind::Comment {
-            if clean_len > 0 {
-                deco.spans.push(
-                    Span::new(line_start, line_start + clean_len)
-                        .italic()
-                        .color(fg_light),
-                );
-            }
-            offset = line_end + 1;
-            continue;
-        }
-
-        // Headings + inline markdown on the visible body portion
-        let heading_px = match kind {
-            LineKind::Heading(1) => Some(base_px * 1.40),
-            LineKind::Heading(2) => Some(base_px * 1.22),
-            LineKind::Heading(3) => Some(base_px * 1.10),
-            _ => None,
+        // Inline markdown & cursor-aware concealing on the visible body portion
+        let body_abs_start = if body_offset_in_line > 0 {
+            line_start + body_offset_in_line
+        } else {
+            line.body_start
         };
 
-        let body_slice = &clean_line[body_offset_in_line..];
-        let body_abs_start = line_start + body_offset_in_line;
-        if !body_slice.is_empty() {
-            let inline_spans = parse_inline_markdown(body_slice);
-            let mut pos = 0usize;
-            for sp in inline_spans {
+        // Advance document-order cursors past earlier lines
+        while inline_span_cursor < doc.inline_spans.len()
+            && doc.inline_spans[inline_span_cursor].range.start < line_start
+        {
+            inline_span_cursor += 1;
+        }
+        let doc_span_start = inline_span_cursor;
+        while inline_span_cursor < doc.inline_spans.len()
+            && doc.inline_spans[inline_span_cursor].range.end <= clean_end
+        {
+            inline_span_cursor += 1;
+        }
+
+        while conceal_cursor < doc.conceal_groups.len()
+            && doc.conceal_groups[conceal_cursor].line_index < line_idx
+        {
+            conceal_cursor += 1;
+        }
+        let doc_cg_start = conceal_cursor;
+        while conceal_cursor < doc.conceal_groups.len()
+            && doc.conceal_groups[conceal_cursor].line_index == line_idx
+        {
+            conceal_cursor += 1;
+        }
+
+        if body_abs_start < clean_end {
+            let list_inline_owned;
+            let (line_spans, line_conceal_groups): (&[StyledSpan], &[ConcealGroup]) =
+                if body_offset_in_line > 0 {
+                    list_inline_owned = parse_inline_slice(
+                        &clean_line[body_offset_in_line..],
+                        body_abs_start,
+                        line_idx,
+                    );
+                    (&list_inline_owned.spans, &list_inline_owned.conceal_groups)
+                } else {
+                    (
+                        &doc.inline_spans[doc_span_start..inline_span_cursor],
+                        &doc.conceal_groups[doc_cg_start..conceal_cursor],
+                    )
+                };
+
+            let mut pos = body_abs_start;
+            for sp in line_spans {
+                if sp.range.start < body_abs_start || sp.range.end > clean_end {
+                    continue;
+                }
                 if sp.range.start > pos {
-                    // Markdown delimiter syntax (`**`, `*`, `~~`, `__`, `` ` ``, `# `)
-                    let mut delim = Span::new(body_abs_start + pos, body_abs_start + sp.range.start)
-                        .color(fg_superlight);
+                    // Markdown delimiter syntax (`**`, `*`, `~~`, `__`, `` ` ``, `[`, `](url)`)
+                    let mut delim = Span::new(pos, sp.range.start).color(fg_superlight);
                     if let Some(h_px) = heading_px {
                         delim = delim.size(h_px);
                     }
                     deco.spans.push(delim);
                 }
 
-                let abs_s = body_abs_start + sp.range.start;
-                let abs_e = body_abs_start + sp.range.end;
+                let abs_s = sp.range.start;
+                let abs_e = sp.range.end;
                 let mut span = Span::new(abs_s, abs_e);
                 if let Some(h_px) = heading_px {
                     span = span.size(h_px).bold();
@@ -560,7 +807,7 @@ pub fn build_note_decorations(
                 if sp.style.bold {
                     span = span.bold();
                 }
-                if sp.style.italic {
+                if sp.style.italic || is_blockquote {
                     span = span.italic();
                 }
                 if sp.style.inline_code {
@@ -569,11 +816,17 @@ pub fn build_note_decorations(
                     span = span.color(fg_light);
                 } else if heading_px.is_some() {
                     span = span.color(fg_highlight);
+                } else if is_blockquote {
+                    span = span.color(fg_subtle_plus);
                 } else {
                     span = span.color(fg_main);
                 }
                 if sp.style.underline {
-                    span = span.underline(fg_main);
+                    span = span.underline(if is_blockquote {
+                        fg_subtle_plus
+                    } else {
+                        fg_main
+                    });
                 }
                 if sp.style.strikethrough || is_checked_item {
                     deco.strikes.push((abs_s, abs_e, Some(fg_light)));
@@ -582,13 +835,22 @@ pub fn build_note_decorations(
                 deco.spans.push(span);
                 pos = sp.range.end;
             }
-            if pos < body_slice.len() {
-                let mut tail = Span::new(body_abs_start + pos, line_start + clean_len)
-                    .color(fg_superlight);
+            if pos < clean_end {
+                let mut tail = Span::new(pos, clean_end).color(fg_superlight);
                 if let Some(h_px) = heading_px {
                     tail = tail.size(h_px);
                 }
                 deco.spans.push(tail);
+            }
+
+            for group in line_conceal_groups {
+                if !caret_intersects(caret_selection, &group.reveal_range) {
+                    for r in &group.conceal_ranges {
+                        if r.start < r.end && r.end <= text.len() {
+                            deco.concealed.push(r.clone());
+                        }
+                    }
+                }
             }
         }
 
@@ -616,25 +878,44 @@ pub fn build_note_decorations(
                 }
             }
         }
-
-        offset = line_end + 1;
     }
 
-    // Close unclosed fence background
-    if let Some(fs) = fence_start_byte {
-        if fs < text.len() {
-            deco.line_fills.push(LineFill::new(fs, text.len()).bg(fence_fill));
-        }
-    }
-
-    // Link styling
+    // Link styling & bare URL shortening (cursor-aware, never overlapping conceal or math)
     for link in links {
-        if link.range.start < link.range.end && link.range.end <= text.len() {
+        if link.range.start >= link.range.end || link.range.end > text.len() {
+            continue;
+        }
+        if link.is_markdown_link {
+            if link.label_range.start < link.label_range.end && link.label_range.end <= text.len() {
+                deco.spans.push(
+                    Span::new(link.label_range.start, link.label_range.end)
+                        .color(link_color)
+                        .underline(link_color),
+                );
+            }
+        } else {
             deco.spans.push(
                 Span::new(link.range.start, link.range.end)
                     .color(link_color)
                     .underline(link_color),
             );
+            let overlaps_replacement = deco
+                .replacements
+                .iter()
+                .any(|(r, _)| r.start < link.range.end && link.range.start < r.end);
+            let overlaps_conceal = deco
+                .concealed
+                .iter()
+                .any(|r| r.start < link.range.end && link.range.start < r.end);
+            if !overlaps_replacement
+                && !overlaps_conceal
+                && !caret_intersects(caret_selection, &link.range)
+                && !expanded_links.contains(&link.full_url)
+                && link.short_display != link.full_url
+            {
+                deco.replacements
+                    .push((link.range.clone(), link.short_display.clone()));
+            }
         }
     }
 
@@ -653,17 +934,15 @@ pub fn build_note_decorations(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_tokenized_spans(
+fn push_tokens_as_spans(
     spans: &mut Vec<Span>,
-    clean_line: &str,
+    tokens: &[CodeToken],
     line_start: usize,
-    lang: &str,
     theme: &ThemePalette,
     fg_main: Color,
     fg_subtle: Color,
     fg_light: Color,
 ) {
-    let tokens = tokenize_line(clean_line, lang);
     for tok in tokens {
         if tok.range.is_empty() {
             continue;
@@ -747,9 +1026,27 @@ pub fn view_note_pane(
     active_find_match: Option<&Range<usize>>,
     state: &NotePaneState,
 ) -> El {
-    let header = parse_header(content, settings);
-    let is_code_note = header.kind == Some(KeywordKind::Code);
-    let is_list_note = header.kind == Some(KeywordKind::List);
+    let fp = settings_parse_fingerprint(settings);
+    let text_hash = hash_text(content);
+    let cache_hit = state.cached_parse.as_ref().filter(|c| {
+        &c.note_id == note_id
+            && c.text_len == content.len()
+            && c.text_hash == text_hash
+            && c.settings_fingerprint == fp
+    });
+    let fallback_parse;
+    let parsed = match cache_hit {
+        Some(c) => c,
+        None => {
+            fallback_parse = compute_note_parse(note_id, content, settings);
+            &fallback_parse
+        }
+    };
+    let header = &parsed.header;
+    let doc = &parsed.doc;
+    let list_lines = &parsed.list_lines;
+    let links = &parsed.links;
+
     let math_ctx = MathContext::from_settings(settings, currency_rates);
 
     let math_eval = if header.kind == Some(KeywordKind::Math) {
@@ -780,19 +1077,20 @@ pub fn view_note_pane(
         None
     };
 
-    let list_lines = parse_list_lines(content, is_list_note, is_code_note, settings);
-    let links = detect_links(
-        content,
-        is_code_note || !settings.detect_and_highlight_links,
-    );
+    let sel_a = clamp_char_boundary(content, state.edit.anchor);
+    let sel_b = clamp_char_boundary(content, state.edit.focus);
+    let caret_selection = (sel_a.min(sel_b), sel_a.max(sel_b));
 
     let deco = build_note_decorations(
         content,
         settings,
         theme,
-        &header,
-        &list_lines,
-        &links,
+        header,
+        doc,
+        list_lines,
+        links,
+        caret_selection,
+        &state.expanded_links,
         math_eval.as_ref(),
         sum_eval.as_ref().map(|s| &s.line_calcs),
         find_matches,
@@ -846,6 +1144,7 @@ pub fn view_note_pane(
         .color(fg_main)
         .caret(accent1, accent2.alpha(0.28))
         .rich_style(rich_style)
+        .code_block_style(CodeBlockStyle::new().padding(10.0, 4.0).spacing(4.0))
         .spans(deco.spans)
         .strikes(deco.strikes)
         .line_fills(deco.line_fills)
@@ -889,11 +1188,20 @@ pub fn view_note_pane(
                     return true;
                 }
             }
-            // 3. Cmd/Ctrl+Click link glyph to open URL
-            if press.mods().cmd {
-                if let Some(link) = link_at_offset(&links_for_press, off) {
+            // 3. Links: Cmd/Ctrl+Click opens URL; plain click on shortened bare URL toggles expansion
+            if let Some(link) = link_at_offset(&links_for_press, off) {
+                if press.mods().cmd {
                     let _ = tx.open_url(&link.full_url);
                     return true;
+                } else if !link.is_markdown_link && link.short_display != link.full_url {
+                    let pane = if is_secondary {
+                        &mut s.secondary_pane
+                    } else {
+                        &mut s.primary_pane
+                    };
+                    if !pane.expanded_links.remove(&link.full_url) {
+                        pane.expanded_links.insert(link.full_url.clone());
+                    }
                 }
             }
             false
@@ -1320,6 +1628,85 @@ fn handle_pane_paste(
     true
 }
 
+fn selected_line_range(
+    content: &str,
+    cursor_byte: usize,
+    selection: Option<(usize, usize)>,
+) -> (usize, usize) {
+    if let Some((a, b)) = selection {
+        let start = clamp_char_boundary(content, a.min(b));
+        let end = clamp_char_boundary(content, a.max(b));
+        let start_line = line_index_at_byte(content, start);
+        let effective_end = if end > start && content.as_bytes().get(end - 1) == Some(&b'\n') {
+            end - 1
+        } else {
+            end
+        };
+        let end_line = line_index_at_byte(content, effective_end);
+        (start_line, end_line.max(start_line))
+    } else {
+        let line = line_index_at_byte(content, cursor_byte);
+        (line, line)
+    }
+}
+
+fn shifted_column_cursor_to_line(
+    old_content: &str,
+    old_line_idx: usize,
+    old_cursor: usize,
+    new_content: &str,
+    new_line_idx: usize,
+) -> usize {
+    let old_clamped = clamp_char_boundary(old_content, old_cursor);
+    let (old_start, old_end) =
+        line_bounds_at_byte(old_content, line_start_byte(old_content, old_line_idx));
+    let clamped_in_old = old_clamped.clamp(old_start, old_end);
+    let dist_from_end = old_end.saturating_sub(clamped_in_old);
+
+    let new_line_start = line_start_byte(new_content, new_line_idx);
+    let (new_start, new_end) = line_bounds_at_byte(new_content, new_line_start);
+    let target = new_end.saturating_sub(dist_from_end).max(new_start);
+    clamp_char_boundary(new_content, target)
+}
+
+fn shifted_column_cursor(
+    old_content: &str,
+    new_content: &str,
+    line_idx: usize,
+    old_cursor: usize,
+) -> usize {
+    shifted_column_cursor_to_line(old_content, line_idx, old_cursor, new_content, line_idx)
+}
+
+fn line_range_selection(content: &str, start_line: usize, end_line: usize) -> (usize, usize) {
+    let sel_start = line_start_byte(content, start_line);
+    let end_line_start = line_start_byte(content, end_line);
+    let (_, sel_end) = line_bounds_at_byte(content, end_line_start);
+    (sel_start, sel_end.max(sel_start))
+}
+
+fn selection_after_line_edit(
+    old_content: &str,
+    new_content: &str,
+    start_line: usize,
+    end_line: usize,
+    cursor_byte: usize,
+    selection: Option<(usize, usize)>,
+) -> (usize, usize) {
+    if let Some((a, b)) = selection {
+        if start_line < end_line {
+            line_range_selection(new_content, start_line, end_line)
+        } else {
+            let new_a = shifted_column_cursor(old_content, new_content, start_line, a);
+            let new_b = shifted_column_cursor(old_content, new_content, start_line, b);
+            (new_a, new_b)
+        }
+    } else {
+        let cur = shifted_column_cursor(old_content, new_content, start_line, cursor_byte);
+        (cur, cur)
+    }
+}
+
 /// Focused editor key interception (popovers, list Enter/Tab/Backspace, markdown formatting,
 /// line movement, timer/autopaste commands).
 pub fn handle_pane_input_key(
@@ -1509,45 +1896,76 @@ pub fn handle_pane_input_key(
         }
     }
 
-    // 6. Tab / Shift+Tab: indent/outdent list items
+    // 6. Tab / Shift+Tab: indent/outdent single or selected lines
     if ev.key == Key::Tab && !ev.mods.cmd && !ev.mods.alt && !is_code_note {
-        let cur_line = line_index_at_byte(&content, cursor_byte);
-        let (line_start, _) = line_bounds_at_byte(&content, cursor_byte);
-        let next = if ev.mods.shift {
-            outdent_line(&content, cur_line)
+        let (start_line, end_line) = selected_line_range(&content, cursor_byte, selection);
+        if selection.is_some() {
+            let next = if ev.mods.shift {
+                outdent_lines(&content, start_line, end_line)
+            } else {
+                indent_lines(&content, start_line, end_line)
+            };
+            if next != content {
+                let new_sel = line_range_selection(&next, start_line, end_line);
+                s.apply_pane_content_edit_with_selection(is_secondary, next, new_sel);
+                return true;
+            }
         } else {
-            indent_line(&content, cur_line)
-        };
-        if next != content {
-            let delta = next.len() as isize - content.len() as isize;
-            let shifted = (cursor_byte as isize + delta).max(line_start as isize) as usize;
-            let new_cursor = shifted.min(next.len());
-            s.apply_pane_content_edit(is_secondary, next, new_cursor);
-            return true;
+            let (line_start, _) = line_bounds_at_byte(&content, cursor_byte);
+            let next = if ev.mods.shift {
+                outdent_line(&content, start_line)
+            } else {
+                indent_line(&content, start_line)
+            };
+            if next != content {
+                let delta = next.len() as isize - content.len() as isize;
+                let shifted = (cursor_byte as isize + delta).max(line_start as isize) as usize;
+                let new_cursor = shifted.min(next.len());
+                s.apply_pane_content_edit(is_secondary, next, new_cursor);
+                return true;
+            }
         }
     }
 
-    // 7. Alt+Up / Alt+Down: move line or fenced code block
+    // 7. Alt+Up / Alt+Down: move single line, selected lines, or fenced code block
     if ev.mods.alt && !ev.mods.cmd && !ev.mods.shift {
-        let cur_line = line_index_at_byte(&content, cursor_byte);
-        match ev.key {
-            Key::Up => {
-                let (next, new_line, _) = move_lines(&content, cur_line, cur_line, true);
-                if next != content {
-                    let pos = line_start_byte(&next, new_line);
-                    s.apply_pane_content_edit(is_secondary, next, pos);
-                }
-                return true;
+        let (start_line, end_line) = selected_line_range(&content, cursor_byte, selection);
+        let up = match ev.key {
+            Key::Up => Some(true),
+            Key::Down => Some(false),
+            _ => None,
+        };
+        if let Some(up) = up {
+            let (next, new_start, new_end) = move_lines(&content, start_line, end_line, up);
+            if next != content {
+                let new_sel = if let Some((a, b)) = selection {
+                    if start_line < end_line || new_start < new_end {
+                        line_range_selection(&next, new_start, new_end)
+                    } else {
+                        let new_a = shifted_column_cursor_to_line(
+                            &content, start_line, a, &next, new_start,
+                        );
+                        let new_b = shifted_column_cursor_to_line(
+                            &content, start_line, b, &next, new_start,
+                        );
+                        (new_a, new_b)
+                    }
+                } else if new_start == new_end {
+                    let pos = shifted_column_cursor_to_line(
+                        &content,
+                        start_line,
+                        cursor_byte,
+                        &next,
+                        new_start,
+                    );
+                    (pos, pos)
+                } else {
+                    let pos = line_start_byte(&next, new_start);
+                    (pos, pos)
+                };
+                s.apply_pane_content_edit_with_selection(is_secondary, next, new_sel);
             }
-            Key::Down => {
-                let (next, new_line, _) = move_lines(&content, cur_line, cur_line, false);
-                if next != content {
-                    let pos = line_start_byte(&next, new_line);
-                    s.apply_pane_content_edit(is_secondary, next, pos);
-                }
-                return true;
-            }
-            _ => {}
+            return true;
         }
     }
 
@@ -1569,56 +1987,97 @@ pub fn handle_pane_input_key(
         }
     }
 
-    // 9. Formatting & list shortcuts (Cmd+B/I/U/Slash, Cmd+Shift+X/H/K/M)
+    // 9. Formatting & list shortcuts (Cmd+B/I/U/E/K/Slash, Cmd+Shift+X/H/K/M)
     if !is_code_note && !ev.mods.alt {
         let sel_pair = selection.unwrap_or((cursor_byte, cursor_byte));
+        let (start_line, end_line) = selected_line_range(&content, cursor_byte, selection);
         if ev.is_command('b') && !ev.mods.shift {
-            let (next, (_, cur)) = toggle_wrap_markdown(&content, sel_pair, "**");
-            s.apply_pane_content_edit(is_secondary, next, cur);
+            let (next, new_sel) = toggle_wrap_markdown(&content, sel_pair, "**");
+            s.apply_pane_content_edit_with_selection(is_secondary, next, new_sel);
             return true;
         }
         if ev.is_command('i') && !ev.mods.shift {
-            let (next, (_, cur)) = toggle_wrap_markdown(&content, sel_pair, "*");
-            s.apply_pane_content_edit(is_secondary, next, cur);
+            let (next, new_sel) = toggle_wrap_markdown(&content, sel_pair, "*");
+            s.apply_pane_content_edit_with_selection(is_secondary, next, new_sel);
             return true;
         }
         if ev.is_command('u') && !ev.mods.shift {
-            let (next, (_, cur)) = toggle_wrap_markdown(&content, sel_pair, "__");
-            s.apply_pane_content_edit(is_secondary, next, cur);
+            let (next, new_sel) = toggle_wrap_markdown(&content, sel_pair, "__");
+            s.apply_pane_content_edit_with_selection(is_secondary, next, new_sel);
+            return true;
+        }
+        if ev.is_command('e') && !ev.mods.shift {
+            let (next, new_sel) = toggle_wrap_markdown(&content, sel_pair, "`");
+            s.apply_pane_content_edit_with_selection(is_secondary, next, new_sel);
+            return true;
+        }
+        if ev.is_command('k') && !ev.mods.shift {
+            let (next, new_sel) = insert_markdown_link(&content, sel_pair);
+            s.apply_pane_content_edit_with_selection(is_secondary, next, new_sel);
             return true;
         }
         if ev.is_command('/') && !ev.mods.shift {
-            let cur_line = line_index_at_byte(&content, cursor_byte);
-            let next = toggle_comment_lines(&content, cur_line, cur_line);
-            let pos = line_start_byte(&next, cur_line);
-            s.apply_pane_content_edit(is_secondary, next, pos);
+            let next = toggle_comment_lines(&content, start_line, end_line);
+            let new_sel = selection_after_line_edit(
+                &content,
+                &next,
+                start_line,
+                end_line,
+                cursor_byte,
+                selection,
+            );
+            s.apply_pane_content_edit_with_selection(is_secondary, next, new_sel);
             return true;
         }
         if ev.mods.shift {
             if ev.is_command('x') {
-                let (next, (_, cur)) = toggle_wrap_markdown(&content, sel_pair, "~~");
-                s.apply_pane_content_edit(is_secondary, next, cur);
+                let (next, new_sel) = toggle_wrap_markdown(&content, sel_pair, "~~");
+                s.apply_pane_content_edit_with_selection(is_secondary, next, new_sel);
                 return true;
             }
             if ev.is_command('h') {
-                let cur_line = line_index_at_byte(&content, cursor_byte);
-                let next = cycle_heading_level(&content, cur_line);
-                let pos = line_start_byte(&next, cur_line);
-                s.apply_pane_content_edit(is_secondary, next, pos);
+                let next = cycle_heading_lines(&content, start_line, end_line);
+                let new_sel = selection_after_line_edit(
+                    &content,
+                    &next,
+                    start_line,
+                    end_line,
+                    cursor_byte,
+                    selection,
+                );
+                s.apply_pane_content_edit_with_selection(is_secondary, next, new_sel);
                 return true;
             }
             if ev.is_command('k') {
-                let cur_line = line_index_at_byte(&content, cursor_byte);
-                let next = toggle_check_line(&content, cur_line, is_list_note, &s.settings);
-                let pos = line_start_byte(&next, cur_line);
-                s.apply_pane_content_edit(is_secondary, next, pos);
+                let next = toggle_check_lines(
+                    &content,
+                    start_line,
+                    end_line,
+                    is_list_note,
+                    &s.settings,
+                );
+                let new_sel = selection_after_line_edit(
+                    &content,
+                    &next,
+                    start_line,
+                    end_line,
+                    cursor_byte,
+                    selection,
+                );
+                s.apply_pane_content_edit_with_selection(is_secondary, next, new_sel);
                 return true;
             }
             if ev.is_command('m') {
-                let cur_line = line_index_at_byte(&content, cursor_byte);
-                let next = cycle_list_marker(&content, cur_line, cur_line);
-                let pos = line_start_byte(&next, cur_line);
-                s.apply_pane_content_edit(is_secondary, next, pos);
+                let next = cycle_list_marker(&content, start_line, end_line);
+                let new_sel = selection_after_line_edit(
+                    &content,
+                    &next,
+                    start_line,
+                    end_line,
+                    cursor_byte,
+                    selection,
+                );
+                s.apply_pane_content_edit_with_selection(is_secondary, next, new_sel);
                 return true;
             }
         }
@@ -1784,14 +2243,19 @@ mod tests {
         );
 
         let header = parse_header(text, &settings);
+        let doc = parse_document(text, header.kind.is_some(), false);
         let list_lines = parse_list_lines(text, false, false, &settings);
+        let expanded = HashSet::new();
         let deco = build_note_decorations(
             text,
             &settings,
             theme,
             &header,
+            &doc,
             &list_lines,
             &[],
+            (0, 0),
+            &expanded,
             None,
             None,
             &[],
@@ -1802,6 +2266,312 @@ mod tests {
         assert_eq!(&text[deco.concealed[0].clone()], "- ");
         assert_eq!(&text[deco.concealed[1].clone()], "- ");
         assert_eq!(&text[deco.concealed[2].clone()], "  - ");
+    }
+
+    #[test]
+    fn compute_blocks_maps_quotes_fences_and_bullets_without_fenced_bullets() {
+        let settings = Settings::default();
+        let text = concat!(
+            "> Quoted line\n",
+            "- Dash bullet\n",
+            "* Star bullet\n",
+            "  + Plus nested\n",
+            "```rs\n",
+            "- not a bullet inside code\n",
+            "```\n",
+            "Plain paragraph"
+        );
+        let blocks = compute_blocks_for_text(text, false, false, &settings);
+        assert_eq!(
+            blocks,
+            vec![
+                Block::Quote,
+                Block::Bullet(0),
+                Block::Bullet(0),
+                Block::Bullet(1),
+                Block::Code,
+                Block::Code,
+                Block::Code,
+                Block::Paragraph,
+            ]
+        );
+    }
+
+    #[test]
+    fn cursor_aware_live_preview_conceals_away_from_caret_and_reveals_under_caret() {
+        let settings = Settings::default();
+        let themes = ThemeRegistry::new(std::env::temp_dir().join("rustnotes-ed-test-themes"));
+        let theme = themes.resolve("Shadow Moss");
+        let fg_superlight = hex_to_color(&theme.type_superlight);
+        let text = concat!(
+            "# Heading\n",
+            "> Quote\n",
+            "See **bold** and [Docs](https://example.com)\n",
+            "---\n",
+            "Visit https://antinote.io/user-manual/guide\n",
+            "Tail line"
+        );
+        let header = parse_header(text, &settings);
+        let doc = parse_document(text, false, false);
+        let list_lines = parse_list_lines(text, false, false, &settings);
+        let links = detect_links_from_doc(text, &doc, false);
+        let expanded = HashSet::new();
+
+        // Caret on the final "Tail line" (away from all markdown constructs)
+        let tail_pos = text.find("Tail line").unwrap();
+        let away = build_note_decorations(
+            text,
+            &settings,
+            theme,
+            &header,
+            &doc,
+            &list_lines,
+            &links,
+            (tail_pos, tail_pos),
+            &expanded,
+            None,
+            None,
+            &[],
+            None,
+        );
+        let concealed_strs: Vec<&str> = away.concealed.iter().map(|r| &text[r.clone()]).collect();
+        assert!(concealed_strs.contains(&"# "), "heading prefix concealed: {concealed_strs:?}");
+        assert!(concealed_strs.contains(&"> "), "quote prefix concealed: {concealed_strs:?}");
+        assert!(concealed_strs.contains(&"**"), "bold delimiters concealed: {concealed_strs:?}");
+        assert!(concealed_strs.contains(&"["), "link '[' concealed: {concealed_strs:?}");
+        assert!(
+            concealed_strs.contains(&"](https://example.com)"),
+            "link target concealed: {concealed_strs:?}"
+        );
+        assert!(
+            away.replacements
+                .iter()
+                .any(|(r, rep)| &text[r.clone()] == "---" && rep.contains('─')),
+            "HR replaced with divider away from caret: {:?}",
+            away.replacements
+        );
+        assert!(
+            away.replacements.iter().any(|(r, rep)| {
+                &text[r.clone()] == "https://antinote.io/user-manual/guide"
+                    && rep == "antinote.io/.../guide"
+            }),
+            "bare URL shortened away from caret: {:?}",
+            away.replacements
+        );
+
+        // Caret inside "# Heading" reveals `# ` and dims it in fg_superlight
+        let h_pos = text.find("Heading").unwrap();
+        let on_heading = build_note_decorations(
+            text,
+            &settings,
+            theme,
+            &header,
+            &doc,
+            &list_lines,
+            &links,
+            (h_pos, h_pos),
+            &expanded,
+            None,
+            None,
+            &[],
+            None,
+        );
+        assert!(
+            !on_heading.concealed.iter().any(|r| r.start == 0 && &text[r.clone()] == "# "),
+            "heading prefix must reveal when caret is on heading line"
+        );
+        assert!(
+            on_heading
+                .spans
+                .iter()
+                .any(|s| s.start == 0 && s.end == 2 && s.color == Some(fg_superlight)),
+            "revealed heading prefix must be dimmed in fg_superlight"
+        );
+
+        // Caret inside **bold** reveals bold markers
+        let bold_pos = text.find("bold").unwrap();
+        let on_bold = build_note_decorations(
+            text,
+            &settings,
+            theme,
+            &header,
+            &doc,
+            &list_lines,
+            &links,
+            (bold_pos, bold_pos),
+            &expanded,
+            None,
+            None,
+            &[],
+            None,
+        );
+        let bold_concealed: Vec<&str> =
+            on_bold.concealed.iter().map(|r| &text[r.clone()]).collect();
+        assert!(!bold_concealed.contains(&"**"), "bold markers must reveal under caret");
+
+        // Caret inside [Docs](https://example.com) reveals link syntax
+        let link_pos = text.find("Docs").unwrap();
+        let on_link = build_note_decorations(
+            text,
+            &settings,
+            theme,
+            &header,
+            &doc,
+            &list_lines,
+            &links,
+            (link_pos, link_pos),
+            &expanded,
+            None,
+            None,
+            &[],
+            None,
+        );
+        let link_concealed: Vec<&str> =
+            on_link.concealed.iter().map(|r| &text[r.clone()]).collect();
+        assert!(!link_concealed.contains(&"["), "link '[' must reveal under caret");
+        assert!(
+            !link_concealed.contains(&"](https://example.com)"),
+            "link target must reveal under caret"
+        );
+
+        // Caret on "---" reveals raw dashes (no divider replacement)
+        let hr_pos = text.find("---").unwrap();
+        let on_hr = build_note_decorations(
+            text,
+            &settings,
+            theme,
+            &header,
+            &doc,
+            &list_lines,
+            &links,
+            (hr_pos, hr_pos),
+            &expanded,
+            None,
+            None,
+            &[],
+            None,
+        );
+        assert!(
+            !on_hr.replacements.iter().any(|(r, _)| &text[r.clone()] == "---"),
+            "HR must reveal raw '---' under caret"
+        );
+
+        // Caret inside bare URL reveals full URL (no shortening replacement)
+        let url_pos = text.find("antinote.io").unwrap();
+        let on_url = build_note_decorations(
+            text,
+            &settings,
+            theme,
+            &header,
+            &doc,
+            &list_lines,
+            &links,
+            (url_pos, url_pos),
+            &expanded,
+            None,
+            None,
+            &[],
+            None,
+        );
+        assert!(
+            !on_url
+                .replacements
+                .iter()
+                .any(|(r, _)| &text[r.clone()] == "https://antinote.io/user-manual/guide"),
+            "bare URL must reveal full URL under caret"
+        );
+    }
+
+    #[test]
+    fn nested_numbered_lists_render_alpha_and_roman_and_math_stars_stay_plain() {
+        let settings = Settings::default();
+        let themes = ThemeRegistry::new(std::env::temp_dir().join("rustnotes-ed-test-themes"));
+        let theme = themes.resolve("Shadow Moss");
+        let text = "1. Top\n  1. Sub\n    1. Leaf\n2 * 3 * 4";
+        let header = parse_header(text, &settings);
+        let doc = parse_document(text, false, false);
+        let list_lines = parse_list_lines(text, false, false, &settings);
+        let expanded = HashSet::new();
+
+        // Caret at end of text (away from list markers)
+        let deco = build_note_decorations(
+            text,
+            &settings,
+            theme,
+            &header,
+            &doc,
+            &list_lines,
+            &[],
+            (text.len(), text.len()),
+            &expanded,
+            None,
+            None,
+            &[],
+            None,
+        );
+        assert!(
+            deco.replacements.iter().any(|(_, rep)| rep == "a. "),
+            "level-1 numbered item must display 'a. ': {:?}",
+            deco.replacements
+        );
+        assert!(
+            deco.replacements.iter().any(|(_, rep)| rep == "i. "),
+            "level-2 numbered item must display 'i. ': {:?}",
+            deco.replacements
+        );
+
+        let math_start = text.find("2 * 3 * 4").unwrap();
+        let math_end = text.len();
+        assert!(
+            !deco.spans.iter().any(|s| (s.start as usize) >= math_start
+                && (s.end as usize) <= math_end
+                && s.italic),
+            "arithmetic '2 * 3 * 4' must produce zero italic spans"
+        );
+    }
+
+    #[test]
+    fn multiline_code_fence_highlights_continuation_line_as_comment() {
+        let settings = Settings::default();
+        let themes = ThemeRegistry::new(std::env::temp_dir().join("rustnotes-ed-test-themes"));
+        let theme = themes.resolve("Shadow Moss");
+        let fg_light = hex_to_color(&theme.type_light);
+        let text = "```rs\n/* start\nend */\n```";
+        let header = parse_header(text, &settings);
+        let doc = parse_document(text, false, false);
+        let list_lines = parse_list_lines(text, false, false, &settings);
+        let expanded = HashSet::new();
+
+        let deco = build_note_decorations(
+            text,
+            &settings,
+            theme,
+            &header,
+            &doc,
+            &list_lines,
+            &[],
+            (0, 0),
+            &expanded,
+            None,
+            None,
+            &[],
+            None,
+        );
+
+        let line2_start = text.find("end */").unwrap();
+        let line2_end = line2_start + "end */".len();
+        assert!(
+            deco.spans.iter().any(|s| (s.start as usize) == line2_start
+                && (s.end as usize) == line2_end
+                && s.italic
+                && s.color == Some(fg_light)),
+            "line 2 inside multiline block comment must be styled as Comment (italic + fg_light): {:?}",
+            deco.spans
+        );
+        assert!(
+            deco.line_fills.is_empty(),
+            "fenced code blocks use Block::Code background and must not add redundant LineFill"
+        );
     }
 
     #[test]

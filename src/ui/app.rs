@@ -30,8 +30,9 @@ use crate::storage::{
 };
 use crate::ui::editor::{
     apply_extension_result, apply_list_check_trigger, apply_slash_keyword_result,
-    line_bounds_at_byte, start_timer_from_cmd, sync_editor_blocks, update_popup_states,
-    view_note_pane, CursorPlacement, NotePaneState, PRIMARY_EDITOR_KEY, SECONDARY_EDITOR_KEY,
+    line_bounds_at_byte, start_timer_from_cmd, sync_editor_blocks,
+    sync_editor_blocks_from_parsed, update_popup_states, view_note_pane, CursorPlacement,
+    NotePaneState, PRIMARY_EDITOR_KEY, SECONDARY_EDITOR_KEY,
 };
 use crate::ui::find_bar::{view_find_bar, FindBarState, FIND_INPUT_KEY};
 use crate::ui::fonts::ui_text_style;
@@ -260,6 +261,12 @@ impl RustNotesApp {
             }
         }
         self.sync_panes_to_notes();
+        if let Some(id) = self.primary_pane.note_id.clone() {
+            self.primary_pane.ensure_parse_cache(&id, &self.settings);
+        }
+        if let Some(id) = self.secondary_pane.note_id.clone() {
+            self.secondary_pane.ensure_parse_cache(&id, &self.settings);
+        }
     }
 
     pub fn reload_notes(&mut self) {
@@ -376,7 +383,12 @@ impl RustNotesApp {
         tx.focus(key, false);
     }
 
-    pub fn apply_pane_content_edit(&mut self, is_secondary: bool, content: String, cursor_byte: usize) {
+    pub fn apply_pane_content_edit_with_selection(
+        &mut self,
+        is_secondary: bool,
+        content: String,
+        selection: (usize, usize),
+    ) {
         let note_id = self.pane_note_id(is_secondary);
         self.persist_note_by_id(&note_id, &content);
         let pane = if is_secondary {
@@ -385,14 +397,38 @@ impl RustNotesApp {
             &mut self.primary_pane
         };
         pane.edit.replace_text_recorded(&content);
-        let clamped = crate::ui::editor::clamp_char_boundary(&pane.edit.text, cursor_byte);
-        pane.edit.set_caret(clamped);
-        sync_editor_blocks(&mut pane.edit, &self.settings);
+        let anchor = crate::ui::editor::clamp_char_boundary(&pane.edit.text, selection.0);
+        let focus = crate::ui::editor::clamp_char_boundary(&pane.edit.text, selection.1);
+        if anchor == focus {
+            pane.edit.set_caret(focus);
+        } else {
+            pane.edit.set_selection(anchor, focus);
+        }
+        pane.ensure_parse_cache(&note_id, &self.settings);
+        if let Some(cached) = &pane.cached_parse {
+            let is_code_note = cached.header.kind == Some(KeywordKind::Code);
+            sync_editor_blocks_from_parsed(
+                &mut pane.edit,
+                is_code_note,
+                &cached.doc,
+                &cached.list_lines,
+            );
+        } else {
+            sync_editor_blocks(&mut pane.edit, &self.settings);
+        }
         pane.sync_cursor_tracking();
         self.refresh_pane_popovers(is_secondary);
         if self.find_bar.open {
             self.recompute_find_matches();
         }
+    }
+
+    pub fn apply_pane_content_edit(&mut self, is_secondary: bool, content: String, cursor_byte: usize) {
+        self.apply_pane_content_edit_with_selection(
+            is_secondary,
+            content,
+            (cursor_byte, cursor_byte),
+        );
     }
 
     pub fn on_pane_text_changed(&mut self, is_secondary: bool, _tx: &mut Tx) {
@@ -427,7 +463,18 @@ impl RustNotesApp {
         } else {
             &mut self.primary_pane
         };
-        sync_editor_blocks(&mut pane.edit, &self.settings);
+        pane.ensure_parse_cache(&note_id, &self.settings);
+        if let Some(cached) = &pane.cached_parse {
+            let is_code_note = cached.header.kind == Some(KeywordKind::Code);
+            sync_editor_blocks_from_parsed(
+                &mut pane.edit,
+                is_code_note,
+                &cached.doc,
+                &cached.list_lines,
+            );
+        } else {
+            sync_editor_blocks(&mut pane.edit, &self.settings);
+        }
         pane.sync_cursor_tracking();
         self.refresh_pane_popovers(is_secondary);
         if self.find_bar.open {
@@ -2850,5 +2897,161 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(!rt.state.primary_pane.slash_menu_open);
         assert!(rt.find("slash-pop-primary").is_none());
+    }
+
+    #[test]
+    fn shortcuts_chain_bold_italic_inline_code_and_link_preserving_selection() {
+        let mut app = test_app();
+        let id = app.ephemeral[0].id.clone();
+        app.persist_note_by_id(&id, "say hello world");
+        app.sync_panes_to_notes();
+        let mut rt = test_runtime(app);
+        rt.click(PRIMARY_EDITOR_KEY);
+        rt.update(|s, _| {
+            s.primary_pane.edit.set_selection(4, 9);
+            s.primary_pane.sync_cursor_tracking();
+        });
+        rt.frame(1.0 / 60.0);
+
+        // Cmd+B then Cmd+I on selected "hello" -> "***hello***"
+        rt.key(KeyEvent { key: Key::Command('b'), mods: Mods::CMD });
+        rt.frame(2.0 / 60.0);
+        assert_eq!(rt.state.ephemeral[0].content, "say **hello** world");
+        assert_eq!(rt.state.primary_pane.edit.selected(), "hello");
+
+        rt.key(KeyEvent { key: Key::Command('i'), mods: Mods::CMD });
+        rt.frame(3.0 / 60.0);
+        assert_eq!(rt.state.ephemeral[0].content, "say ***hello*** world");
+        assert_eq!(rt.state.primary_pane.edit.selected(), "hello");
+
+        // Reset to "hello" selected -> Cmd+E wraps inline code
+        rt.update(|s, _| {
+            s.apply_pane_content_edit_with_selection(false, "hello".into(), (0, 5));
+        });
+        rt.frame(4.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Command('e'), mods: Mods::CMD });
+        rt.frame(5.0 / 60.0);
+        assert_eq!(rt.state.ephemeral[0].content, "`hello`");
+        assert_eq!(rt.state.primary_pane.edit.selected(), "hello");
+
+        // Reset to "hello" selected -> Cmd+K inserts "[hello](url)" with "url" selected
+        rt.update(|s, _| {
+            s.apply_pane_content_edit_with_selection(false, "hello".into(), (0, 5));
+        });
+        rt.frame(6.0 / 60.0);
+        rt.key(KeyEvent { key: Key::Command('k'), mods: Mods::CMD });
+        rt.frame(7.0 / 60.0);
+        assert_eq!(rt.state.ephemeral[0].content, "[hello](url)");
+        assert_eq!(rt.state.primary_pane.edit.selected(), "url");
+    }
+
+    #[test]
+    fn multiline_comment_toggle_and_single_line_heading_preserve_selection_and_column() {
+        let mut app = test_app();
+        let id = app.ephemeral[0].id.clone();
+        app.persist_note_by_id(&id, "alpha\nbeta\ngamma");
+        app.sync_panes_to_notes();
+        let mut rt = test_runtime(app);
+        rt.click(PRIMARY_EDITOR_KEY);
+
+        // Select across lines 0 and 1 ("alpha\nbeta") and toggle comments twice
+        rt.update(|s, _| {
+            s.primary_pane.edit.set_selection(0, 10);
+            s.primary_pane.sync_cursor_tracking();
+        });
+        rt.frame(1.0 / 60.0);
+
+        rt.key(KeyEvent { key: Key::Command('/'), mods: Mods::CMD });
+        rt.frame(2.0 / 60.0);
+        assert_eq!(rt.state.ephemeral[0].content, "// alpha\n// beta\ngamma");
+        assert_eq!(rt.state.primary_pane.edit.selected(), "// alpha\n// beta");
+
+        rt.key(KeyEvent { key: Key::Command('/'), mods: Mods::CMD });
+        rt.frame(3.0 / 60.0);
+        assert_eq!(rt.state.ephemeral[0].content, "alpha\nbeta\ngamma");
+        assert_eq!(rt.state.primary_pane.edit.selected(), "alpha\nbeta");
+
+        // Single-line Cmd+Shift+H preserves column offset ("al|pha" -> "# al|pha")
+        rt.update(|s, _| {
+            s.primary_pane.edit.set_caret(2);
+            s.primary_pane.sync_cursor_tracking();
+        });
+        rt.frame(4.0 / 60.0);
+
+        rt.key(KeyEvent {
+            key: Key::Command('h'),
+            mods: Mods {
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(5.0 / 60.0);
+        assert_eq!(rt.state.ephemeral[0].content, "# alpha\nbeta\ngamma");
+        assert_eq!(rt.state.primary_pane.edit.focus, 4);
+    }
+
+    #[test]
+    fn headless_rune_runtime_renders_rich_markdown_note_without_panics_or_a11y_warnings() {
+        let mut app = test_app();
+        let id = app.ephemeral[0].id.clone();
+        let rich = concat!(
+            "# Heading One\n",
+            "## Heading Two\n",
+            "> A thoughtful **blockquote** with `code`\n",
+            "Regular **bold**, *italic*, ~~strike~~, and [Docs](https://example.com/guide)\n",
+            "- Dash bullet\n",
+            "* Star bullet\n",
+            "  + Nested plus\n",
+            "---\n",
+            "```rs\n",
+            "/* multiline\n",
+            "   comment */\n",
+            "let x = 42;\n",
+            "```\n",
+            "Bare https://antinote.io/user-manual/guide"
+        );
+        app.persist_note_by_id(&id, rich);
+        app.sync_panes_to_notes();
+
+        let mut rt = test_runtime(app);
+        rt.enable_key_warnings();
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.primary_pane.cached_parse.is_some());
+        let blocks = rt.state.primary_pane.edit.blocks();
+        assert_eq!(blocks[2], rune::Block::Quote);
+        assert_eq!(blocks[4], rune::Block::Bullet(0));
+        assert_eq!(blocks[5], rune::Block::Bullet(0));
+        assert_eq!(blocks[6], rune::Block::Bullet(1));
+        assert_eq!(blocks[8], rune::Block::Code);
+        assert_eq!(blocks[9], rune::Block::Code);
+
+        // Move caret across constructs to exercise live-preview conceal/reveal transitions
+        for offset in [0, 20, 60, 120, rich.len()] {
+            rt.update(move |s, _| {
+                s.primary_pane.edit.set_caret(offset);
+                s.primary_pane.sync_cursor_tracking();
+            });
+            rt.frame(2.0 / 60.0);
+        }
+
+        let tree = rt.accessibility_json();
+        assert!(!tree.is_null(), "a11y tree must build cleanly");
+        assert!(
+            rt.key_warnings().is_none_or(|w| w.is_empty()),
+            "expected zero key warnings: {:?}",
+            rt.key_warnings()
+        );
+        assert!(
+            rt.live_only_warnings().is_empty(),
+            "expected zero live_only warnings: {:?}",
+            rt.live_only_warnings()
+        );
+        assert!(
+            rt.portal_warnings().is_empty(),
+            "expected zero portal warnings: {:?}",
+            rt.portal_warnings()
+        );
     }
 }

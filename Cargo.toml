@@ -19,6 +19,7 @@ arboard = "3.4"
 ureq = { version = "2.12", features = ["json"] }
 boa_engine = "0.20"
 thiserror = "2"
+pulldown-cmark = { version = "0.13", default-features = false }
 
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "5f247285e0524a0dce00b1ab65682428e6e19eb3" }

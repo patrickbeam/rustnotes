@@ -19,6 +19,15 @@ pub struct CodeToken {
     pub kind: TokenKind,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LexState {
+    #[default]
+    Normal,
+    BlockComment { depth: usize },
+    TripleString(u8),
+    BacktickString,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lang {
     Rust,
@@ -609,9 +618,76 @@ fn is_punctuation_byte(b: u8) -> bool {
     matches!(b, b'(' | b')' | b'[' | b']' | b'{' | b'}' | b',' | b';' | b'.' | b'@' | b'#')
 }
 
-pub fn tokenize_line(line: &str, language: &str) -> Vec<CodeToken> {
+fn scan_block_comment(
+    bytes: &[u8],
+    start: usize,
+    initial_depth: usize,
+    nested: bool,
+) -> (usize, LexState) {
+    let mut i = start;
+    let mut depth = initial_depth.max(1);
+    let len = bytes.len();
+    while i < len {
+        if nested && bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            depth += 1;
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                return (i, LexState::Normal);
+            }
+            continue;
+        }
+        i += 1;
+    }
+    (len, LexState::BlockComment { depth })
+}
+
+fn scan_triple_string(bytes: &[u8], start: usize, quote: u8) -> (usize, LexState) {
+    let mut i = start;
+    let len = bytes.len();
+    while i < len {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(len);
+            continue;
+        }
+        if bytes[i] == quote
+            && bytes.get(i + 1) == Some(&quote)
+            && bytes.get(i + 2) == Some(&quote)
+        {
+            return (i + 3, LexState::Normal);
+        }
+        i += 1;
+    }
+    (len, LexState::TripleString(quote))
+}
+
+fn scan_backtick_string(bytes: &[u8], start: usize, allow_escapes: bool) -> (usize, LexState) {
+    let mut i = start;
+    let len = bytes.len();
+    while i < len {
+        if allow_escapes && bytes[i] == b'\\' {
+            i = (i + 2).min(len);
+            continue;
+        }
+        if bytes[i] == b'`' {
+            return (i + 1, LexState::Normal);
+        }
+        i += 1;
+    }
+    (len, LexState::BacktickString)
+}
+
+pub fn tokenize_line_with_state(
+    line: &str,
+    language: &str,
+    state: LexState,
+) -> (Vec<CodeToken>, LexState) {
     if line.is_empty() {
-        return Vec::new();
+        return (Vec::new(), state);
     }
 
     let lang = classify_language(language);
@@ -619,11 +695,48 @@ pub fn tokenize_line(line: &str, language: &str) -> Vec<CodeToken> {
     let len = bytes.len();
     let mut out = Vec::new();
     let mut i = 0;
+    let mut state = state;
 
     let hash_comments = matches!(lang, Lang::Python | Lang::Shell);
     let dash_comments = matches!(lang, Lang::Sql);
-    let slash_comments = !matches!(lang, Lang::Python | Lang::Shell | Lang::Sql | Lang::Json);
-    let backtick_strings = matches!(lang, Lang::JsTs | Lang::Go | Lang::Shell);
+    let slash_line_comments = !matches!(lang, Lang::Python | Lang::Shell | Lang::Sql | Lang::Json);
+    let block_comments = matches!(
+        lang,
+        Lang::Rust
+            | Lang::JsTs
+            | Lang::Go
+            | Lang::CCpp
+            | Lang::JavaLike
+            | Lang::Generic
+            | Lang::Sql
+    );
+    let nested_block_comments = lang == Lang::Rust;
+    let triple_strings = lang == Lang::Python;
+    let multiline_backtick_strings = matches!(lang, Lang::JsTs | Lang::Go);
+    let shell_backticks = lang == Lang::Shell;
+
+    match state {
+        LexState::Normal => {}
+        LexState::BlockComment { depth } => {
+            let (end, next_state) = scan_block_comment(bytes, 0, depth, nested_block_comments);
+            push_token(&mut out, 0..end, TokenKind::Comment);
+            i = end;
+            state = next_state;
+        }
+        LexState::TripleString(quote) => {
+            let (end, next_state) = scan_triple_string(bytes, 0, quote);
+            push_token(&mut out, 0..end, TokenKind::StringLit);
+            i = end;
+            state = next_state;
+        }
+        LexState::BacktickString => {
+            let allow_escapes = lang == Lang::JsTs;
+            let (end, next_state) = scan_backtick_string(bytes, 0, allow_escapes);
+            push_token(&mut out, 0..end, TokenKind::StringLit);
+            i = end;
+            state = next_state;
+        }
+    }
 
     while i < len {
         let b = bytes[i];
@@ -646,18 +759,30 @@ pub fn tokenize_line(line: &str, language: &str) -> Vec<CodeToken> {
             push_token(&mut out, i..len, TokenKind::Comment);
             break;
         }
-        if slash_comments && b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+        if slash_line_comments && b == b'/' && bytes.get(i + 1) == Some(&b'/') {
             push_token(&mut out, i..len, TokenKind::Comment);
             break;
         }
-        if slash_comments && b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+        if block_comments && b == b'/' && bytes.get(i + 1) == Some(&b'*') {
             let start = i;
-            i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = if i + 1 < len { i + 2 } else { len };
-            push_token(&mut out, start..i, TokenKind::Comment);
+            let (end, next_state) = scan_block_comment(bytes, i + 2, 1, nested_block_comments);
+            push_token(&mut out, start..end, TokenKind::Comment);
+            i = end;
+            state = next_state;
+            continue;
+        }
+
+        // Triple-quoted strings in Python
+        if triple_strings
+            && (b == b'"' || b == b'\'')
+            && bytes.get(i + 1) == Some(&b)
+            && bytes.get(i + 2) == Some(&b)
+        {
+            let start = i;
+            let (end, next_state) = scan_triple_string(bytes, i + 3, b);
+            push_token(&mut out, start..end, TokenKind::StringLit);
+            i = end;
+            state = next_state;
             continue;
         }
 
@@ -690,7 +815,16 @@ pub fn tokenize_line(line: &str, language: &str) -> Vec<CodeToken> {
                 continue;
             }
         }
-        if backtick_strings && b == b'`' {
+        if multiline_backtick_strings && b == b'`' {
+            let start = i;
+            let allow_escapes = lang == Lang::JsTs;
+            let (end, next_state) = scan_backtick_string(bytes, i + 1, allow_escapes);
+            push_token(&mut out, start..end, TokenKind::StringLit);
+            i = end;
+            state = next_state;
+            continue;
+        }
+        if shell_backticks && b == b'`' {
             let end = scan_quoted_string(bytes, i, b'`');
             push_token(&mut out, i..end, TokenKind::StringLit);
             i = end;
@@ -766,7 +900,10 @@ pub fn tokenize_line(line: &str, language: &str) -> Vec<CodeToken> {
         if is_operator_byte(b) {
             let start = i;
             while i < len && is_operator_byte(bytes[i]) {
-                if slash_comments && bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*')) {
+                if slash_line_comments && bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                    break;
+                }
+                if block_comments && bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
                     break;
                 }
                 if dash_comments && bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
@@ -792,7 +929,22 @@ pub fn tokenize_line(line: &str, language: &str) -> Vec<CodeToken> {
         i += ch_len;
     }
 
+    (out, state)
+}
+
+pub fn tokenize_lines(lines: &[&str], language: &str) -> Vec<Vec<CodeToken>> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut state = LexState::Normal;
+    for &line in lines {
+        let (tokens, next_state) = tokenize_line_with_state(line, language, state);
+        out.push(tokens);
+        state = next_state;
+    }
     out
+}
+
+pub fn tokenize_line(line: &str, language: &str) -> Vec<CodeToken> {
+    tokenize_line_with_state(line, language, LexState::Normal).0
 }
 
 #[cfg(test)]
@@ -853,5 +1005,105 @@ mod tests {
         let pairs = token_pairs(line, "rs");
         assert!(pairs.contains(&("'a", TokenKind::TypeName)));
         assert!(pairs.contains(&("'x'", TokenKind::StringLit)));
+    }
+
+    #[test]
+    fn tokenizes_multiline_and_nested_block_comments() {
+        // Nested Rust block comment across lines + blank line
+        let rust_lines = [
+            "/* outer /* inner",
+            "",
+            "still inner */ still outer",
+            "end */ let x = 1;",
+        ];
+        let tokenized = tokenize_lines(&rust_lines, "rust");
+        assert_eq!(tokenized[0], vec![CodeToken { range: 0..rust_lines[0].len(), kind: TokenKind::Comment }]);
+        assert!(tokenized[1].is_empty());
+        assert_eq!(tokenized[2], vec![CodeToken { range: 0..rust_lines[2].len(), kind: TokenKind::Comment }]);
+        let last_pairs: Vec<(&str, TokenKind)> = tokenized[3]
+            .iter()
+            .map(|t| (&rust_lines[3][t.range.clone()], t.kind))
+            .collect();
+        assert_eq!(last_pairs[0], ("end */", TokenKind::Comment));
+        assert!(last_pairs.contains(&("let", TokenKind::Keyword)));
+        assert!(last_pairs.contains(&("1", TokenKind::Number)));
+
+        // Non-nested SQL block comment across lines
+        let sql_lines = ["/* header", "still comment */ SELECT 1"];
+        let sql_toks = tokenize_lines(&sql_lines, "sql");
+        assert_eq!(sql_toks[0], vec![CodeToken { range: 0..sql_lines[0].len(), kind: TokenKind::Comment }]);
+        let sql_last: Vec<(&str, TokenKind)> = sql_toks[1]
+            .iter()
+            .map(|t| (&sql_lines[1][t.range.clone()], t.kind))
+            .collect();
+        assert_eq!(sql_last[0], ("still comment */", TokenKind::Comment));
+        assert!(sql_last.contains(&("SELECT", TokenKind::Keyword)));
+    }
+
+    #[test]
+    fn tokenizes_multiline_python_triple_quoted_docstrings() {
+        let lines = [
+            "def f():",
+            "    \"\"\"line one",
+            "    line two",
+            "    end\"\"\" + 1",
+        ];
+        let tokenized = tokenize_lines(&lines, "python");
+        assert!(tokenized[0]
+            .iter()
+            .any(|t| &lines[0][t.range.clone()] == "def" && t.kind == TokenKind::Keyword));
+        assert!(tokenized[1]
+            .iter()
+            .any(|t| &lines[1][t.range.clone()] == "\"\"\"line one" && t.kind == TokenKind::StringLit));
+        assert_eq!(
+            tokenized[2],
+            vec![CodeToken {
+                range: 0..lines[2].len(),
+                kind: TokenKind::StringLit
+            }]
+        );
+        let last_pairs: Vec<(&str, TokenKind)> = tokenized[3]
+            .iter()
+            .map(|t| (&lines[3][t.range.clone()], t.kind))
+            .collect();
+        assert_eq!(last_pairs[0], ("    end\"\"\"", TokenKind::StringLit));
+        assert!(last_pairs.contains(&("1", TokenKind::Number)));
+    }
+
+    #[test]
+    fn tokenizes_multiline_js_template_and_go_raw_backtick_strings() {
+        let js_lines = [
+            "const s = `multiline",
+            r"still \`inside\` template",
+            "done`; let n = 2;",
+        ];
+        let js_toks = tokenize_lines(&js_lines, "ts");
+        assert!(js_toks[0]
+            .iter()
+            .any(|t| &js_lines[0][t.range.clone()] == "`multiline" && t.kind == TokenKind::StringLit));
+        assert_eq!(
+            js_toks[1],
+            vec![CodeToken {
+                range: 0..js_lines[1].len(),
+                kind: TokenKind::StringLit
+            }]
+        );
+        let js_last: Vec<(&str, TokenKind)> = js_toks[2]
+            .iter()
+            .map(|t| (&js_lines[2][t.range.clone()], t.kind))
+            .collect();
+        assert_eq!(js_last[0], ("done`", TokenKind::StringLit));
+        assert!(js_last.contains(&("let", TokenKind::Keyword)));
+        assert!(js_last.contains(&("2", TokenKind::Number)));
+
+        // Go raw backtick string does not escape backslashes
+        let go_lines = [r"s := `raw\", r"\`; n := 3"];
+        let go_toks = tokenize_lines(&go_lines, "go");
+        let go_last: Vec<(&str, TokenKind)> = go_toks[1]
+            .iter()
+            .map(|t| (&go_lines[1][t.range.clone()], t.kind))
+            .collect();
+        assert_eq!(go_last[0], (r"\`", TokenKind::StringLit));
+        assert!(go_last.contains(&("3", TokenKind::Number)));
     }
 }
