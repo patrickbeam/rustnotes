@@ -1,14 +1,23 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use crate::engine::markdown::{classify_line, LineKind};
+use crate::engine::markdown::{parse_document, LineKind, ParsedDocument};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetectedLink {
     pub range: Range<usize>,
+    pub label_range: Range<usize>,
     pub full_url: String,
     pub short_display: String,
     pub duplicate_index: Option<usize>,
+    pub is_markdown_link: bool,
+}
+
+struct RawDetectedLink {
+    range: Range<usize>,
+    label_range: Range<usize>,
+    full_url: String,
+    is_markdown_link: bool,
 }
 
 fn trim_trailing_url_punct(raw: &str) -> &str {
@@ -79,22 +88,26 @@ fn shorten_url(full_url: &str) -> String {
     }
 }
 
-fn scan_line_for_links(
+fn skip_range_at(skip_ranges: &[Range<usize>], abs_pos: usize) -> Option<&Range<usize>> {
+    skip_ranges
+        .iter()
+        .find(|r| abs_pos >= r.start && abs_pos < r.end)
+}
+
+fn scan_line_for_bare_urls(
     line: &str,
     line_offset: usize,
-    counts: &mut HashMap<String, usize>,
-    out: &mut Vec<DetectedLink>,
+    skip_ranges: &[Range<usize>],
+    out: &mut Vec<RawDetectedLink>,
 ) {
     let bytes = line.as_bytes();
     let mut i = 0;
 
     while i < bytes.len() {
-        if bytes[i] == b'`' {
-            if let Some(close_rel) = line[i + 1..].find('`') {
-                i = i + 1 + close_rel + 1;
-                continue;
-            }
-            i += 1;
+        let abs = line_offset + i;
+        if let Some(skip) = skip_range_at(skip_ranges, abs) {
+            let next_i = skip.end.saturating_sub(line_offset).min(bytes.len());
+            i = next_i.max(i + 1);
             continue;
         }
 
@@ -115,6 +128,9 @@ fn scan_line_for_links(
             if !prev_alnum {
                 let mut end = i + slen;
                 while end < bytes.len() {
+                    if skip_range_at(skip_ranges, line_offset + end).is_some() {
+                        break;
+                    }
                     let b = bytes[end];
                     if b.is_ascii_whitespace()
                         || matches!(b, b'<' | b'>' | b'"' | b'\'' | b'`')
@@ -126,21 +142,12 @@ fn scan_line_for_links(
                 let candidate = trim_trailing_url_punct(&line[i..end]);
                 let after_scheme = &candidate[slen..];
                 if !after_scheme.is_empty() && !after_scheme.starts_with('/') {
-                    let full_url = candidate.to_string();
-                    let entry = counts.entry(full_url.clone()).or_insert(0);
-                    *entry += 1;
-                    let count = *entry;
-                    let base_short = shorten_url(&full_url);
-                    let (short_display, duplicate_index) = if count > 1 {
-                        (format!("{base_short} [{count}]"), Some(count))
-                    } else {
-                        (base_short, None)
-                    };
-                    out.push(DetectedLink {
-                        range: (line_offset + i)..(line_offset + i + candidate.len()),
-                        full_url,
-                        short_display,
-                        duplicate_index,
+                    let range = (line_offset + i)..(line_offset + i + candidate.len());
+                    out.push(RawDetectedLink {
+                        label_range: range.clone(),
+                        range,
+                        full_url: candidate.to_string(),
+                        is_markdown_link: false,
                     });
                     i += candidate.len();
                     continue;
@@ -153,27 +160,93 @@ fn scan_line_for_links(
     }
 }
 
-pub fn detect_links(content: &str, disabled: bool) -> Vec<DetectedLink> {
+pub fn detect_links_from_doc(
+    content: &str,
+    doc: &ParsedDocument,
+    disabled: bool,
+) -> Vec<DetectedLink> {
     if disabled || content.is_empty() {
         return Vec::new();
     }
 
-    let mut out = Vec::new();
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    let mut in_fence = false;
-    let mut offset = 0;
+    let mut skip_ranges: Vec<Range<usize>> =
+        Vec::with_capacity(doc.inline_code_spans.len() + doc.links.len());
+    for (outer, _inner) in &doc.inline_code_spans {
+        skip_ranges.push(outer.clone());
+    }
+    for link in &doc.links {
+        skip_ranges.push(link.full_range.clone());
+    }
+    skip_ranges.sort_by_key(|r| (r.start, r.end));
 
-    for raw_line in content.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if classify_line(line) == LineKind::CodeFence {
-            in_fence = !in_fence;
-        } else if !in_fence {
-            scan_line_for_links(line, offset, &mut counts, &mut out);
+    let mut candidates: Vec<RawDetectedLink> = Vec::with_capacity(doc.links.len());
+    for link in &doc.links {
+        candidates.push(RawDetectedLink {
+            range: link.full_range.clone(),
+            label_range: link.label_range.clone(),
+            full_url: link.url.clone(),
+            is_markdown_link: link.is_markdown_link,
+        });
+    }
+
+    for line in &doc.lines {
+        if !matches!(
+            line.kind,
+            LineKind::Normal | LineKind::Heading(_) | LineKind::BlockQuote
+        ) {
+            continue;
         }
-        offset += raw_line.len() + 1;
+        if line.body_start >= line.range.end || line.range.end > content.len() {
+            continue;
+        }
+        let body = &content[line.body_start..line.range.end];
+        scan_line_for_bare_urls(body, line.body_start, &skip_ranges, &mut candidates);
+    }
+
+    candidates.sort_by_key(|c| (c.range.start, c.range.end));
+
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut out = Vec::with_capacity(candidates.len());
+    for c in candidates {
+        let (short_display, duplicate_index) = if c.is_markdown_link {
+            let label = content.get(c.label_range.clone()).unwrap_or("");
+            let display = if !label.is_empty() {
+                label.to_string()
+            } else {
+                shorten_url(&c.full_url)
+            };
+            (display, None)
+        } else {
+            let entry = counts.entry(c.full_url.clone()).or_insert(0);
+            *entry += 1;
+            let count = *entry;
+            let base_short = shorten_url(&c.full_url);
+            if count > 1 {
+                (format!("{base_short} [{count}]"), Some(count))
+            } else {
+                (base_short, None)
+            }
+        };
+
+        out.push(DetectedLink {
+            range: c.range,
+            label_range: c.label_range,
+            full_url: c.full_url,
+            short_display,
+            duplicate_index,
+            is_markdown_link: c.is_markdown_link,
+        });
     }
 
     out
+}
+
+pub fn detect_links(content: &str, disabled: bool) -> Vec<DetectedLink> {
+    if disabled || content.is_empty() {
+        return Vec::new();
+    }
+    let doc = parse_document(content, false, false);
+    detect_links_from_doc(content, &doc, false)
 }
 
 pub fn link_at_offset(links: &[DetectedLink], byte_offset: usize) -> Option<&DetectedLink> {
@@ -236,5 +309,45 @@ mod tests {
             links[0].full_url,
             "https://en.wikipedia.org/wiki/Rust_(programming_language)"
         );
+    }
+
+    #[test]
+    fn detects_markdown_links_without_double_detecting_bare_urls() {
+        let content = "See [Docs](https://example.com/guide) and https://example.com/raw";
+        let links = detect_links(content, false);
+        assert_eq!(links.len(), 2);
+
+        assert!(links[0].is_markdown_link);
+        assert_eq!(&content[links[0].range.clone()], "[Docs](https://example.com/guide)");
+        assert_eq!(&content[links[0].label_range.clone()], "Docs");
+        assert_eq!(links[0].full_url, "https://example.com/guide");
+        assert_eq!(links[0].short_display, "Docs");
+        assert_eq!(links[0].duplicate_index, None);
+
+        assert!(!links[1].is_markdown_link);
+        assert_eq!(&content[links[1].range.clone()], "https://example.com/raw");
+        assert_eq!(links[1].label_range, links[1].range);
+        assert_eq!(links[1].full_url, "https://example.com/raw");
+        assert_eq!(links[1].short_display, "example.com/raw");
+    }
+
+    #[test]
+    fn skips_multi_backtick_inline_code_and_tilde_or_four_backtick_fences() {
+        let content = concat!(
+            "Inline ``https://ignored.example/multi``\n",
+            "~~~txt\n",
+            "https://ignored.example/tilde\n",
+            "~~~\n",
+            "````md\n",
+            "```\n",
+            "https://ignored.example/four-backtick\n",
+            "```\n",
+            "````\n",
+            "Visible https://kept.example/ok"
+        );
+        let links = detect_links(content, false);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].full_url, "https://kept.example/ok");
+        assert!(!links[0].is_markdown_link);
     }
 }

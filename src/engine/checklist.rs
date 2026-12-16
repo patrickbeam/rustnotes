@@ -1,4 +1,7 @@
 use crate::domain::settings::{CheckedItemAction, ListStyle, Settings};
+use crate::engine::markdown::{
+    classify_line, find_code_fence_blocks_detailed, CodeFenceBlock, LineKind,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LineMarkerKind {
@@ -65,11 +68,29 @@ fn split_indent(line: &str) -> (usize, &str, &str) {
 }
 
 fn is_heading_rest(rest: &str) -> bool {
-    rest.starts_with("# ") || rest.starts_with("## ") || rest.starts_with("### ")
+    matches!(classify_line(rest), LineKind::Heading(_))
 }
 
 fn is_comment_rest(rest: &str) -> bool {
     rest.starts_with("//")
+}
+
+fn is_non_list_rest(rest: &str) -> bool {
+    rest.trim().is_empty()
+        || matches!(
+            classify_line(rest),
+            LineKind::Heading(_)
+                | LineKind::Comment
+                | LineKind::BlockQuote
+                | LineKind::HorizontalRule
+                | LineKind::CodeFence
+        )
+}
+
+fn is_line_in_code_fence(fences: &[CodeFenceBlock], line_index: usize) -> bool {
+    fences
+        .iter()
+        .any(|b| line_index >= b.start_line && line_index <= b.end_line)
 }
 
 fn parse_raw_marker(rest: &str) -> Option<RawMarker<'_>> {
@@ -111,12 +132,14 @@ fn parse_raw_marker(rest: &str) -> Option<RawMarker<'_>> {
         }
     }
 
-    if let Some(text) = rest.strip_prefix("- ") {
-        return Some(RawMarker {
-            kind: RawMarkerKind::Bullet,
-            prefix: "- ",
-            text,
-        });
+    for prefix in ["- ", "* ", "+ "] {
+        if let Some(text) = rest.strip_prefix(prefix) {
+            return Some(RawMarker {
+                kind: RawMarkerKind::Bullet,
+                prefix,
+                text,
+            });
+        }
     }
 
     let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
@@ -195,6 +218,11 @@ pub fn parse_list_lines(
     settings: &Settings,
 ) -> Vec<ParsedListLine> {
     let lines = split_lines(content);
+    let fences = if is_code_keyword {
+        Vec::new()
+    } else {
+        find_code_fence_blocks_detailed(content)
+    };
     let mut out = Vec::with_capacity(lines.len());
     let mut implicit_num_stack: Vec<(usize, usize)> = Vec::new();
 
@@ -228,7 +256,20 @@ pub fn parse_list_lines(
             continue;
         }
 
-        if is_comment || is_heading || rest.trim().is_empty() {
+        if is_line_in_code_fence(&fences, line_index) {
+            implicit_num_stack.clear();
+            out.push(ParsedListLine {
+                line_index,
+                indent_level,
+                marker: None,
+                text: rest.to_string(),
+                is_comment: false,
+                is_heading: false,
+            });
+            continue;
+        }
+
+        if is_non_list_rest(rest) {
             implicit_num_stack.clear();
             out.push(ParsedListLine {
                 line_index,
@@ -343,12 +384,21 @@ pub fn parse_list_lines(
     out
 }
 
-fn is_list_group_member(line: &str, line_index: usize, is_list_keyword: bool, settings: &Settings) -> bool {
+fn is_list_group_member(
+    line: &str,
+    line_index: usize,
+    is_list_keyword: bool,
+    fences: &[CodeFenceBlock],
+    settings: &Settings,
+) -> bool {
     if is_list_keyword && line_index == 0 {
         return false;
     }
+    if is_line_in_code_fence(fences, line_index) {
+        return false;
+    }
     let (_lvl, _indent, rest) = split_indent(line);
-    if rest.trim().is_empty() || is_comment_rest(rest) || is_heading_rest(rest) {
+    if is_non_list_rest(rest) {
         return false;
     }
     if is_list_keyword {
@@ -377,66 +427,132 @@ pub fn toggle_check_line(
     is_list_keyword: bool,
     settings: &Settings,
 ) -> String {
+    toggle_check_lines(content, line_index, line_index, is_list_keyword, settings)
+}
+
+pub fn toggle_check_lines(
+    content: &str,
+    start_line: usize,
+    end_line: usize,
+    is_list_keyword: bool,
+    settings: &Settings,
+) -> String {
     let mut lines: Vec<String> = split_lines(content).into_iter().map(str::to_string).collect();
-    if line_index >= lines.len() {
+    if lines.is_empty() {
         return content.to_string();
     }
-    if is_list_keyword && line_index == 0 {
-        return content.to_string();
-    }
-
-    let (indent, rest) = {
-        let (_lvl, indent, rest) = split_indent(&lines[line_index]);
-        (indent.to_string(), rest.to_string())
+    let (lo, hi) = if start_line <= end_line {
+        (start_line, end_line)
+    } else {
+        (end_line, start_line)
     };
+    if lo >= lines.len() {
+        return content.to_string();
+    }
+    let hi = hi.min(lines.len() - 1);
+    let fences = find_code_fence_blocks_detailed(content);
 
-    if rest.trim().is_empty() || is_comment_rest(&rest) || is_heading_rest(&rest) {
+    // Collect eligible lines in lo..=hi and their current checked state.
+    let mut eligible: Vec<(usize, bool)> = Vec::new();
+    for (idx, line) in lines.iter().enumerate().take(hi + 1).skip(lo) {
+        if (is_list_keyword && idx == 0) || is_line_in_code_fence(&fences, idx) {
+            continue;
+        }
+        let (_lvl, _indent, rest) = split_indent(line);
+        if is_non_list_rest(rest) {
+            continue;
+        }
+        if let Some(raw) = parse_raw_marker(rest) {
+            if let RawMarkerKind::Checkbox { checked, .. } = raw.kind {
+                eligible.push((idx, checked));
+            }
+        } else if is_list_keyword {
+            eligible.push((idx, false));
+        }
+    }
+
+    if eligible.is_empty() {
         return content.to_string();
     }
 
-    let newly_checked = if let Some(raw) = parse_raw_marker(&rest) {
-        match raw.kind {
-            RawMarkerKind::Checkbox { checked, dashed } => {
-                let new_checked = !checked;
-                let new_prefix = match (dashed, new_checked) {
+    let target_checked = !eligible.iter().all(|&(_, checked)| checked);
+    let mut newly_checked = vec![false; lines.len()];
+    let mut any_newly_checked = false;
+
+    for (idx, was_checked) in eligible {
+        if was_checked == target_checked {
+            continue;
+        }
+        let (indent, rest) = {
+            let (_lvl, indent, rest) = split_indent(&lines[idx]);
+            (indent.to_string(), rest.to_string())
+        };
+        if let Some(raw) = parse_raw_marker(&rest) {
+            if let RawMarkerKind::Checkbox { dashed, .. } = raw.kind {
+                let new_prefix = match (dashed, target_checked) {
                     (true, true) => "- [x] ",
                     (true, false) => "- [ ] ",
                     (false, true) => "[x] ",
                     (false, false) => "[] ",
                 };
-                lines[line_index] = format!("{indent}{new_prefix}{}", raw.text);
-                new_checked
+                lines[idx] = format!("{indent}{new_prefix}{}", raw.text);
+                if target_checked {
+                    newly_checked[idx] = true;
+                    any_newly_checked = true;
+                }
             }
-            _ => return content.to_string(),
+        } else if is_list_keyword && target_checked {
+            lines[idx] = format!("{indent}[x] {rest}");
+            newly_checked[idx] = true;
+            any_newly_checked = true;
         }
-    } else if is_list_keyword {
-        lines[line_index] = format!("{indent}[x] {rest}");
-        true
-    } else {
-        return content.to_string();
-    };
+    }
 
-    if newly_checked {
+    if any_newly_checked {
         match settings.checked_item_action {
             CheckedItemAction::StayInPlace => {}
             CheckedItemAction::Delete => {
-                lines.remove(line_index);
+                for idx in (0..lines.len()).rev() {
+                    if newly_checked[idx] {
+                        lines.remove(idx);
+                    }
+                }
             }
             CheckedItemAction::MoveToBottom => {
-                let mut group_end = line_index;
-                while group_end + 1 < lines.len()
-                    && is_list_group_member(
-                        &lines[group_end + 1],
-                        group_end + 1,
-                        is_list_keyword,
-                        settings,
-                    )
-                {
-                    group_end += 1;
-                }
-                if group_end > line_index {
-                    let item = lines.remove(line_index);
-                    lines.insert(group_end, item);
+                let mut i = 0;
+                while i < lines.len() {
+                    if !newly_checked[i] {
+                        i += 1;
+                        continue;
+                    }
+                    let mut group_end = i;
+                    while group_end + 1 < lines.len()
+                        && is_list_group_member(
+                            &lines[group_end + 1],
+                            group_end + 1,
+                            is_list_keyword,
+                            &fences,
+                            settings,
+                        )
+                    {
+                        group_end += 1;
+                    }
+                    if group_end > i {
+                        let mut stayed = Vec::with_capacity(group_end - i + 1);
+                        let mut moved = Vec::new();
+                        for idx in i..=group_end {
+                            if newly_checked[idx] {
+                                moved.push(lines[idx].clone());
+                            } else {
+                                stayed.push(lines[idx].clone());
+                            }
+                        }
+                        stayed.extend(moved);
+                        for (offset, item) in stayed.into_iter().enumerate() {
+                            lines[i + offset] = item;
+                        }
+                    }
+                    i = group_end + 1;
                 }
             }
         }
@@ -458,10 +574,14 @@ pub fn apply_check_trigger_if_typed(
     if line_index >= lines.len() {
         return None;
     }
+    let fences = find_code_fence_blocks_detailed(content);
+    if is_line_in_code_fence(&fences, line_index) {
+        return None;
+    }
     let trigger = settings.list_check_trigger.as_str();
     let line = &lines[line_index];
     let (_lvl, _indent, rest) = split_indent(line);
-    if is_comment_rest(rest) || is_heading_rest(rest) {
+    if is_non_list_rest(rest) {
         return None;
     }
 
@@ -495,11 +615,16 @@ pub fn handle_enter_in_list(
         return None;
     }
 
+    let fences = find_code_fence_blocks_detailed(content);
+    if is_line_in_code_fence(&fences, line_index) {
+        return None;
+    }
+
     let (indent, rest) = {
         let (_lvl, indent, rest) = split_indent(&lines[line_index]);
         (indent.to_string(), rest.to_string())
     };
-    if is_comment_rest(&rest) || is_heading_rest(&rest) {
+    if is_non_list_rest(&rest) {
         return None;
     }
 
@@ -535,7 +660,7 @@ pub fn handle_enter_in_list(
                 format!("{indent}[] ")
             }
         }
-        RawMarkerKind::Bullet => format!("{indent}- "),
+        RawMarkerKind::Bullet => format!("{indent}{}", raw.prefix),
         RawMarkerKind::Numbered { number } => format!("{indent}{}. ", number + 1),
     };
 
@@ -553,12 +678,18 @@ pub fn renumber_lists(content: &str) -> String {
         return String::new();
     }
     let lines = split_lines(content);
+    let fences = find_code_fence_blocks_detailed(content);
     let mut out = Vec::with_capacity(lines.len());
     let mut stack: Vec<(usize, usize)> = Vec::new();
 
-    for line in lines {
+    for (line_index, line) in lines.into_iter().enumerate() {
+        if is_line_in_code_fence(&fences, line_index) {
+            stack.clear();
+            out.push(line.to_string());
+            continue;
+        }
         let (indent_level, indent, rest) = split_indent(line);
-        if rest.trim().is_empty() || is_comment_rest(rest) || is_heading_rest(rest) {
+        if is_non_list_rest(rest) {
             stack.clear();
             out.push(line.to_string());
             continue;
@@ -595,26 +726,62 @@ pub fn renumber_lists(content: &str) -> String {
 }
 
 pub fn indent_line(content: &str, line_index: usize) -> String {
+    indent_lines(content, line_index, line_index)
+}
+
+pub fn indent_lines(content: &str, start_line: usize, end_line: usize) -> String {
     let mut lines: Vec<String> = split_lines(content).into_iter().map(str::to_string).collect();
-    if line_index >= lines.len() {
+    if lines.is_empty() {
         return content.to_string();
     }
-    lines[line_index].insert_str(0, "  ");
+    let (lo, hi) = if start_line <= end_line {
+        (start_line, end_line)
+    } else {
+        (end_line, start_line)
+    };
+    if lo >= lines.len() {
+        return content.to_string();
+    }
+    let hi = hi.min(lines.len() - 1);
+    let multi = lo < hi;
+    let has_non_empty = lines[lo..=hi].iter().any(|l| !l.trim().is_empty());
+
+    for line in &mut lines[lo..=hi] {
+        if multi && has_non_empty && line.trim().is_empty() {
+            continue;
+        }
+        line.insert_str(0, "  ");
+    }
     lines.join("\n")
 }
 
 pub fn outdent_line(content: &str, line_index: usize) -> String {
+    outdent_lines(content, line_index, line_index)
+}
+
+pub fn outdent_lines(content: &str, start_line: usize, end_line: usize) -> String {
     let mut lines: Vec<String> = split_lines(content).into_iter().map(str::to_string).collect();
-    if line_index >= lines.len() {
+    if lines.is_empty() {
         return content.to_string();
     }
-    let line = &lines[line_index];
-    if let Some(stripped) = line.strip_prefix('\t') {
-        lines[line_index] = stripped.to_string();
-    } else if let Some(stripped) = line.strip_prefix("  ") {
-        lines[line_index] = stripped.to_string();
-    } else if let Some(stripped) = line.strip_prefix(' ') {
-        lines[line_index] = stripped.to_string();
+    let (lo, hi) = if start_line <= end_line {
+        (start_line, end_line)
+    } else {
+        (end_line, start_line)
+    };
+    if lo >= lines.len() {
+        return content.to_string();
+    }
+    let hi = hi.min(lines.len() - 1);
+
+    for line in &mut lines[lo..=hi] {
+        if let Some(stripped) = line.strip_prefix('\t') {
+            *line = stripped.to_string();
+        } else if let Some(stripped) = line.strip_prefix("  ") {
+            *line = stripped.to_string();
+        } else if let Some(stripped) = line.strip_prefix(' ') {
+            *line = stripped.to_string();
+        }
     }
     lines.join("\n")
 }
@@ -840,5 +1007,121 @@ mod tests {
         assert_eq!(s3, "1. alpha\n2. beta");
         let s4 = cycle_list_marker(&s3, 0, 1);
         assert_eq!(s4, "[] alpha\n[] beta");
+    }
+
+    #[test]
+    fn ignores_list_markers_inside_fenced_code_blocks() {
+        let settings = Settings::default();
+        let content = concat!(
+            "- outside\n",
+            "```markdown\n",
+            "- inside bullet\n",
+            "[] inside checkbox\n",
+            "5. inside numbered\n",
+            "```\n",
+            "~~~yaml\n",
+            "- inside tilde\n",
+            "~~~\n",
+            "1. after"
+        );
+        let parsed = parse_list_lines(content, false, false, &settings);
+        assert_eq!(parsed[0].marker, Some(LineMarkerKind::Bullet));
+        for line in &parsed[1..=8] {
+            assert_eq!(
+                line.marker, None,
+                "expected no marker inside code fence at line {}",
+                line.line_index
+            );
+        }
+        assert_eq!(
+            parsed[9].marker,
+            Some(LineMarkerKind::Numbered {
+                number: 1,
+                display_label: "1.".into()
+            })
+        );
+
+        // renumber_lists, toggle_check_line, and handle_enter_in_list ignore fenced code
+        assert_eq!(renumber_lists(content), content);
+        assert_eq!(toggle_check_line(content, 3, false, &settings), content);
+        assert_eq!(handle_enter_in_list(content, 2, false, &settings), None);
+    }
+
+    #[test]
+    fn supports_star_and_plus_bullets_and_preserves_marker_on_enter() {
+        let settings = Settings::default();
+        let content = "* star item\n+ plus item\n- dash item";
+        let parsed = parse_list_lines(content, false, false, &settings);
+        assert_eq!(parsed[0].marker, Some(LineMarkerKind::Bullet));
+        assert_eq!(parsed[0].text, "star item");
+        assert_eq!(parsed[1].marker, Some(LineMarkerKind::Bullet));
+        assert_eq!(parsed[1].text, "plus item");
+        assert_eq!(parsed[2].marker, Some(LineMarkerKind::Bullet));
+        assert_eq!(parsed[2].text, "dash item");
+
+        assert_eq!(
+            handle_enter_in_list("* star item", 0, false, &settings).as_deref(),
+            Some("* star item\n* ")
+        );
+        assert_eq!(
+            handle_enter_in_list("+ plus item", 0, false, &settings).as_deref(),
+            Some("+ plus item\n+ ")
+        );
+        assert_eq!(cycle_list_marker("* star item", 0, 0), "1. star item");
+        assert_eq!(cycle_list_marker("[] item", 0, 0), "- item");
+    }
+
+    #[test]
+    fn skips_headings_h1_to_h6_blockquotes_and_horizontal_rules_in_list_mode() {
+        let settings = Settings::default();
+        let content = "list: Notes\n#### H4\n###### H6\n> quote\n---\n***\nActual item";
+        let parsed = parse_list_lines(content, true, false, &settings);
+        assert_eq!(parsed[0].marker, None);
+        assert!(parsed[1].is_heading);
+        assert_eq!(parsed[1].marker, None);
+        assert!(parsed[2].is_heading);
+        assert_eq!(parsed[2].marker, None);
+        assert_eq!(parsed[3].marker, None);
+        assert_eq!(parsed[4].marker, None);
+        assert_eq!(parsed[5].marker, None);
+        assert_eq!(
+            parsed[6].marker,
+            Some(LineMarkerKind::Checkbox { checked: false })
+        );
+        assert_eq!(parsed[6].text, "Actual item");
+
+        // MoveToBottom stops before quote/hr/heading
+        let mut move_settings = Settings::default();
+        move_settings.checked_item_action = CheckedItemAction::MoveToBottom;
+        let list_with_sep = "list: Notes\nItem 1\nItem 2\n---\nItem 3";
+        assert_eq!(
+            toggle_check_line(list_with_sep, 1, true, &move_settings),
+            "list: Notes\nItem 2\n[x] Item 1\n---\nItem 3"
+        );
+    }
+
+    #[test]
+    fn multiline_indent_outdent_and_toggle_check_lines() {
+        assert_eq!(indent_lines("a\nb\nc", 0, 1), "  a\n  b\nc");
+        assert_eq!(indent_lines("a\n\nb", 0, 2), "  a\n\n  b");
+        assert_eq!(outdent_lines("  a\n\tb\n c\nd", 0, 2), "a\nb\nc\nd");
+        assert_eq!(outdent_lines("  a\n  b", 1, 0), "a\nb");
+
+        let mut settings = Settings::default();
+        settings.checked_item_action = CheckedItemAction::StayInPlace;
+        assert_eq!(
+            toggle_check_lines("[] a\n[] b\n[] c", 0, 1, false, &settings),
+            "[x] a\n[x] b\n[] c"
+        );
+        assert_eq!(
+            toggle_check_lines("[x] a\n[x] b\n[] c", 0, 1, false, &settings),
+            "[] a\n[] b\n[] c"
+        );
+
+        settings.checked_item_action = CheckedItemAction::MoveToBottom;
+        assert_eq!(
+            toggle_check_lines("[] a\n[] b\n[] c", 0, 1, false, &settings),
+            "[] c\n[x] a\n[x] b"
+        );
     }
 }

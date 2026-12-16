@@ -1,5 +1,5 @@
 use crate::domain::settings::Settings;
-use crate::engine::markdown::{classify_line, LineKind};
+use crate::engine::markdown::{find_code_fence_blocks_detailed, parse_inline_slice};
 
 fn clamp_char_boundary(s: &str, idx: usize) -> usize {
     let mut i = idx.min(s.len());
@@ -10,42 +10,14 @@ fn clamp_char_boundary(s: &str, idx: usize) -> usize {
 }
 
 fn fenced_block_at_cursor(content: &str, cursor_byte: usize) -> Option<String> {
-    let mut in_fence = false;
-    let mut block_start_byte = 0usize;
-    let mut body_start_byte = 0usize;
-    let mut offset = 0usize;
-
-    for raw_line in content.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let line_end = offset + raw_line.len();
-        if classify_line(line) == LineKind::CodeFence {
-            if !in_fence {
-                in_fence = true;
-                block_start_byte = offset;
-                body_start_byte = (line_end + 1).min(content.len());
-            } else {
-                let block_end_byte = line_end;
-                if cursor_byte >= block_start_byte && cursor_byte <= block_end_byte {
-                    let body_end = offset.saturating_sub(1).max(body_start_byte);
-                    if body_start_byte >= offset {
-                        return Some(String::new());
-                    }
-                    let slice = &content[body_start_byte..body_end];
-                    return Some(slice.strip_suffix('\r').unwrap_or(slice).to_string());
-                }
-                in_fence = false;
+    for block in find_code_fence_blocks_detailed(content) {
+        if cursor_byte >= block.start_byte && cursor_byte <= block.end_byte {
+            if block.body_start_byte >= block.body_end_byte {
+                return Some(String::new());
             }
+            return Some(content[block.body_start_byte..block.body_end_byte].to_string());
         }
-        offset = line_end + 1;
     }
-
-    if in_fence && cursor_byte >= block_start_byte {
-        if body_start_byte >= content.len() {
-            return Some(String::new());
-        }
-        return Some(content[body_start_byte..].to_string());
-    }
-
     None
 }
 
@@ -56,24 +28,23 @@ fn inline_code_at_cursor(content: &str, cursor_byte: usize) -> Option<String> {
     let line_end = content[cursor_byte..]
         .find('\n')
         .map_or(content.len(), |rel| cursor_byte + rel);
-    let line = &content[line_start..line_end];
-    let rel_cursor = cursor_byte - line_start;
+    let clean_end = content[line_start..line_end]
+        .strip_suffix('\r')
+        .map_or(line_end, |clean| line_start + clean.len());
+    let line = &content[line_start..clean_end];
 
-    let mut i = 0;
-    while i < line.len() {
-        if let Some(open_rel) = line[i..].find('`') {
-            let open = i + open_rel;
-            if let Some(close_rel) = line[open + 1..].find('`') {
-                let close = open + 1 + close_rel;
-                if rel_cursor >= open && rel_cursor <= close {
-                    return Some(line[open + 1..close].to_string());
-                }
-                i = close + 1;
-            } else {
-                break;
+    let parsed = parse_inline_slice(line, line_start, 0);
+    for (outer, inner) in parsed.code_spans {
+        if cursor_byte >= outer.start && cursor_byte < outer.end {
+            let mut text = &content[inner];
+            if text.len() >= 2
+                && text.starts_with(' ')
+                && text.ends_with(' ')
+                && !text.bytes().all(|b| b == b' ')
+            {
+                text = &text[1..text.len() - 1];
             }
-        } else {
-            break;
+            return Some(text.to_string());
         }
     }
     None
@@ -233,43 +204,10 @@ pub fn cut_current_line(content: &str, cursor_byte: usize) -> (String, String, u
 }
 
 fn strip_markdown_inline(line: &str) -> String {
-    let mut s = line.to_string();
-    // Strip markdown links [label](url) -> label
-    while let Some(open_br) = s.find('[') {
-        let Some(close_br_rel) = s[open_br + 1..].find("](") else {
-            break;
-        };
-        let close_br = open_br + 1 + close_br_rel;
-        let Some(close_paren_rel) = s[close_br + 2..].find(')') else {
-            break;
-        };
-        let close_paren = close_br + 2 + close_paren_rel;
-        let label = s[open_br + 1..close_br].to_string();
-        s.replace_range(open_br..=close_paren, &label);
-    }
-
-    for token in ["***", "**", "__", "~~", "`"] {
-        s = s.replace(token, "");
-    }
-
-    // Strip single `*` wrappers
-    let mut out = String::with_capacity(s.len());
-    let chars: Vec<char> = s.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '*' {
-            if let Some(close) = chars[i + 1..].iter().position(|&c| c == '*') {
-                if close > 0 {
-                    for &c in &chars[i + 1..i + 1 + close] {
-                        out.push(c);
-                    }
-                    i += close + 2;
-                    continue;
-                }
-            }
-        }
-        out.push(chars[i]);
-        i += 1;
+    let parsed = parse_inline_slice(line, 0, 0);
+    let mut out = String::with_capacity(line.len());
+    for span in parsed.spans {
+        out.push_str(&span.text);
     }
     out
 }
@@ -430,5 +368,53 @@ mod tests {
         );
         assert_eq!(transform_paste(raw, true, false, &settings), raw);
         assert_eq!(transform_paste(raw, false, true, &settings), raw);
+    }
+
+    #[test]
+    fn prepare_copy_handles_tilde_and_four_backtick_fences_and_multi_backtick_inline_code() {
+        let settings = Settings::default();
+        let note = concat!(
+            "~~~py\n",
+            "~~~not_closing\n",
+            "print(1)\n",
+            "~~~\n",
+            "````md\n",
+            "```rs\n",
+            "let x = 1;\n",
+            "```\n",
+            "````\n",
+            "use ``let x = `a`;`` here"
+        );
+
+        let tilde_cursor = note.find("print(1)").unwrap();
+        assert_eq!(
+            prepare_copy(note, None, tilde_cursor, false, false, &settings),
+            "~~~not_closing\nprint(1)"
+        );
+
+        let four_bt_cursor = note.find("let x = 1").unwrap();
+        assert_eq!(
+            prepare_copy(note, None, four_bt_cursor, false, false, &settings),
+            "```rs\nlet x = 1;\n```"
+        );
+
+        let inline_cursor = note.find("let x = `a`").unwrap();
+        assert_eq!(
+            prepare_copy(note, None, inline_cursor, false, false, &settings),
+            "let x = `a`;"
+        );
+    }
+
+    #[test]
+    fn strip_markdown_on_paste_preserves_arithmetic_and_strips_formatting() {
+        let settings = Settings {
+            strip_markdown_on_paste: true,
+            ..Settings::default()
+        };
+        let raw = r"2 * 3 * 4 = 24 and **bold** and \*escaped\* and ``let x = `a`;`` and [Docs](https://example.com)";
+        assert_eq!(
+            transform_paste(raw, false, false, &settings),
+            "2 * 3 * 4 = 24 and bold and *escaped* and let x = `a`; and Docs"
+        );
     }
 }
