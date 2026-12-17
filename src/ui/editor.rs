@@ -4,8 +4,9 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
 use rune::{
-    col, el, row, text, text_input, Block, ClipboardContent, CodeBlockStyle, Color, Cursor, El,
-    InputPress, Key, KeyEvent, LineFill, RichStyle, ScrollSpec, Span, TextEdit, TextHighlight, Tx,
+    col, el, row, text, text_input, Block, ClipboardContent, CodeBlockStyle, Color, Cursor,
+    DisplayMap, El, FieldMenuContext, InputPress, Key, KeyEvent, LineFill, Link, LinkPaint,
+    PopupEntry, PopupItem, PopupMenu, RichStyle, ScrollSpec, Span, TextEdit, TextHighlight, Tx,
     MAX_LIST_LEVEL,
 };
 
@@ -907,7 +908,8 @@ pub fn build_note_decorations(
                 .concealed
                 .iter()
                 .any(|r| r.start < link.range.end && link.range.start < r.end);
-            if !overlaps_replacement
+            if settings.shorten_long_links
+                && !overlaps_replacement
                 && !overlaps_conceal
                 && !caret_intersects(caret_selection, &link.range)
                 && !expanded_links.contains(&link.full_url)
@@ -1010,6 +1012,67 @@ pub fn update_popup_states(
     }
 }
 
+fn open_url_with_toast(s: &mut RustNotesApp, url: &str, tx: &mut Tx) {
+    if let Err(err) = tx.open_url_then(url, |s: &mut RustNotesApp, result, tx| {
+        if let Err(err) = result {
+            s.show_toast(format!("Couldn't open link: {err}"), tx.t());
+        }
+    }) {
+        s.show_toast(format!("Couldn't open link: {err}"), tx.t());
+    }
+}
+
+fn build_link_display_map(
+    text_len: usize,
+    concealed: &[Range<usize>],
+    replacements: &[(Range<usize>, String)],
+) -> DisplayMap {
+    if concealed.is_empty() && replacements.is_empty() {
+        return DisplayMap::identity(text_len);
+    }
+    let mut entries: Vec<(Range<usize>, usize)> =
+        Vec::with_capacity(concealed.len() + replacements.len());
+    for r in concealed {
+        if r.start < r.end && r.end <= text_len {
+            entries.push((r.clone(), 0));
+        }
+    }
+    for (r, rep) in replacements {
+        if r.start < r.end
+            && r.end <= text_len
+            && !concealed.iter().any(|c| c.start < r.end && r.start < c.end)
+        {
+            entries.push((r.clone(), rep.len()));
+        }
+    }
+    DisplayMap::from_replacements(text_len, &entries)
+}
+
+fn prepend_link_menu_items(menu: PopupMenu) -> PopupMenu {
+    let mut out = PopupMenu::new()
+        .item(PopupItem::new("open-link", "Open Link"))
+        .item(PopupItem::new("copy-link", "Copy Link"));
+    if !menu.entries().is_empty() {
+        out = out.separator();
+    }
+    for entry in menu.entries() {
+        out = match entry {
+            PopupEntry::Item(item) => out.item(item.clone()),
+            PopupEntry::Separator => out.separator(),
+            PopupEntry::Submenu {
+                title,
+                menu: sub,
+                enabled,
+            } => out.submenu_enabled(title.clone(), sub.clone(), *enabled),
+            _ => out,
+        };
+    }
+    if let Some(style) = menu.menu_style() {
+        out = out.style(style.clone());
+    }
+    out
+}
+
 /// Build the full Rune note pane element (stationery paper, rich `text_input`, inline summary,
 /// non-equals math results, and interactive popovers).
 #[allow(clippy::too_many_arguments)]
@@ -1025,6 +1088,7 @@ pub fn view_note_pane(
     find_matches: &[Range<usize>],
     active_find_match: Option<&Range<usize>>,
     state: &NotePaneState,
+    cmd_held: bool,
 ) -> El {
     let fp = settings_parse_fingerprint(settings);
     let text_hash = hash_text(content);
@@ -1129,9 +1193,20 @@ pub fn view_note_pane(
     let checkbox_hits = deco.checkbox_hits.clone();
     let math_hits = deco.math_hits.clone();
     let links_for_press = links.clone();
+    let links_for_menu_build = links.clone();
+    let links_for_menu_pick = links.clone();
+    let link_display_map = if links.is_empty() || state.edit.preedit().is_some() {
+        None
+    } else {
+        Some(build_link_display_map(
+            content.len(),
+            &deco.concealed,
+            &deco.replacements,
+        ))
+    };
     let note_id_key = note_id.as_str().to_owned();
 
-    let editor = text_input(&state.edit, text_style)
+    let mut editor = text_input(&state.edit, text_style)
         .key(state.editor_key)
         .label(if is_secondary {
             "Slotted note editor"
@@ -1191,7 +1266,7 @@ pub fn view_note_pane(
             // 3. Links: Cmd/Ctrl+Click opens URL; plain click on shortened bare URL toggles expansion
             if let Some(link) = link_at_offset(&links_for_press, off) {
                 if press.mods().cmd {
-                    let _ = tx.open_url(&link.full_url);
+                    open_url_with_toast(s, &link.full_url, tx);
                     return true;
                 } else if !link.is_markdown_link && link.short_display != link.full_url {
                     let pane = if is_secondary {
@@ -1206,12 +1281,74 @@ pub fn view_note_pane(
             }
             false
         })
+        .field_menu(
+            move |_s: &mut RustNotesApp, ctx: &FieldMenuContext, menu: PopupMenu| {
+                if ctx
+                    .hit_offset()
+                    .and_then(|off| link_at_offset(&links_for_menu_build, off))
+                    .is_some()
+                {
+                    prepend_link_menu_items(menu)
+                } else {
+                    menu
+                }
+            },
+            move |s: &mut RustNotesApp, id: &str, ctx: &FieldMenuContext, tx: &mut Tx| {
+                let Some(link) = ctx
+                    .hit_offset()
+                    .and_then(|off| link_at_offset(&links_for_menu_pick, off))
+                else {
+                    return;
+                };
+                match id {
+                    "open-link" => open_url_with_toast(s, &link.full_url, tx),
+                    "copy-link" => {
+                        tx.copy(link.full_url.clone());
+                        s.show_toast("Copied link", tx.t());
+                    }
+                    _ => {}
+                }
+            },
+        )
         .on_input_copy(move |s: &mut RustNotesApp, cut, _tx| {
             handle_pane_copy(s, is_secondary, cut)
         })
         .on_input_paste(move |s: &mut RustNotesApp, content, tx| {
             handle_pane_paste(s, is_secondary, content, tx)
         });
+
+    if let Some(dmap) = &link_display_map {
+        let open_hint = if cfg!(target_os = "macos") {
+            "⌘+Click to open"
+        } else {
+            "Ctrl+Click to open"
+        };
+        let mut attached_any_link = false;
+        for link in links {
+            if link.range.start >= link.range.end || link.range.end > content.len() {
+                continue;
+            }
+            let disp_start = dmap.model_to_display(link.range.start);
+            let disp_end = dmap.model_to_display(link.range.end);
+            if disp_start >= disp_end {
+                continue;
+            }
+            let mut rune_link = Link::new(disp_start..disp_end, link.full_url.clone())
+                .href(link.full_url.clone())
+                .help(format!("{open_hint} {}", link.full_url));
+            if cmd_held {
+                rune_link =
+                    rune_link.hover(LinkPaint::new().bg(accent2.alpha(0.14)).underline(accent2));
+            }
+            editor = editor.link(rune_link);
+            attached_any_link = true;
+        }
+        if attached_any_link && cmd_held {
+            editor = editor.on_link(|s: &mut RustNotesApp, url, tx| {
+                open_url_with_toast(s, url, tx);
+            });
+        }
+    }
 
     let mut content_col = col()
         .key(format!("pane-content-{}-{note_id_key}", state.pane_id))

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local, Utc};
 use rune::tok::motion;
 use rune::{
-    col, el, row, text, Color, Cursor, Cx, El, Key, KeyEvent, Tx, WheelHandler, WindowHandle,
+    col, el, row, text, Color, Cursor, Cx, El, Key, KeyEvent, Mods, Tx, WheelHandler, WindowHandle,
 };
 
 use crate::domain::{
@@ -98,6 +98,7 @@ pub struct RustNotesApp {
     pub top_chrome_hovered: bool,
     pub bottom_chrome_hovered: bool,
     pub export_menu_open: bool,
+    pub cmd_held: bool,
     pub window_visible: bool,
     pub focus_lost_at: Option<DateTime<Utc>>,
     pub window_handle: Option<WindowHandle>,
@@ -216,6 +217,7 @@ impl RustNotesApp {
             top_chrome_hovered: false,
             bottom_chrome_hovered: false,
             export_menu_open: false,
+            cmd_held: false,
             window_visible: true,
             focus_lost_at: None,
             window_handle: None,
@@ -1383,6 +1385,10 @@ pub fn poll(s: &mut RustNotesApp, now: f64, tx: &mut Tx) -> bool {
 }
 
 /// Window-wide capture-phase keyboard shortcuts (`App::on_key_capture`).
+pub fn on_modifiers(s: &mut RustNotesApp, mods: Mods, _tx: &mut Tx) {
+    s.cmd_held = mods.cmd;
+}
+
 pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let now_secs = tx.t();
 
@@ -1644,6 +1650,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
                 None
             },
             &s.primary_pane,
+            s.cmd_held,
         );
 
         let slot_pane = view_note_pane(
@@ -1666,6 +1673,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
                 None
             },
             &s.secondary_pane,
+            s.cmd_held,
         );
 
         let slot_wrapped = el()
@@ -1729,6 +1737,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
                 &s.find_bar.matches,
                 active_find.as_ref(),
                 &s.primary_pane,
+                s.cmd_held,
             ));
         if s.viewing_slotted {
             pane_wrap = pane_wrap.child(
@@ -1753,6 +1762,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
                 s.check_focus_regained(Utc::now());
             } else {
                 s.export_menu_open = false;
+                s.cmd_held = false;
                 s.primary_pane.dismiss_popovers();
                 s.secondary_pane.dismiss_popovers();
                 s.focus_lost_at = Some(Utc::now());
@@ -2562,6 +2572,7 @@ mod tests {
         let mut rt = App::new(spec)
             .with_state(app)
             .on_key_capture(on_key_capture)
+            .on_modifiers(on_modifiers)
             .headless_runtime((480.0, 560.0), Env { system_dark: true, scale: 2.0 });
         rt.frame(0.0);
 
@@ -2698,6 +2709,7 @@ mod tests {
         let mut rt = App::new(spec)
             .with_state(app)
             .on_key_capture(on_key_capture)
+            .on_modifiers(on_modifiers)
             .headless_runtime((480.0, 560.0), Env { system_dark: true, scale: 2.0 });
         rt.frame(0.0);
         rt
@@ -3053,5 +3065,75 @@ mod tests {
             "expected zero portal warnings: {:?}",
             rt.portal_warnings()
         );
+    }
+
+    #[test]
+    fn holding_cmd_over_links_shows_pointer_cursor_and_cmd_click_opens_once() {
+        let mut app = test_app();
+        let id = app.ephemeral[0].id.clone();
+        let url = "https://x.com/poteto/status/2128595523787431957";
+        let md_url = "https://example.com/guide";
+        let content = format!("Plain line\nFrom this post {url}\n- See [Docs]({md_url})");
+        app.persist_note_by_id(&id, &content);
+        app.primary_pane.pending_cursor_placement = Some(CursorPlacement::Start);
+        app.sync_panes_to_notes();
+
+        let mut rt = test_runtime(app);
+        rt.frame(1.0 / 60.0);
+
+        let (lx, ly) = rt.find(url).expect("bare URL link must be findable");
+        let (mx, my) = rt.find(md_url).expect("markdown link must be findable");
+
+        // Plain hover over bare URL keeps I-beam text cursor
+        rt.pointer_move(lx, ly);
+        rt.frame(2.0 / 60.0);
+        assert_eq!(rt.cursor(), Cursor::Text);
+
+        // Holding Cmd while stationary over the URL immediately switches to Pointer cursor
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::CMD));
+        rt.frame(3.0 / 60.0);
+        assert!(rt.state.cmd_held);
+        assert_eq!(rt.cursor(), Cursor::Pointer);
+
+        // Moving to plain text on the first line returns to I-beam even while Cmd is held
+        rt.pointer_move(50.0, 52.0);
+        rt.frame(4.0 / 60.0);
+        assert_eq!(rt.cursor(), Cursor::Text);
+
+        // Moving onto a concealed markdown link after a bullet also shows Pointer while Cmd is held
+        rt.pointer_move(mx, my);
+        rt.frame(5.0 / 60.0);
+        assert_eq!(rt.cursor(), Cursor::Pointer);
+
+        // Cmd+Click on markdown link opens URL exactly once and leaves caret at 0
+        rt.pointer_down(mx, my);
+        rt.frame(6.0 / 60.0);
+        rt.pointer_up(mx, my);
+        rt.frame(7.0 / 60.0);
+        assert_eq!(rt.take_url_requests(), vec![md_url.to_owned()]);
+        assert_eq!(rt.state.primary_pane.edit.focus, 0);
+
+        // Cmd+Click on shortened bare URL opens full URL once
+        rt.pointer_move(lx, ly);
+        rt.frame(8.0 / 60.0);
+        assert_eq!(rt.cursor(), Cursor::Pointer);
+        rt.pointer_down(lx, ly);
+        rt.frame(9.0 / 60.0);
+        rt.pointer_up(lx, ly);
+        rt.frame(10.0 / 60.0);
+        assert_eq!(rt.take_url_requests(), vec![url.to_owned()]);
+
+        // Releasing Cmd immediately reverts cursor back to I-beam
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+        rt.frame(11.0 / 60.0);
+        assert!(!rt.state.cmd_held);
+        assert_eq!(rt.cursor(), Cursor::Text);
+
+        // Plain click does not open the URL
+        rt.pointer_down(lx, ly);
+        rt.frame(12.0 / 60.0);
+        rt.pointer_up(lx, ly);
+        rt.frame(13.0 / 60.0);
+        assert!(rt.take_url_requests().is_empty());
     }
 }
