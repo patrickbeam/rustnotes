@@ -12,8 +12,8 @@ use rustnotes::integrations::{
 };
 use rustnotes::storage::{create_backup, NoteStore};
 use rustnotes::ui::app::{
-    on_key_capture, poll, scene_bullets, scene_math, scene_search, scene_settings, scene_void,
-    view, AppLaunchConfig, IpcRequest, RustNotesApp,
+    on_key_capture, on_modifiers, poll, scene_bullets, scene_math, scene_search, scene_settings,
+    scene_void, view, AppLaunchConfig, IpcRequest, RustNotesApp,
 };
 use rustnotes::ui::fonts::{APP_FAMILIES, APP_FONTS};
 
@@ -391,7 +391,8 @@ fn main() {
         .args(args.rune_args)
         .titlebar(Titlebar::new(36.0))
         .transparent(translucent)
-        .on_key_capture(on_key_capture);
+        .on_key_capture(on_key_capture)
+        .on_modifiers(on_modifiers);
 
     let handle = app.handle();
     let handle_for_window = handle.clone();
