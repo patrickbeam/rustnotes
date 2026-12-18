@@ -954,10 +954,6 @@ impl RustNotesApp {
         }
     }
 
-    pub fn handle_search_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        handle_search_pane_key(self, ev, tx)
-    }
-
     pub fn recompute_find_matches(&mut self) {
         let content = self.current_focused_note().content.clone();
         self.find_bar.recompute(&content);
@@ -1492,7 +1488,7 @@ pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool 
             s.focus_active_editor(tx);
             return true;
         }
-        return false;
+        return handle_search_pane_key(s, ev, tx);
     }
 
     if ev.mods.alt {
@@ -3457,6 +3453,73 @@ mod tests {
                 pair[1]
             );
         }
+
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+    }
+
+    #[test]
+    fn search_pane_list_and_grid_delete_button_and_cmd_d_keep_search_open() {
+        let mut app = test_app();
+        let n1 = app.ephemeral[0].id.clone();
+        app.persist_note_by_id(&n1, "Note One");
+        let n2 = app.store.create_ephemeral("Note Two").unwrap().id;
+        let n3 = app.store.create_ephemeral("Note Three").unwrap().id;
+        let n4 = app.store.create_ephemeral("Note Four").unwrap().id;
+        app.reload_notes();
+
+        let mut rt = test_runtime(app);
+        rt.enable_key_warnings();
+
+        rt.click("top-btn-search");
+        rt.frame(0.1);
+        assert!(rt.state.search_pane.open);
+        assert!(!rt.state.settings.search_card_view);
+
+        let del_n4 = format!("search-del-{}", n4.as_str());
+        assert!(rt.find(&del_n4).is_some());
+        rt.click(&del_n4);
+        rt.frame(0.2);
+        assert!(rt.state.search_pane.open);
+        assert!(!rt.state.ephemeral.iter().any(|n| n.id == n4));
+        assert!(rt.state.void_notes_cache.iter().any(|v| v.id == n4));
+
+        rt.key(KeyEvent {
+            key: Key::Command('d'),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.3);
+        assert!(rt.state.search_pane.open);
+        assert!(!rt.state.ephemeral.iter().any(|n| n.id == n3));
+        assert!(rt.state.void_notes_cache.iter().any(|v| v.id == n3));
+
+        rt.click("search-view-toggle");
+        rt.frame(0.4);
+        assert!(rt.state.settings.search_card_view);
+        assert!(rt.state.search_pane.open);
+
+        let del_n2 = format!("search-del-{}", n2.as_str());
+        let card_n2 = element_info(&rt, &format!("search-item-{}", n2.as_str()));
+        let del_n2_info = element_info(&rt, &del_n2);
+        assert!(del_n2_info.rect[0] >= card_n2.rect[0]);
+        assert!(del_n2_info.rect[0] + del_n2_info.rect[2] <= card_n2.rect[0] + card_n2.rect[2] + 0.5);
+
+        rt.click(&del_n2);
+        rt.frame(0.5);
+        assert!(rt.state.search_pane.open);
+        assert!(!rt.state.ephemeral.iter().any(|n| n.id == n2));
+        assert!(rt.state.void_notes_cache.iter().any(|v| v.id == n2));
+
+        rt.key(KeyEvent {
+            key: Key::Command('d'),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.6);
+        assert!(rt.state.search_pane.open);
+        assert!(rt.state.void_notes_cache.iter().any(|v| v.id == n1));
+        assert_eq!(rt.state.ephemeral.len(), 1);
+        assert!(rt.state.ephemeral[0].is_empty());
 
         assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
         assert!(rt.live_only_warnings().is_empty());
