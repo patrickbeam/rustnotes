@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local, Utc};
 use rune::tok::motion;
 use rune::{
-    col, el, row, text, Color, Cursor, Cx, El, Key, KeyEvent, Mods, Tx, WheelHandler, WindowHandle,
+    canvas_with, col, el, row, text, Color, Cursor, Cx, El, Key, KeyEvent, LineCap, Mods, Shape,
+    Tx, WheelHandler, WindowHandle,
 };
 
 use crate::domain::{
@@ -870,7 +871,52 @@ impl RustNotesApp {
     pub fn delete_ephemeral_note(&mut self, id: &NoteId) {
         if self.store.delete_to_void(id).unwrap_or(false) {
             self.reload_notes();
+            if self.find_bar.open {
+                self.recompute_find_matches();
+            }
         }
+    }
+
+    pub fn deletable_current_note_id(&self) -> Option<NoteId> {
+        let focused_is_ephemeral = if self.settings.split_screen {
+            !self.active_pane_is_secondary
+        } else {
+            !self.viewing_slotted
+        };
+        focused_is_ephemeral.then(|| self.current_ephemeral().id.clone())
+    }
+
+    pub fn request_delete_current_note(&mut self, now_secs: f64, tx: &mut Tx) -> bool {
+        let Some(id) = self.deletable_current_note_id() else {
+            return false;
+        };
+        self.export_menu_open = false;
+        if self.settings.suppress_delete_warning {
+            self.delete_ephemeral_note(&id);
+            self.show_toast("Moved note to The Void", now_secs);
+            self.focus_active_editor(tx);
+        } else {
+            self.confirm_delete_id = Some(id);
+        }
+        true
+    }
+
+    pub fn confirm_pending_delete(&mut self, now_secs: f64, tx: &mut Tx) -> bool {
+        let Some(id) = self.confirm_delete_id.take() else {
+            return false;
+        };
+        self.delete_ephemeral_note(&id);
+        self.show_toast("Moved note to The Void", now_secs);
+        self.focus_active_editor(tx);
+        true
+    }
+
+    pub fn cancel_pending_delete(&mut self, tx: &mut Tx) -> bool {
+        if self.confirm_delete_id.take().is_none() {
+            return false;
+        }
+        self.focus_active_editor(tx);
+        true
     }
 
     pub fn restore_from_void(&mut self, id: &NoteId, now_secs: f64) {
@@ -906,10 +952,6 @@ impl RustNotesApp {
             self.sync_panes_to_notes();
             self.focus_active_editor(tx);
         }
-    }
-
-    pub fn handle_search_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        handle_search_pane_key(self, ev, tx)
     }
 
     pub fn recompute_find_matches(&mut self) {
@@ -1406,8 +1448,7 @@ pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool 
             return true;
         }
         if s.confirm_delete_id.is_some() {
-            s.confirm_delete_id = None;
-            s.focus_active_editor(tx);
+            s.cancel_pending_delete(tx);
             return true;
         }
         if s.export_menu_open {
@@ -1432,12 +1473,14 @@ pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool 
     }
 
     // While a full modal or fullscreen timer is open, block global note shortcuts
-    if s.settings_ui.open
-        || s.void_modal.open
-        || s.confirm_delete_id.is_some()
-        || s.timer_ui.fullscreen
-    {
+    if s.settings_ui.open || s.void_modal.open || s.timer_ui.fullscreen {
         return false;
+    }
+    if s.confirm_delete_id.is_some() {
+        if ev.key == Key::Enter && ev.mods.is_empty() {
+            s.confirm_pending_delete(now_secs, tx);
+        }
+        return true;
     }
     if s.search_pane.open {
         if ev.is_command('f') && !ev.mods.shift {
@@ -1445,7 +1488,7 @@ pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool 
             s.focus_active_editor(tx);
             return true;
         }
-        return false;
+        return handle_search_pane_key(s, ev, tx);
     }
 
     if ev.mods.alt {
@@ -1534,18 +1577,8 @@ pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool 
         return true;
     }
 
-    // Cmd+D delete current ephemeral note to The Void
     if ev.is_command('d') && !ev.mods.shift {
-        if !s.viewing_slotted || (s.settings.split_screen && !s.active_pane_is_secondary) {
-            s.export_menu_open = false;
-            let id = s.current_ephemeral().id.clone();
-            if s.settings.suppress_delete_warning {
-                s.delete_ephemeral_note(&id);
-                s.show_toast("Moved note to The Void", now_secs);
-            } else {
-                s.confirm_delete_id = Some(id);
-            }
-        }
+        s.request_delete_current_note(now_secs, tx);
         return true;
     }
 
@@ -1837,9 +1870,8 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
         main_stack = main_stack.child(view_export_popup(s, &active_theme, hairline));
     }
 
-    // Delete confirmation modal
-    if let Some(del_id) = &s.confirm_delete_id {
-        main_stack = main_stack.child(view_delete_confirm_modal(del_id.clone(), &active_theme));
+    if s.confirm_delete_id.is_some() {
+        main_stack = main_stack.child(view_delete_confirm_modal(&active_theme));
     }
 
     // Search modal
@@ -2113,7 +2145,7 @@ fn view_bottom_chrome(s: &RustNotesApp, theme: &ThemePalette) -> El {
             )
     };
 
-    let right = row()
+    let mut right = row()
         .gap(6.0)
         .items_center()
         .child(
@@ -2149,14 +2181,65 @@ fn view_bottom_chrome(s: &RustNotesApp, theme: &ThemePalette) -> El {
                 s.toggle_split_screen();
                 s.slot_bar.touch(tx.t());
             }),
-        )
-        .child(
-            circle_btn("bot-btn-export", "^", "Export & Actions", s.export_menu_open).on_press(
-                |s: &mut RustNotesApp| {
-                    s.export_menu_open = !s.export_menu_open;
-                },
-            ),
         );
+
+    if s.deletable_current_note_id().is_some() {
+        let icon_color = fg;
+        let trash_icon = canvas_with(move |[w, h], _scale| {
+            let cx = w * 0.5;
+            let cy = h * 0.5;
+            let top = cy - 4.8;
+            let lid = cy - 3.0;
+            let bot = cy + 4.6;
+            Shape::new()
+                .line([cx - 1.8, top], [cx + 1.8, top], 1.25, LineCap::Round, icon_color)
+                .line([cx - 4.4, lid], [cx + 4.4, lid], 1.25, LineCap::Round, icon_color)
+                .line([cx - 3.3, lid + 0.3], [cx - 2.7, bot], 1.2, LineCap::Round, icon_color)
+                .line([cx + 3.3, lid + 0.3], [cx + 2.7, bot], 1.2, LineCap::Round, icon_color)
+                .line([cx - 2.7, bot], [cx + 2.7, bot], 1.2, LineCap::Round, icon_color)
+                .line(
+                    [cx - 1.1, lid + 2.1],
+                    [cx - 0.9, bot - 1.8],
+                    1.0,
+                    LineCap::Round,
+                    icon_color.alpha(0.85),
+                )
+                .line(
+                    [cx + 1.1, lid + 2.1],
+                    [cx + 0.9, bot - 1.8],
+                    1.0,
+                    LineCap::Round,
+                    icon_color.alpha(0.85),
+                )
+        })
+        .size(14.0, 14.0);
+
+        right = right.child(
+            el()
+                .key("bot-btn-delete")
+                .role("button")
+                .label("Delete Note (Cmd+D)")
+                .size(26.0, 26.0)
+                .radius(13.0)
+                .center()
+                .fill(pill_bg)
+                .border(1.0, border)
+                .hover(Color::srgba_u8(215, 68, 76, 40))
+                .cursor(Cursor::Pointer)
+                .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+                    s.request_delete_current_note(tx.t(), tx);
+                })
+                .child(trash_icon),
+        );
+    }
+
+    let right = right.child(
+        circle_btn("bot-btn-export", "^", "Export & Actions", s.export_menu_open).on_press(
+            |s: &mut RustNotesApp| {
+                s.export_menu_open = !s.export_menu_open;
+            },
+        ),
+    );
 
     row()
         .key("bottom-chrome-bar")
@@ -2174,7 +2257,7 @@ fn view_bottom_chrome(s: &RustNotesApp, theme: &ThemePalette) -> El {
         .child(right)
 }
 
-fn view_export_popup(_s: &RustNotesApp, theme: &ThemePalette, hairline: Color) -> El {
+fn view_export_popup(s: &RustNotesApp, theme: &ThemePalette, hairline: Color) -> El {
     let bg = if theme.is_dark_theme {
         Color::srgb_u8(44, 48, 49)
     } else {
@@ -2197,7 +2280,7 @@ fn view_export_popup(_s: &RustNotesApp, theme: &ThemePalette, hairline: Color) -
             .child(text(label).font(ui_text_style(12.0, false)).color(fg))
     };
 
-    let menu = col()
+    let mut menu = col()
         .key("export-popup-menu")
         .pin(None, None, Some(14.0), Some(44.0))
         .w(196.0)
@@ -2238,6 +2321,28 @@ fn view_export_popup(_s: &RustNotesApp, theme: &ThemePalette, hairline: Color) -
             s.run_ocr_from_clipboard(tx.t());
         }));
 
+    if s.deletable_current_note_id().is_some() {
+        let danger = Color::srgb_u8(215, 68, 76);
+        menu = menu
+            .child(el().w_full().h(1.0).my(3.0).fill(hairline))
+            .child(
+                el()
+                    .key("exp-m-delete")
+                    .role("button")
+                    .label("Delete Note")
+                    .w_full()
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(6.0)
+                    .hover(Color::srgba_u8(215, 68, 76, 36))
+                    .cursor(Cursor::Pointer)
+                    .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+                        s.request_delete_current_note(tx.t(), tx);
+                    })
+                    .child(text("Delete Note").font(ui_text_style(12.0, false)).color(danger)),
+            );
+    }
+
     el()
         .key("export-popup-layer")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -2255,7 +2360,7 @@ fn view_export_popup(_s: &RustNotesApp, theme: &ThemePalette, hairline: Color) -
         .child(menu)
 }
 
-fn view_delete_confirm_modal(del_id: NoteId, theme: &ThemePalette) -> El {
+fn view_delete_confirm_modal(theme: &ThemePalette) -> El {
     let bg = hex_to_color(&theme.background);
     let border = hex_to_color(&theme.type_hyper_light);
     let fg = hex_to_color(&theme.type_main);
@@ -2294,8 +2399,8 @@ fn view_delete_confirm_modal(del_id: NoteId, theme: &ThemePalette) -> El {
                         .radius(7.0)
                         .fill(hex_to_color(&theme.background_fade))
                         .cursor(Cursor::Pointer)
-                        .on_press(|s: &mut RustNotesApp| {
-                            s.confirm_delete_id = None;
+                        .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+                            s.cancel_pending_delete(tx);
                         })
                         .child(text("Cancel").font(ui_text_style(12.0, false)).color(fg)),
                 )
@@ -2309,10 +2414,8 @@ fn view_delete_confirm_modal(del_id: NoteId, theme: &ThemePalette) -> El {
                         .radius(7.0)
                         .fill(danger)
                         .cursor(Cursor::Pointer)
-                        .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
-                            s.delete_ephemeral_note(&del_id);
-                            s.confirm_delete_id = None;
-                            s.show_toast("Moved note to The Void", tx.t());
+                        .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+                            s.confirm_pending_delete(tx.t(), tx);
                         })
                         .child(
                             text("Move to Void")
@@ -2327,8 +2430,8 @@ fn view_delete_confirm_modal(del_id: NoteId, theme: &ThemePalette) -> El {
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
         .fill(Color::srgba_u8(0, 0, 0, 125))
-        .on_press(|s: &mut RustNotesApp| {
-            s.confirm_delete_id = None;
+        .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+            s.cancel_pending_delete(tx);
         })
         .child(panel)
 }
@@ -3135,5 +3238,291 @@ mod tests {
         rt.pointer_up(lx, ly);
         rt.frame(13.0 / 60.0);
         assert!(rt.take_url_requests().is_empty());
+    }
+
+    #[test]
+    fn delete_button_confirm_modal_cancel_confirm_enter_and_last_note_replacement() {
+        let mut app = test_app();
+        let first_id = app.ephemeral[0].id.clone();
+        app.persist_note_by_id(&first_id, "Alpha note");
+        let second = app.store.create_ephemeral("Beta note").unwrap();
+        let second_id = second.id.clone();
+        app.reload_notes();
+
+        let mut rt = test_runtime(app);
+        rt.enable_key_warnings();
+        assert_eq!(rt.state.ephemeral.len(), 2);
+        assert_eq!(rt.state.current_ephemeral().id, second_id);
+
+        rt.click("bot-btn-delete");
+        rt.frame(0.1);
+        assert_eq!(rt.state.confirm_delete_id, Some(second_id.clone()));
+        assert!(rt.find("delete-confirm-panel").is_some());
+
+        rt.key(KeyEvent {
+            key: Key::Text("x".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.15);
+        assert_eq!(rt.state.current_ephemeral().content, "Beta note");
+        assert_eq!(rt.state.confirm_delete_id, Some(second_id.clone()));
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.2);
+        assert!(rt.state.confirm_delete_id.is_none());
+        assert!(rt.find("delete-confirm-panel").is_none());
+        assert_eq!(rt.state.ephemeral.len(), 2);
+
+        rt.click("bot-btn-delete");
+        rt.frame(0.3);
+        assert_eq!(rt.state.confirm_delete_id, Some(second_id.clone()));
+        rt.click("del-cancel");
+        rt.frame(0.4);
+        assert!(rt.state.confirm_delete_id.is_none());
+        assert_eq!(rt.state.ephemeral.len(), 2);
+
+        rt.click("bot-btn-delete");
+        rt.frame(0.5);
+        rt.click("del-confirm");
+        rt.frame(0.6);
+        assert!(rt.state.confirm_delete_id.is_none());
+        assert_eq!(rt.state.ephemeral.len(), 1);
+        assert_eq!(rt.state.ephemeral[0].id, first_id);
+        assert_eq!(rt.state.void_notes_cache.len(), 1);
+        assert_eq!(rt.state.void_notes_cache[0].id, second_id);
+
+        rt.click("bot-btn-delete");
+        rt.frame(0.7);
+        assert_eq!(rt.state.confirm_delete_id, Some(first_id.clone()));
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.8);
+        assert!(rt.state.confirm_delete_id.is_none());
+        assert_eq!(rt.state.ephemeral.len(), 1);
+        assert_ne!(rt.state.ephemeral[0].id, first_id);
+        assert!(rt.state.ephemeral[0].is_empty());
+        assert_eq!(rt.state.void_notes_cache.len(), 2);
+        assert!(rt.state.void_notes_cache.iter().any(|v| v.id == first_id));
+
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+    }
+
+    #[test]
+    fn suppress_delete_warning_deletes_immediately_from_bottom_bar_and_export_menu() {
+        let mut app = test_app();
+        app.settings.suppress_delete_warning = true;
+        let first_id = app.ephemeral[0].id.clone();
+        app.persist_note_by_id(&first_id, "One");
+        let second = app.store.create_ephemeral("Two").unwrap();
+        let second_id = second.id.clone();
+        app.reload_notes();
+
+        let mut rt = test_runtime(app);
+        rt.enable_key_warnings();
+
+        rt.click("bot-btn-delete");
+        rt.frame(0.1);
+        assert!(rt.state.confirm_delete_id.is_none());
+        assert!(rt.find("delete-confirm-panel").is_none());
+        assert_eq!(rt.state.ephemeral.len(), 1);
+        assert_eq!(rt.state.ephemeral[0].id, first_id);
+        assert!(rt.state.void_notes_cache.iter().any(|v| v.id == second_id));
+
+        rt.click("bot-btn-export");
+        rt.frame(0.2);
+        assert!(rt.state.export_menu_open);
+        assert!(rt.find("exp-m-delete").is_some());
+
+        rt.click("exp-m-delete");
+        rt.frame(0.3);
+        assert!(!rt.state.export_menu_open);
+        assert!(rt.state.confirm_delete_id.is_none());
+        assert_eq!(rt.state.ephemeral.len(), 1);
+        assert_ne!(rt.state.ephemeral[0].id, first_id);
+        assert!(rt.state.ephemeral[0].is_empty());
+        assert!(rt.state.void_notes_cache.iter().any(|v| v.id == first_id));
+
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+    }
+
+    #[test]
+    fn export_menu_and_bottom_bar_hide_delete_on_slotted_and_secondary_split_pane() {
+        let mut app = test_app();
+        let eph_id = app.ephemeral[0].id.clone();
+        app.persist_note_by_id(&eph_id, "Ephemeral body");
+        let mut rt = test_runtime(app);
+        rt.enable_key_warnings();
+
+        assert!(rt.find("bot-btn-delete").is_some());
+        rt.click("bot-btn-export");
+        rt.frame(0.1);
+        assert!(rt.find("exp-m-delete").is_some());
+
+        rt.click("exp-m-delete");
+        rt.frame(0.2);
+        assert!(!rt.state.export_menu_open);
+        assert_eq!(rt.state.confirm_delete_id, Some(eph_id.clone()));
+        rt.click("del-cancel");
+        rt.frame(0.3);
+
+        rt.update(|s, _| s.swap_space());
+        rt.frame(0.4);
+        assert!(rt.state.viewing_slotted);
+        assert!(rt.find("bot-btn-delete").is_none());
+        rt.click("bot-btn-export");
+        rt.frame(0.5);
+        assert!(rt.find("exp-m-delete").is_none());
+        rt.click("bot-btn-export");
+        rt.frame(0.55);
+
+        rt.key(KeyEvent {
+            key: Key::Command('d'),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.6);
+        assert!(rt.state.confirm_delete_id.is_none());
+        assert!(rt.state.void_notes_cache.is_empty());
+
+        rt.update(|s, _| {
+            s.viewing_slotted = false;
+            s.toggle_split_screen();
+            s.active_pane_is_secondary = true;
+        });
+        rt.frame(0.7);
+        assert!(rt.state.settings.split_screen);
+        assert!(rt.find("bot-btn-delete").is_none());
+        rt.click("bot-btn-export");
+        rt.frame(0.8);
+        assert!(rt.find("exp-m-delete").is_none());
+        rt.click("bot-btn-export");
+        rt.frame(0.85);
+
+        rt.key(KeyEvent {
+            key: Key::Command('d'),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.9);
+        assert!(rt.state.confirm_delete_id.is_none());
+        assert!(rt.state.void_notes_cache.is_empty());
+
+        rt.update(|s, _| {
+            s.active_pane_is_secondary = false;
+        });
+        rt.frame(1.0);
+        assert!(rt.find("bot-btn-delete").is_some());
+
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+    }
+
+    #[test]
+    fn bottom_bar_buttons_are_ordered_non_overlapping_and_inside_window() {
+        let mut rt = test_runtime(test_app());
+        rt.enable_key_warnings();
+        rt.frame(0.1);
+
+        let keys = [
+            "bot-btn-prev",
+            "bot-btn-next",
+            "bot-btn-split",
+            "bot-btn-delete",
+            "bot-btn-export",
+        ];
+        let rects: Vec<[f32; 4]> = keys.iter().map(|k| element_info(&rt, k).rect).collect();
+
+        for (key, r) in keys.iter().zip(&rects) {
+            assert!(r[0] >= 0.0, "{key} left edge {} < 0", r[0]);
+            assert!(r[0] + r[2] <= 480.0, "{key} right edge {} > 480", r[0] + r[2]);
+            assert!(r[1] >= 0.0 && r[1] + r[3] <= 560.0, "{key} y bounds out of 560");
+        }
+        for pair in rects.windows(2) {
+            assert!(
+                pair[0][0] + pair[0][2] < pair[1][0],
+                "bottom buttons must be strictly ordered and non-overlapping: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+    }
+
+    #[test]
+    fn search_pane_list_and_grid_delete_button_and_cmd_d_keep_search_open() {
+        let mut app = test_app();
+        let n1 = app.ephemeral[0].id.clone();
+        app.persist_note_by_id(&n1, "Note One");
+        let n2 = app.store.create_ephemeral("Note Two").unwrap().id;
+        let n3 = app.store.create_ephemeral("Note Three").unwrap().id;
+        let n4 = app.store.create_ephemeral("Note Four").unwrap().id;
+        app.reload_notes();
+
+        let mut rt = test_runtime(app);
+        rt.enable_key_warnings();
+
+        rt.click("top-btn-search");
+        rt.frame(0.1);
+        assert!(rt.state.search_pane.open);
+        assert!(!rt.state.settings.search_card_view);
+
+        let del_n4 = format!("search-del-{}", n4.as_str());
+        assert!(rt.find(&del_n4).is_some());
+        rt.click(&del_n4);
+        rt.frame(0.2);
+        assert!(rt.state.search_pane.open);
+        assert!(!rt.state.ephemeral.iter().any(|n| n.id == n4));
+        assert!(rt.state.void_notes_cache.iter().any(|v| v.id == n4));
+
+        rt.key(KeyEvent {
+            key: Key::Command('d'),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.3);
+        assert!(rt.state.search_pane.open);
+        assert!(!rt.state.ephemeral.iter().any(|n| n.id == n3));
+        assert!(rt.state.void_notes_cache.iter().any(|v| v.id == n3));
+
+        rt.click("search-view-toggle");
+        rt.frame(0.4);
+        assert!(rt.state.settings.search_card_view);
+        assert!(rt.state.search_pane.open);
+
+        let del_n2 = format!("search-del-{}", n2.as_str());
+        let card_n2 = element_info(&rt, &format!("search-item-{}", n2.as_str()));
+        let del_n2_info = element_info(&rt, &del_n2);
+        assert!(del_n2_info.rect[0] >= card_n2.rect[0]);
+        assert!(del_n2_info.rect[0] + del_n2_info.rect[2] <= card_n2.rect[0] + card_n2.rect[2] + 0.5);
+
+        rt.click(&del_n2);
+        rt.frame(0.5);
+        assert!(rt.state.search_pane.open);
+        assert!(!rt.state.ephemeral.iter().any(|n| n.id == n2));
+        assert!(rt.state.void_notes_cache.iter().any(|v| v.id == n2));
+
+        rt.key(KeyEvent {
+            key: Key::Command('d'),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.6);
+        assert!(rt.state.search_pane.open);
+        assert!(rt.state.void_notes_cache.iter().any(|v| v.id == n1));
+        assert_eq!(rt.state.ephemeral.len(), 1);
+        assert!(rt.state.ephemeral[0].is_empty());
+
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
     }
 }

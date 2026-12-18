@@ -170,8 +170,7 @@ pub fn view_search_pane(
         .on_edit(|s: &mut RustNotesApp| &mut s.search_pane.query_edit)
         .on_input_change(|s: &mut RustNotesApp, _| {
             s.search_pane.selected_idx = 0;
-        })
-        .on_input_key(|s: &mut RustNotesApp, ev, tx| s.handle_search_key(ev, tx));
+        });
 
     let mut top_row = row()
         .key("search-top-row")
@@ -385,21 +384,22 @@ pub fn view_search_pane(
                 });
 
             if settings.search_card_view {
-                item_el = item_el.w(166.0).h(94.0);
+                item_el = item_el.w(166.0).h(94.0).justify_between();
             } else {
                 item_el = item_el.w_full();
             }
 
+            let top_gap = if settings.search_card_view { 4.0 } else { 6.0 };
             let mut top_line = row()
                 .w_full()
-                .gap(6.0)
+                .gap(top_gap)
                 .items_center()
                 .justify_between()
                 .child(
                     row()
                         .grow(1.0)
                         .min_w(0.0)
-                        .gap(6.0)
+                        .gap(top_gap)
                         .items_center()
                         .child(badge_row)
                         .child(
@@ -408,45 +408,64 @@ pub fn view_search_pane(
                                 .color(fg)
                                 .truncate(),
                         ),
-                )
-                .child(
+                );
+
+            if !settings.search_card_view {
+                top_line = top_line.child(
                     row()
-                        .gap(6.0)
+                        .gap(top_gap)
                         .items_center()
                         .child(
-                            text(rel)
+                            text(rel.clone())
                                 .font(ui_text_style(10.5, false).mono())
                                 .color(light),
                         ),
                 );
+            }
 
-            if !state.show_slotted && !select_mode && !settings.search_card_view {
+            if !state.show_slotted && !select_mode {
                 top_line = top_line.child(
                     el()
                         .key(format!("search-del-{}", note.id.as_str()))
                         .role("button")
                         .label("Delete note")
-                        .px(5.0)
+                        .px(if settings.search_card_view { 4.0 } else { 5.0 })
                         .py(1.0)
                         .radius(4.0)
                         .hover(Color::srgba_u8(210, 70, 70, 50))
                         .cursor(Cursor::Pointer)
                         .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
-                            s.delete_ephemeral_note(&id_del);
-                            s.show_toast("Moved note to The Void", tx.t());
+                            delete_ephemeral_in_search(s, &id_del, tx.t());
                         })
                         .child(text("×").font(ui_text_style(12.0, true)).color(subtle)),
                 );
             }
 
-            item_el = item_el.child(top_line);
-            if !preview.is_empty() {
-                item_el = item_el.child(
-                    text(preview)
-                        .font(ui_text_style(11.0, false).mono())
-                        .color(subtle)
-                        .truncate(),
+            if settings.search_card_view {
+                let mut card_top = col().w_full().gap(4.0).child(top_line);
+                if !preview.is_empty() {
+                    card_top = card_top.child(
+                        text(preview)
+                            .font(ui_text_style(11.0, false).mono())
+                            .color(subtle)
+                            .truncate(),
+                    );
+                }
+                item_el = item_el.child(card_top).child(
+                    text(rel)
+                        .font(ui_text_style(10.0, false).mono())
+                        .color(light),
                 );
+            } else {
+                item_el = item_el.child(top_line);
+                if !preview.is_empty() {
+                    item_el = item_el.child(
+                        text(preview)
+                            .font(ui_text_style(11.0, false).mono())
+                            .color(subtle)
+                            .truncate(),
+                    );
+                }
             }
 
             results_container = results_container.child(item_el);
@@ -470,7 +489,7 @@ pub fn view_search_pane(
         .items_center()
         .pt(4.0)
         .child(
-            text("Up/Down navigate · Enter open · Shift+Enter promote · Cmd+T swap · Esc close")
+            text("↑/↓ move · Enter open · Shift+Enter promote · Cmd+D delete · Cmd+T swap · Esc")
                 .font(ui_text_style(10.5, false))
                 .color(light)
                 .truncate(),
@@ -512,6 +531,20 @@ pub fn view_search_pane(
     )
 }
 
+fn delete_ephemeral_in_search(s: &mut RustNotesApp, id: &NoteId, now_secs: f64) {
+    s.delete_ephemeral_note(id);
+    s.show_toast("Moved note to The Void", now_secs);
+    let next_len = s
+        .search_pane
+        .filtered_notes(&s.ephemeral, &s.slotted)
+        .len();
+    s.search_pane.selected_idx = if next_len == 0 {
+        0
+    } else {
+        s.search_pane.selected_idx.min(next_len - 1)
+    };
+}
+
 pub fn handle_search_pane_key(
     s: &mut RustNotesApp,
     ev: &rune::KeyEvent,
@@ -533,6 +566,20 @@ pub fn handle_search_pane_key(
         .into_iter()
         .map(|n| n.id.clone())
         .collect();
+
+    if ev.is_command('d') && !ev.mods.shift && !s.search_pane.show_slotted {
+        if let Some(target_id) = filtered_ids
+            .get(
+                s.search_pane
+                    .selected_idx
+                    .min(filtered_ids.len().saturating_sub(1)),
+            )
+            .cloned()
+        {
+            delete_ephemeral_in_search(s, &target_id, tx.t());
+        }
+        return true;
+    }
 
     match ev.key {
         Key::Escape => {
