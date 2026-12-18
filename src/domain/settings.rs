@@ -340,6 +340,7 @@ pub struct Settings {
     pub privacy_allow_currency_rates: bool,
     pub privacy_allow_extension_updates: bool,
     pub privacy_allow_extension_network: bool,
+    pub privacy_allow_update_checks: bool,
 }
 
 impl Default for Settings {
@@ -438,6 +439,7 @@ impl Default for Settings {
             privacy_allow_currency_rates: false,
             privacy_allow_extension_updates: false,
             privacy_allow_extension_network: false,
+            privacy_allow_update_checks: false,
         }
     }
 }
@@ -447,6 +449,7 @@ impl Settings {
         self.privacy_allow_currency_rates = false;
         self.privacy_allow_extension_updates = false;
         self.privacy_allow_extension_network = false;
+        self.privacy_allow_update_checks = false;
     }
 
     pub fn effective_font_px(&self) -> f32 {
@@ -539,6 +542,7 @@ mod tests {
         assert!(!s.privacy_allow_currency_rates);
         assert!(!s.privacy_allow_extension_updates);
         assert!(!s.privacy_allow_extension_network);
+        assert!(!s.privacy_allow_update_checks);
     }
 
     #[test]
@@ -574,12 +578,14 @@ mod tests {
             privacy_allow_currency_rates: true,
             privacy_allow_extension_updates: true,
             privacy_allow_extension_network: true,
+            privacy_allow_update_checks: true,
             ..Settings::default()
         };
         s.turn_everything_off();
         assert!(!s.privacy_allow_currency_rates);
         assert!(!s.privacy_allow_extension_updates);
         assert!(!s.privacy_allow_extension_network);
+        assert!(!s.privacy_allow_update_checks);
     }
 
     #[test]
