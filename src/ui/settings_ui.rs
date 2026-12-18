@@ -9,6 +9,7 @@ use crate::domain::{
 };
 use crate::extensions::ExtensionRegistry;
 use crate::integrations::currency::DEFAULT_RATES_ENDPOINT;
+use crate::integrations::updater::{UpdateState, CURRENT_VERSION, DEFAULT_RELEASES_API_URL};
 use crate::storage::BackupInfo;
 use crate::ui::app::RustNotesApp;
 use crate::ui::fonts::ui_text_style;
@@ -150,6 +151,7 @@ pub fn view_settings_modal(
     data_dir: &Path,
     active_theme: &ThemePalette,
     state: &SettingsUiState,
+    update_state: &UpdateState,
 ) -> Option<El> {
     if !state.open {
         return None;
@@ -223,7 +225,7 @@ pub fn view_settings_modal(
         );
 
     let tab_body = match state.tab {
-        SettingsTab::General => view_tab_general(settings, c),
+        SettingsTab::General => view_tab_general(settings, update_state, c),
         SettingsTab::Appearance => view_tab_appearance(settings, themes, state, c),
         SettingsTab::Editor => view_tab_editor(settings, c),
         SettingsTab::Notes => view_tab_notes(settings, data_dir, state, c),
@@ -425,10 +427,184 @@ fn action_btn(
         )
 }
 
-fn view_tab_general(settings: &Settings, c: SettingsColors) -> El {
+fn view_updates_card(settings: &Settings, update_state: &UpdateState, c: SettingsColors) -> El {
+    let status_text = match update_state {
+        UpdateState::Idle => "Check GitHub Releases for newer versions.".to_owned(),
+        UpdateState::Checking => "Checking for updates…".to_owned(),
+        UpdateState::UpToDate { checked_version } => {
+            format!("RustNotes v{checked_version} is up to date.")
+        }
+        UpdateState::Available(u) => format!("Version v{} is available.", u.version),
+        UpdateState::Installing(u) => format!("Downloading and installing v{}…", u.version),
+        UpdateState::ReadyToRestart(i) => {
+            format!("Updated to v{}. Restart RustNotes to finish.", i.version)
+        }
+        UpdateState::Failed { message, .. } => format!("Update failed: {message}"),
+    };
+
+    let mut info = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(3.0)
+        .child(
+            text(format!("RustNotes v{CURRENT_VERSION}"))
+                .font(ui_text_style(12.5, true))
+                .color(c.fg),
+        )
+        .child(
+            text(status_text)
+                .font(ui_text_style(11.5, false))
+                .color(c.subtle)
+                .wrap(),
+        );
+
+    if let UpdateState::Available(u) = update_state {
+        if !u.notes_summary.is_empty() {
+            info = info.child(
+                text(u.notes_summary.clone())
+                    .font(ui_text_style(11.0, false))
+                    .color(c.subtle)
+                    .wrap(),
+            );
+        }
+    }
+
+    let mut actions = row().gap(6.0).flex_wrap().items_center();
+    match update_state {
+        UpdateState::Idle | UpdateState::UpToDate { .. } => {
+            actions = actions.child(action_btn(
+                "upd-check",
+                "Check for Updates",
+                false,
+                c,
+                |s, _| s.start_update_check(true),
+            ));
+        }
+        UpdateState::Checking => {
+            actions = actions.child(
+                el()
+                    .key("upd-checking")
+                    .px(10.0)
+                    .py(5.0)
+                    .radius(6.0)
+                    .fill(c.ctrl_bg.alpha(0.6))
+                    .child(
+                        text("Checking for updates…")
+                            .font(ui_text_style(11.5, false))
+                            .color(c.subtle),
+                    ),
+            );
+        }
+        UpdateState::Available(u) => {
+            let notes_url = u.html_url.clone();
+            actions = actions
+                .child(action_btn(
+                    "upd-install",
+                    "Install & Restart",
+                    true,
+                    c,
+                    |s, _| s.start_update_install(),
+                ))
+                .child(action_btn(
+                    "upd-notes",
+                    "Release Notes",
+                    false,
+                    c,
+                    move |_, tx| {
+                        let _ = tx.open_url(&notes_url);
+                    },
+                ))
+                .child(action_btn("upd-recheck", "Recheck", false, c, |s, _| {
+                    s.start_update_check(true);
+                }));
+        }
+        UpdateState::Installing(u) => {
+            actions = actions.child(
+                el()
+                    .key("upd-installing")
+                    .px(10.0)
+                    .py(5.0)
+                    .radius(6.0)
+                    .fill(c.ctrl_bg.alpha(0.6))
+                    .child(
+                        text(format!("Downloading and installing v{}…", u.version))
+                            .font(ui_text_style(11.5, false))
+                            .color(c.subtle),
+                    ),
+            );
+        }
+        UpdateState::ReadyToRestart(_) => {
+            actions = actions.child(
+                el()
+                    .key("upd-ready")
+                    .px(10.0)
+                    .py(5.0)
+                    .radius(6.0)
+                    .fill(MAC_BLUE.alpha(0.16))
+                    .child(
+                        text("Restart required")
+                            .font(ui_text_style(11.5, true))
+                            .color(MAC_BLUE),
+                    ),
+            );
+        }
+        UpdateState::Failed { release_url, .. } => {
+            let url = release_url.clone();
+            actions = actions
+                .child(action_btn(
+                    "upd-check",
+                    "Check for Updates",
+                    false,
+                    c,
+                    |s, _| s.start_update_check(true),
+                ))
+                .child(action_btn(
+                    "upd-release-page",
+                    "Release Page",
+                    false,
+                    c,
+                    move |_, tx| {
+                        let _ = tx.open_url(&url);
+                    },
+                ));
+        }
+    }
+
+    let status_row = col()
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .child(info)
+        .child(actions);
+
+    card(
+        "gen-updates",
+        "Updates",
+        c,
+        vec![
+            status_row,
+            toggle_row(
+                "set-auto-update",
+                "Check for updates automatically on launch",
+                Some("Checks GitHub Releases in the background when RustNotes starts."),
+                settings.privacy_allow_update_checks,
+                c,
+                |s, _| {
+                    s.settings.privacy_allow_update_checks =
+                        !s.settings.privacy_allow_update_checks;
+                    s.save_settings();
+                },
+            ),
+        ],
+    )
+}
+
+fn view_tab_general(settings: &Settings, update_state: &UpdateState, c: SettingsColors) -> El {
     col()
         .w_full()
         .gap(12.0)
+        .child(view_updates_card(settings, update_state, c))
         .child(card(
             "gen-startup",
             "Startup & Window",
@@ -1360,6 +1536,18 @@ fn view_tab_privacy(settings: &Settings, c: SettingsColors) -> El {
                 |s, _| {
                     s.settings.privacy_allow_extension_updates =
                         !s.settings.privacy_allow_extension_updates;
+                    s.save_settings();
+                },
+            ),
+            toggle_row(
+                "priv-app-upd",
+                "Allow automatic update checks on launch",
+                Some(DEFAULT_RELEASES_API_URL),
+                settings.privacy_allow_update_checks,
+                c,
+                |s, _| {
+                    s.settings.privacy_allow_update_checks =
+                        !s.settings.privacy_allow_update_checks;
                     s.save_settings();
                 },
             ),
