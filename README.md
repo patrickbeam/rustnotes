@@ -22,6 +22,9 @@ Command-line flags:
 - `--reset-settings` backs up `notes.db` and resets settings to defaults.
 - `--debug` prints diagnostic logs to stderr.
 - `--exit-after-ms <ms>` closes the window automatically after a timeout for smoke checks.
+- `-V, --version` prints the installed version (`rustnotes <version>`).
+- `--check-update` checks GitHub Releases for a newer stable release.
+- `--update` downloads, verifies (`SHA256SUMS.txt`), and atomically installs the latest release for the current binary or macOS `.app` bundle.
 
 ## Features
 
@@ -37,7 +40,8 @@ Command-line flags:
 - **Extensions (`::`).** Ships 37 built-in commands (`::today`, `::business_day`, `::uuid`, `::roll(2d6)`, `::sort_lines_az`, `::dedupe`, `::json_format`, `::csv_to_json`, case conversions, base64, URL encoding) and loads AntiNote-compatible JavaScript extensions (`extension.json` + `index.js`) in a sandboxed `boa_engine` runtime enforcing `dataScope` and `endpoints`.
 - **Themes, paper types, and translucency.** Loads AntiNote JSON themes (`themes/*.json`), ships 10 built-in light and dark themes (including Paper Cream and Gruvbox), includes an inline Theme Maker, supports separate Light, Dark, and Slotted themes, draws Blank, Lines, Dots, Small Grid, and Large Grid stationery backgrounds, and supports translucent window mode.
 - **Local OCR and export.** Drag and drop `.png`, `.jpg`, `.jpeg`, or `.gif` images (or trigger clipboard OCR) to extract plain text offline with `tesseract`. Export notes to `.txt`, `.md`, `.pdf`, `.zip` (all notes), Obsidian, Bear, or custom URL schemes (`{CONTENT}`, `{TITLE}`, `{DATE}`).
-- **Privacy gates and backups.** All network features default to off and live in Settings > Privacy with a one-click Turn Everything Off switch. SQLite backups use the WAL-safe online backup API with configurable retention and one-click restore.
+- **In-app and CLI updates.** Check for and install signed GitHub Releases from Settings > General, the macOS app menu (`Check for Updates…`), or the CLI (`--check-update`, `--update`). Archives are verified against `SHA256SUMS.txt`, checked for path traversal before extraction, and swapped atomically before relaunch.
+- **Privacy gates and backups.** All network features (including automatic update checks on launch) default to off and live in Settings > Privacy with a one-click Turn Everything Off switch. SQLite backups use the WAL-safe online backup API with configurable retention and one-click restore.
 
 ## Keyboard Shortcuts
 

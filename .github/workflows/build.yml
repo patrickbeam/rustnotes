@@ -287,7 +287,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           shopt -s nullglob
-          ASSETS=(artifacts/*.tar.gz artifacts/*.dmg)
+          (
+            cd artifacts
+            shopt -s nullglob
+            FILES=(*.tar.gz *.dmg)
+            if (( ${#FILES[@]} > 0 )); then
+              sha256sum "${FILES[@]}" > SHA256SUMS.txt
+            fi
+          )
+          ASSETS=(artifacts/*.tar.gz artifacts/*.dmg artifacts/SHA256SUMS.txt)
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
             if gh release view "${TAG}" >/dev/null 2>&1; then
