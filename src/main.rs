@@ -8,12 +8,13 @@ use std::time::Duration;
 use rune::{App, AppHandle, AppSpec, Titlebar};
 use rustnotes::domain::Settings;
 use rustnotes::integrations::{
-    execute_url_action, parse_antinote_url, UrlAction, UrlActionOutcome,
+    check_for_update, execute_url_action, install_update, parse_antinote_url, InstallTarget,
+    UpdateCheckOutcome, UrlAction, UrlActionOutcome, CURRENT_VERSION,
 };
 use rustnotes::storage::{create_backup, NoteStore};
 use rustnotes::ui::app::{
-    on_key_capture, on_modifiers, poll, scene_bullets, scene_math, scene_search, scene_settings,
-    scene_void, view, AppLaunchConfig, IpcRequest, RustNotesApp,
+    native_menu_items, on_key_capture, on_modifiers, poll, scene_bullets, scene_math, scene_search,
+    scene_settings, scene_void, view, AppLaunchConfig, IpcRequest, RustNotesApp,
 };
 use rustnotes::ui::fonts::{APP_FAMILIES, APP_FONTS};
 
@@ -26,6 +27,9 @@ struct CliArgs {
     demo: bool,
     exit_after_ms: Option<u64>,
     show_help: bool,
+    show_version: bool,
+    check_update: bool,
+    apply_update: bool,
     rune_args: Vec<String>,
 }
 
@@ -62,6 +66,9 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, St
                 args.exit_after_ms = Some(ms);
             }
             "-h" | "--help" => args.show_help = true,
+            "-V" | "--version" => args.show_version = true,
+            "--check-update" => args.check_update = true,
+            "--update" => args.apply_update = true,
             // Forward Rune's built-in headless tooling flags (`--snap`, `--tree`, `--scene`, etc.)
             "--snap" | "--tree" | "--scene" | "--size" | "--scale" | "--at" | "--script"
             | "--frames" | "--every" | "--strip" | "--video" | "--trace" | "--window" => {
@@ -270,13 +277,14 @@ fn print_help() {
          \t--exit-after-ms <MS>  Exit automatically after MS milliseconds (smoke testing)\n\
          \t--snap <PNG>          Render headlessly to PNG via Rune tooling\n\
          \t--scene <NAME>        Load a built-in scene (bullets, math, search, settings, void)\n\
+         \t--check-update        Check GitHub Releases for a newer version\n\
+         \t--update              Download, verify, and install the latest release\n\
+         \t-V, --version         Print version information\n\
          \t-h, --help            Print this help message"
     );
 }
 
 fn main() {
-    rune::prewarm_gpu();
-
     let args = match parse_cli_args(std::env::args()) {
         Ok(a) => a,
         Err(err) => {
@@ -290,7 +298,71 @@ fn main() {
         return;
     }
 
+    if args.show_version {
+        println!("rustnotes {CURRENT_VERSION}");
+        return;
+    }
+
+    let custom_data_dir = args.data_dir.clone();
     let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+
+    if args.check_update {
+        match check_for_update() {
+            Ok(UpdateCheckOutcome::UpToDate { current }) => {
+                println!("Up to date (v{current})");
+                return;
+            }
+            Ok(UpdateCheckOutcome::Available(update)) => {
+                println!(
+                    "Update available: v{CURRENT_VERSION} -> v{} ({})",
+                    update.version, update.html_url
+                );
+                return;
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if args.apply_update {
+        match check_for_update() {
+            Ok(UpdateCheckOutcome::UpToDate { current }) => {
+                println!("Up to date (v{current})");
+                return;
+            }
+            Ok(UpdateCheckOutcome::Available(update)) => {
+                let target = match InstallTarget::detect_current_exe() {
+                    Ok(t) => t,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        std::process::exit(1);
+                    }
+                };
+                match install_update(&update, &data_dir, &target) {
+                    Ok(installed) => {
+                        println!(
+                            "Updated rustnotes v{CURRENT_VERSION} -> v{}",
+                            installed.version
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    rune::prewarm_gpu();
+
     let sock_path = data_dir.join("ipc.sock");
 
     if args.reset_settings {
@@ -353,8 +425,10 @@ fn main() {
     let (ipc_tx, ipc_rx) = mpsc::channel();
     let launch_cfg = AppLaunchConfig {
         data_dir: data_dir.clone(),
+        custom_data_dir,
         demo: args.demo,
         debug: args.debug,
+        auto_update_check: !is_headless_tooling,
         exit_after_ms: args.exit_after_ms,
         ipc_rx: if is_headless_tooling {
             None
@@ -386,7 +460,7 @@ fn main() {
         ..AppSpec::without_init("RustNotes", (win_w, win_h), view)
     };
 
-    let app = App::new(spec)
+    let mut app = App::new(spec)
         .with_state(state)
         .args(args.rune_args)
         .titlebar(Titlebar::new(36.0))
@@ -394,7 +468,15 @@ fn main() {
         .on_key_capture(on_key_capture)
         .on_modifiers(on_modifiers);
 
+    if cfg!(target_os = "macos") || is_headless_tooling {
+        app = native_menu_items().into_iter().fold(app, App::menu_item);
+    }
+
     let handle = app.handle();
+    let handle_for_app = handle.clone();
+    handle.update(move |s, _| {
+        s.app_handle = Some(handle_for_app);
+    });
     let handle_for_window = handle.clone();
     let app = app.on_window(move |wh| {
         if pinned {
@@ -447,6 +529,32 @@ mod tests {
         assert!(args.reset_settings);
         assert_eq!(args.exit_after_ms, Some(500));
         assert_eq!(args.url.as_deref(), Some("antinote://x-callback-url/open"));
+    }
+
+    #[test]
+    fn parses_version_and_update_cli_flags() {
+        let short_v = parse_cli_args(["rustnotes", "-V"].into_iter().map(String::from)).unwrap();
+        assert!(short_v.show_version);
+        assert!(!short_v.check_update);
+        assert!(!short_v.apply_update);
+
+        let long_v =
+            parse_cli_args(["rustnotes", "--version"].into_iter().map(String::from)).unwrap();
+        assert!(long_v.show_version);
+
+        let check = parse_cli_args(["rustnotes", "--check-update"].into_iter().map(String::from))
+            .unwrap();
+        assert!(check.check_update);
+        assert!(!check.apply_update);
+
+        let apply = parse_cli_args(
+            ["rustnotes", "--update", "--data-dir", "/tmp/rn-upd"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert!(apply.apply_update);
+        assert_eq!(apply.data_dir, Some(PathBuf::from("/tmp/rn-upd")));
     }
 
     #[test]

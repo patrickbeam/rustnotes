@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local, Utc};
 use rune::tok::motion;
 use rune::{
-    canvas_with, col, el, row, text, Color, Cursor, Cx, El, Key, KeyEvent, LineCap, Mods, Shape,
-    Tx, WheelHandler, WindowHandle,
+    canvas_with, col, el, row, text, AppHandle, Color, Cursor, Cx, El, Key, KeyEvent, LineCap,
+    MenuItem, Mods, Shape, Shortcut, Tx, WheelHandler, WindowHandle,
 };
 
 use crate::domain::{
@@ -22,9 +22,11 @@ use crate::engine::math::{evaluate_math_note_with_start, MathContext};
 use crate::engine::timer::{TimerCommand, TimerState, TimerStatus};
 use crate::extensions::{CommandType, ExtensionRegistry};
 use crate::integrations::{
-    build_bear_url, build_custom_url, build_obsidian_url, execute_url_action, export_all_to_zip,
-    export_to_markdown, export_to_pdf, export_to_txt, fetch_daily_rates, is_supported_image_path,
-    ocr_image_bytes, ocr_image_file, UrlAction, UrlActionOutcome,
+    build_bear_url, build_custom_url, build_obsidian_url, check_for_update_at, execute_url_action,
+    export_all_to_zip, export_to_markdown, export_to_pdf, export_to_txt, fetch_daily_rates,
+    install_update, is_supported_image_path, ocr_image_bytes, ocr_image_file,
+    resolved_releases_api_url, spawn_relaunch_helper, InstallTarget, UpdateCheckOutcome,
+    UpdateEvent, UpdateState, UrlAction, UrlActionOutcome, RELEASES_PAGE_URL,
 };
 use crate::storage::{
     create_backup, list_backups, restore_backup, should_auto_backup, NoteStore,
@@ -40,7 +42,7 @@ use crate::ui::fonts::ui_text_style;
 use crate::ui::search_pane::{
     handle_search_pane_key, view_search_pane, SearchPaneState, SEARCH_INPUT_KEY,
 };
-use crate::ui::settings_ui::{view_settings_modal, SettingsUiState};
+use crate::ui::settings_ui::{view_settings_modal, SettingsTab, SettingsUiState};
 use crate::ui::slot_bar::{view_slot_bar, SlotBarState};
 use crate::ui::theme::{hex_to_color, hex_to_color_alpha, ThemePalette, ThemeRegistry};
 use crate::ui::timer_view::{
@@ -56,8 +58,10 @@ pub struct IpcRequest {
 
 pub struct AppLaunchConfig {
     pub data_dir: PathBuf,
+    pub custom_data_dir: Option<PathBuf>,
     pub demo: bool,
     pub debug: bool,
+    pub auto_update_check: bool,
     pub exit_after_ms: Option<u64>,
     pub ipc_rx: Option<Receiver<IpcRequest>>,
 }
@@ -103,6 +107,15 @@ pub struct RustNotesApp {
     pub window_visible: bool,
     pub focus_lost_at: Option<DateTime<Utc>>,
     pub window_handle: Option<WindowHandle>,
+    pub app_handle: Option<AppHandle<RustNotesApp>>,
+
+    pub update_state: UpdateState,
+    pub update_api_url: Option<String>,
+    update_tx: Sender<UpdateEvent>,
+    update_rx: Receiver<UpdateEvent>,
+    custom_data_dir: Option<PathBuf>,
+    auto_update_check: bool,
+    auto_update_triggered: bool,
 
     swipe_accum_x: f32,
     last_swipe_secs: f64,
@@ -186,6 +199,7 @@ impl RustNotesApp {
         let viewing_slotted = settings.use_slotted_as_main;
         let mut primary_pane = NotePaneState::new("primary");
         primary_pane.request_focus = true;
+        let (update_tx, update_rx) = std::sync::mpsc::channel();
 
         let mut app = Self {
             store,
@@ -222,6 +236,14 @@ impl RustNotesApp {
             window_visible: true,
             focus_lost_at: None,
             window_handle: None,
+            app_handle: None,
+            update_state: UpdateState::Idle,
+            update_api_url: None,
+            update_tx,
+            update_rx,
+            custom_data_dir: config.custom_data_dir,
+            auto_update_check: config.auto_update_check,
+            auto_update_triggered: false,
             swipe_accum_x: 0.0,
             last_swipe_secs: -10.0,
             last_backup_check_secs: 0.0,
@@ -1013,6 +1035,164 @@ impl RustNotesApp {
         }
     }
 
+    pub fn open_settings_tab(&mut self, tab: SettingsTab) {
+        self.export_menu_open = false;
+        self.timer_ui.fullscreen = false;
+        self.settings_ui.tab = tab;
+        self.settings_ui.open = true;
+        self.settings_ui.backups = list_backups(&self.data_dir.join("backups")).unwrap_or_default();
+    }
+
+    pub fn open_settings(&mut self) {
+        self.open_settings_tab(self.settings_ui.tab);
+    }
+
+    pub fn start_update_check(&mut self, manual: bool) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Installing(_) | UpdateState::ReadyToRestart(_)
+        ) {
+            return;
+        }
+        if manual
+            || matches!(
+                self.update_state,
+                UpdateState::Idle | UpdateState::Failed { .. } | UpdateState::UpToDate { .. }
+            )
+        {
+            self.update_state = UpdateState::Checking;
+        }
+        let tx = self.update_tx.clone();
+        let handle = self.app_handle.clone();
+        let api_url = self
+            .update_api_url
+            .clone()
+            .unwrap_or_else(resolved_releases_api_url);
+        std::thread::spawn(move || {
+            let result = check_for_update_at(&api_url).map_err(|e| e.to_string());
+            let _ = tx.send(UpdateEvent::CheckCompleted { manual, result });
+            if let Some(h) = handle {
+                h.update(|_, tx| tx.request_poll());
+            }
+        });
+    }
+
+    pub fn start_update_install(&mut self) {
+        let UpdateState::Available(update) = self.update_state.clone() else {
+            return;
+        };
+        self.update_state = UpdateState::Installing(update.clone());
+        let tx = self.update_tx.clone();
+        let handle = self.app_handle.clone();
+        let data_dir = self.data_dir.clone();
+        let release_url = update.html_url.clone();
+        std::thread::spawn(move || {
+            let result = InstallTarget::detect_current_exe()
+                .and_then(|target| install_update(&update, &data_dir, &target))
+                .map_err(|e| e.to_string());
+            let _ = tx.send(UpdateEvent::InstallCompleted {
+                release_url,
+                result,
+            });
+            if let Some(h) = handle {
+                h.update(|_, tx| tx.request_poll());
+            }
+        });
+    }
+
+    pub fn apply_update_event(&mut self, ev: UpdateEvent, now_secs: f64, tx: &mut Tx) -> bool {
+        match ev {
+            UpdateEvent::CheckCompleted { manual, result } => match result {
+                Ok(UpdateCheckOutcome::Available(update)) => {
+                    let ver = update.version.clone();
+                    self.update_state = UpdateState::Available(update);
+                    self.show_toast(format!("Update v{ver} available"), now_secs);
+                    true
+                }
+                Ok(UpdateCheckOutcome::UpToDate { current }) => {
+                    self.update_state = UpdateState::UpToDate {
+                        checked_version: current.clone(),
+                    };
+                    if manual {
+                        self.show_toast(format!("RustNotes v{current} is up to date"), now_secs);
+                    }
+                    true
+                }
+                Err(message) => {
+                    if manual {
+                        self.show_toast(format!("Update check failed: {message}"), now_secs);
+                        self.update_state = UpdateState::Failed {
+                            message,
+                            release_url: RELEASES_PAGE_URL.to_owned(),
+                        };
+                    } else {
+                        if self.debug_log {
+                            eprintln!("[rustnotes] background update check failed: {message}");
+                        }
+                        self.update_state = UpdateState::Idle;
+                    }
+                    true
+                }
+            },
+            UpdateEvent::InstallCompleted {
+                release_url,
+                result,
+            } => match result {
+                Ok(installed) => {
+                    let ver = installed.version.clone();
+                    let sock = self.data_dir.join("ipc.sock");
+                    let relaunch = spawn_relaunch_helper(
+                        &installed,
+                        std::process::id(),
+                        Some(&sock),
+                        self.custom_data_dir.as_deref(),
+                    );
+                    self.update_state = UpdateState::ReadyToRestart(installed);
+                    match relaunch {
+                        Ok(()) => {
+                            tx.quit();
+                        }
+                        Err(err) => {
+                            if self.debug_log {
+                                eprintln!("[rustnotes] relaunch helper failed: {err}");
+                            }
+                            self.show_toast(
+                                format!("Update installed. Restart RustNotes to use v{ver}."),
+                                now_secs,
+                            );
+                        }
+                    }
+                    true
+                }
+                Err(message) => {
+                    self.show_toast(format!("Update failed: {message}"), now_secs);
+                    self.update_state = UpdateState::Failed {
+                        message,
+                        release_url,
+                    };
+                    true
+                }
+            },
+        }
+    }
+
+    fn drain_update_events(&mut self, now_secs: f64, tx: &mut Tx) -> bool {
+        let mut pending = Vec::new();
+        while let Ok(ev) = self.update_rx.try_recv() {
+            pending.push(ev);
+        }
+        if pending.is_empty() {
+            return false;
+        }
+        let mut dirty = false;
+        for ev in pending {
+            if self.apply_update_event(ev, now_secs, tx) {
+                dirty = true;
+            }
+        }
+        dirty
+    }
+
     pub fn backup_now(&mut self, now_secs: f64) {
         let db_path = self.data_dir.join("notes.db");
         let backups_dir = self.data_dir.join("backups");
@@ -1361,6 +1541,26 @@ pub fn poll(s: &mut RustNotesApp, now: f64, tx: &mut Tx) -> bool {
         dirty = true;
     }
 
+    if s.auto_update_check
+        && !s.auto_update_triggered
+        && s.settings.privacy_allow_update_checks
+    {
+        s.auto_update_triggered = true;
+        s.start_update_check(false);
+        dirty = true;
+    }
+
+    if s.drain_update_events(now, tx) {
+        dirty = true;
+    }
+
+    if matches!(
+        s.update_state,
+        UpdateState::Checking | UpdateState::Installing(_)
+    ) {
+        tx.wake_after(Duration::from_millis(150));
+    }
+
     // Active timer ticking
     if s.timer.status() == TimerStatus::Running {
         let prev = s.timer_ui.last_tick_secs.unwrap_or(now);
@@ -1612,12 +1812,7 @@ pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool 
 
     // Cmd+, Settings
     if ev.is_command(',') && !ev.mods.shift {
-        s.export_menu_open = false;
-        s.settings_ui.open = !s.settings_ui.open;
-        if s.settings_ui.open {
-            s.settings_ui.backups =
-                list_backups(&s.data_dir.join("backups")).unwrap_or_default();
-        }
+        s.open_settings();
         return true;
     }
 
@@ -1870,6 +2065,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
         main_stack = main_stack.child(view_export_popup(s, &active_theme, hairline));
     }
 
+    // Delete confirmation modal
     if s.confirm_delete_id.is_some() {
         main_stack = main_stack.child(view_delete_confirm_modal(&active_theme));
     }
@@ -1898,6 +2094,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
         &s.data_dir,
         &active_theme,
         &s.settings_ui,
+        &s.update_state,
     ) {
         main_stack = main_stack.child(sm);
     }
@@ -1954,7 +2151,11 @@ fn view_top_chrome(
     } else {
         hex_to_color(&theme.type_hyper_light)
     };
-    let active_alpha = if s.top_chrome_hovered || s.settings.pinned || s.timer.status() != TimerStatus::Idle {
+    let active_alpha = if s.top_chrome_hovered
+        || s.settings.pinned
+        || s.timer.status() != TimerStatus::Idle
+        || matches!(s.update_state, UpdateState::Available(_))
+    {
         1.0
     } else {
         0.55
@@ -2010,16 +2211,22 @@ fn view_top_chrome(
         el().grow(1.0).h(24.0).window_drag()
     };
 
-    let right = row()
-        .gap(5.0)
-        .items_center()
+    let mut right = row().gap(5.0).items_center();
+    if let UpdateState::Available(ref u) = s.update_state {
+        let label = format!("Update v{}", u.version);
+        right = right.child(
+            top_btn("top-btn-update", &label, true).on_press(|s: &mut RustNotesApp| {
+                s.open_settings_tab(SettingsTab::General);
+            }),
+        );
+    }
+    let right = right
         .child(top_btn("top-btn-void", "Void", false).on_press(|s: &mut RustNotesApp| {
             s.void_notes_cache = s.store.list_void().unwrap_or_default();
             s.void_modal.open = true;
         }))
         .child(top_btn("top-btn-settings", "Settings", false).on_press(|s: &mut RustNotesApp| {
-            s.settings_ui.open = true;
-            s.settings_ui.backups = list_backups(&s.data_dir.join("backups")).unwrap_or_default();
+            s.open_settings();
         }))
         .child(
             top_btn(
@@ -2454,6 +2661,24 @@ pub fn scene_math(s: &mut RustNotesApp) {
     s.sync_panes_to_notes();
 }
 
+/// Native application menu items (installed in the macOS "RustNotes" app menu).
+pub fn native_menu_items() -> Vec<MenuItem<RustNotesApp>> {
+    let check_updates = MenuItem::new("Check for Updates…", |s: &mut RustNotesApp, _tx: &mut Tx| {
+        s.open_settings_tab(SettingsTab::General);
+        s.start_update_check(true);
+    })
+    .id("check-for-updates");
+
+    let mut settings = MenuItem::new("Settings…", |s: &mut RustNotesApp, _tx: &mut Tx| {
+        s.open_settings();
+    })
+    .id("settings");
+    if let Ok(shortcut) = "mod+comma".parse::<Shortcut>() {
+        settings = settings.key_equivalent(shortcut);
+    }
+    vec![MenuItem::separator(), check_updates, settings]
+}
+
 pub fn scene_settings(s: &mut RustNotesApp) {
     scene_bullets(s);
     s.settings_ui.open = true;
@@ -2606,8 +2831,10 @@ mod tests {
             store,
             AppLaunchConfig {
                 data_dir: dir,
+                custom_data_dir: None,
                 demo: false,
                 debug: false,
+                auto_update_check: false,
                 exit_after_ms: None,
                 ipc_rx: None,
             },
@@ -3241,6 +3468,192 @@ mod tests {
     }
 
     #[test]
+    fn native_app_menu_includes_settings_item_and_opens_settings() {
+        let items = native_menu_items();
+        assert_eq!(items.len(), 3);
+        assert!(items[0].is_separator());
+        assert_eq!(items[0].location(), &rune::MenuLocation::App);
+
+        let check_item = items
+            .iter()
+            .find(|i| i.item_id() == "check-for-updates")
+            .expect("Check for Updates menu item missing");
+        assert_eq!(check_item.location(), &rune::MenuLocation::App);
+        assert_eq!(check_item.title(), "Check for Updates…");
+
+        let settings_item = items
+            .iter()
+            .find(|i| i.item_id() == "settings")
+            .expect("Settings menu item missing");
+        assert_eq!(settings_item.location(), &rune::MenuLocation::App);
+        assert_eq!(settings_item.title(), "Settings…");
+        assert_eq!(
+            settings_item.key_equivalent_shortcut(),
+            Some(&"mod+comma".parse::<Shortcut>().unwrap())
+        );
+
+        let mut rt = test_runtime(test_app());
+        rt.state.export_menu_open = true;
+        rt.state.timer_ui.fullscreen = true;
+        assert!(!rt.state.settings_ui.open);
+
+        rt.update(|s, tx| {
+            assert!(settings_item.invoke(s, tx));
+        });
+        assert!(rt.state.settings_ui.open);
+        assert!(!rt.state.export_menu_open);
+        assert!(!rt.state.timer_ui.fullscreen);
+
+        // Picking Settings again while already open keeps it open (macOS convention)
+        rt.update(|s, tx| {
+            assert!(settings_item.invoke(s, tx));
+        });
+        assert!(rt.state.settings_ui.open);
+    }
+
+    #[test]
+    fn native_app_menu_check_for_updates_opens_general_and_checks_local_server() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = b"[]";
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+
+        let items = native_menu_items();
+        let check_item = items
+            .iter()
+            .find(|i| i.item_id() == "check-for-updates")
+            .unwrap();
+
+        let mut app = test_app();
+        app.update_api_url = Some(format!("http://{addr}/releases"));
+        let mut rt = test_runtime(app);
+
+        rt.update(|s, tx| {
+            assert!(check_item.invoke(s, tx));
+        });
+        assert!(rt.state.settings_ui.open);
+        assert_eq!(rt.state.settings_ui.tab, SettingsTab::General);
+        assert!(matches!(rt.state.update_state, UpdateState::Checking));
+
+        srv.join().unwrap();
+
+        let mut settled = false;
+        for step in 0..40 {
+            rt.frame(step as f64 * 0.05);
+            if matches!(rt.state.update_state, UpdateState::UpToDate { .. }) {
+                settled = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(settled, "expected update state to reach UpToDate");
+    }
+
+    #[test]
+    fn update_available_surfaces_top_pill_and_renders_settings_updates_card() {
+        let mut rt = test_runtime(test_app());
+        rt.enable_key_warnings();
+        rt.frame(0.0);
+
+        let update = crate::integrations::AvailableUpdate {
+            version: crate::integrations::SemVer::parse("0.2.0").unwrap(),
+            tag_name: "v0.2.0".into(),
+            release_name: "RustNotes v0.2.0".into(),
+            html_url: "https://github.com/patrickbeam/rustnotes/releases/tag/v0.2.0".into(),
+            notes_summary: "- In-app updater".into(),
+            asset: crate::integrations::ReleaseAsset {
+                name: "rustnotes-linux-x86_64.tar.gz".into(),
+                download_url: "https://example.invalid/rustnotes-linux-x86_64.tar.gz".into(),
+                api_url: None,
+                size_bytes: 1024,
+            },
+            checksums_url: None,
+            checksums_api_url: None,
+        };
+
+        rt.update(|s, tx| {
+            assert!(s.apply_update_event(
+                UpdateEvent::CheckCompleted {
+                    manual: false,
+                    result: Ok(UpdateCheckOutcome::Available(update.clone())),
+                },
+                1.0,
+                tx,
+            ));
+        });
+        rt.frame(1.0);
+        assert!(matches!(rt.state.update_state, UpdateState::Available(_)));
+        assert!(rt.find("top-btn-update").is_some());
+
+        rt.click("top-btn-update");
+        rt.frame(2.0);
+        assert!(rt.state.settings_ui.open);
+        assert_eq!(rt.state.settings_ui.tab, SettingsTab::General);
+        assert!(rt.find("gen-updates").is_some());
+        assert!(rt.find("upd-install").is_some());
+        assert!(rt.find("upd-notes").is_some());
+        assert!(rt.find("upd-recheck").is_some());
+        assert!(rt.find("set-auto-update").is_some());
+
+        rt.click("upd-notes");
+        rt.frame(2.5);
+        assert_eq!(
+            rt.take_url_requests(),
+            vec!["https://github.com/patrickbeam/rustnotes/releases/tag/v0.2.0".to_owned()]
+        );
+
+        let other_states = [
+            UpdateState::Checking,
+            UpdateState::Installing(update.clone()),
+            UpdateState::UpToDate {
+                checked_version: crate::integrations::SemVer::parse("0.1.0").unwrap(),
+            },
+            UpdateState::ReadyToRestart(crate::integrations::InstalledUpdate {
+                version: update.version.clone(),
+                target: InstallTarget::StandaloneBinary {
+                    executable: PathBuf::from("/tmp/rustnotes"),
+                },
+            }),
+            UpdateState::Failed {
+                message: "offline".into(),
+                release_url: RELEASES_PAGE_URL.to_owned(),
+            },
+        ];
+        for (idx, next_state) in other_states.into_iter().enumerate() {
+            rt.update(move |s, _| {
+                s.update_state = next_state;
+            });
+            rt.frame(3.0 + idx as f64 * 0.1);
+            assert!(rt.find("gen-updates").is_some());
+        }
+        assert!(rt.find("upd-release-page").is_some());
+
+        rt.update(|s, _| {
+            s.settings.privacy_allow_update_checks = true;
+            s.open_settings_tab(SettingsTab::Privacy);
+        });
+        rt.frame(4.0);
+        assert!(rt.find("priv-app-upd").is_some());
+        rt.click("priv-kill-all");
+        rt.frame(4.5);
+        assert!(!rt.state.settings.privacy_allow_update_checks);
+    }
+
+    #[test]
     fn delete_button_confirm_modal_cancel_confirm_enter_and_last_note_replacement() {
         let mut app = test_app();
         let first_id = app.ephemeral[0].id.clone();
@@ -3426,40 +3839,6 @@ mod tests {
     }
 
     #[test]
-    fn bottom_bar_buttons_are_ordered_non_overlapping_and_inside_window() {
-        let mut rt = test_runtime(test_app());
-        rt.enable_key_warnings();
-        rt.frame(0.1);
-
-        let keys = [
-            "bot-btn-prev",
-            "bot-btn-next",
-            "bot-btn-split",
-            "bot-btn-delete",
-            "bot-btn-export",
-        ];
-        let rects: Vec<[f32; 4]> = keys.iter().map(|k| element_info(&rt, k).rect).collect();
-
-        for (key, r) in keys.iter().zip(&rects) {
-            assert!(r[0] >= 0.0, "{key} left edge {} < 0", r[0]);
-            assert!(r[0] + r[2] <= 480.0, "{key} right edge {} > 480", r[0] + r[2]);
-            assert!(r[1] >= 0.0 && r[1] + r[3] <= 560.0, "{key} y bounds out of 560");
-        }
-        for pair in rects.windows(2) {
-            assert!(
-                pair[0][0] + pair[0][2] < pair[1][0],
-                "bottom buttons must be strictly ordered and non-overlapping: {:?} vs {:?}",
-                pair[0],
-                pair[1]
-            );
-        }
-
-        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
-        assert!(rt.live_only_warnings().is_empty());
-        assert!(rt.portal_warnings().is_empty());
-    }
-
-    #[test]
     fn search_pane_list_and_grid_delete_button_and_cmd_d_keep_search_open() {
         let mut app = test_app();
         let n1 = app.ephemeral[0].id.clone();
@@ -3520,6 +3899,40 @@ mod tests {
         assert!(rt.state.void_notes_cache.iter().any(|v| v.id == n1));
         assert_eq!(rt.state.ephemeral.len(), 1);
         assert!(rt.state.ephemeral[0].is_empty());
+
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+    }
+
+    #[test]
+    fn bottom_bar_buttons_are_ordered_non_overlapping_and_inside_window() {
+        let mut rt = test_runtime(test_app());
+        rt.enable_key_warnings();
+        rt.frame(0.1);
+
+        let keys = [
+            "bot-btn-prev",
+            "bot-btn-next",
+            "bot-btn-split",
+            "bot-btn-delete",
+            "bot-btn-export",
+        ];
+        let rects: Vec<[f32; 4]> = keys.iter().map(|k| element_info(&rt, k).rect).collect();
+
+        for (key, r) in keys.iter().zip(&rects) {
+            assert!(r[0] >= 0.0, "{key} left edge {} < 0", r[0]);
+            assert!(r[0] + r[2] <= 480.0, "{key} right edge {} > 480", r[0] + r[2]);
+            assert!(r[1] >= 0.0 && r[1] + r[3] <= 560.0, "{key} y bounds out of 560");
+        }
+        for pair in rects.windows(2) {
+            assert!(
+                pair[0][0] + pair[0][2] < pair[1][0],
+                "bottom buttons must be strictly ordered and non-overlapping: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
 
         assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
         assert!(rt.live_only_warnings().is_empty());
