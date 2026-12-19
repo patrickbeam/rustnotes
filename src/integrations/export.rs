@@ -986,6 +986,15 @@ fn build_pdf_document(pages: &[PdfPage]) -> Vec<u8> {
 }
 
 pub fn export_all_to_zip(notes: &[Note], path: &Path, settings: &Settings) -> Result<usize, String> {
+    export_all_to_zip_with_images(notes, path, None, settings)
+}
+
+pub fn export_all_to_zip_with_images(
+    notes: &[Note],
+    path: &Path,
+    data_dir: Option<&Path>,
+    settings: &Settings,
+) -> Result<usize, String> {
     ensure_parent_dir(path).map_err(|err| format!("Failed to create output directory: {err}"))?;
     let file = File::create(path).map_err(|err| format!("Failed to create ZIP file: {err}"))?;
     let mut zip = ZipWriter::new(file);
@@ -994,6 +1003,7 @@ pub fn export_all_to_zip(notes: &[Note], path: &Path, settings: &Settings) -> Re
 
     let mut used_names = HashSet::new();
     let mut written = 0usize;
+    let mut bundled_images = HashSet::new();
 
     for (idx, note) in notes.iter().enumerate() {
         let (title, body) = prepare_export_content(&note.content, settings);
@@ -1030,6 +1040,28 @@ pub fn export_all_to_zip(notes: &[Note], path: &Path, settings: &Settings) -> Re
         zip.write_all(content_str.as_bytes())
             .map_err(|err| format!("Failed to write '{candidate}' to ZIP: {err}"))?;
         written += 1;
+
+        if let Some(dir) = data_dir {
+            let doc = parse_document(&note.content, false, false);
+            for img in &doc.images {
+                if let Some(rel) = crate::storage::managed_image_rel_path(&img.url) {
+                    if bundled_images.insert(rel.clone()) {
+                        if let Some(abs_path) = crate::storage::resolve_image_path(dir, &rel) {
+                            if let Ok(bytes) = fs::read(&abs_path) {
+                                let stored = SimpleFileOptions::default()
+                                    .compression_method(CompressionMethod::Stored);
+                                zip.start_file(&rel, stored).map_err(|err| {
+                                    format!("Failed to add image '{rel}' to ZIP: {err}")
+                                })?;
+                                zip.write_all(&bytes).map_err(|err| {
+                                    format!("Failed to write image '{rel}' to ZIP: {err}")
+                                })?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     zip.finish()

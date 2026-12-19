@@ -170,12 +170,15 @@ pub fn detect_links_from_doc(
     }
 
     let mut skip_ranges: Vec<Range<usize>> =
-        Vec::with_capacity(doc.inline_code_spans.len() + doc.links.len());
+        Vec::with_capacity(doc.inline_code_spans.len() + doc.links.len() + doc.images.len());
     for (outer, _inner) in &doc.inline_code_spans {
         skip_ranges.push(outer.clone());
     }
     for link in &doc.links {
         skip_ranges.push(link.full_range.clone());
+    }
+    for image in &doc.images {
+        skip_ranges.push(image.full_range.clone());
     }
     skip_ranges.sort_by_key(|r| (r.start, r.end));
 
@@ -349,5 +352,13 @@ mod tests {
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].full_url, "https://kept.example/ok");
         assert!(!links[0].is_markdown_link);
+    }
+
+    #[test]
+    fn skips_urls_inside_markdown_images() {
+        let content = "![shot](https://example.com/pic.png) and https://example.com/page";
+        let links = detect_links(content, false);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].full_url, "https://example.com/page");
     }
 }

@@ -62,6 +62,14 @@ pub struct MarkdownLink {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkdownImage {
+    pub line_index: usize,
+    pub full_range: Range<usize>,
+    pub alt: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConcealGroup {
     pub line_index: usize,
     pub reveal_range: Range<usize>,
@@ -73,6 +81,7 @@ pub struct InlineParseResult {
     pub spans: Vec<StyledSpan>,
     pub conceal_groups: Vec<ConcealGroup>,
     pub links: Vec<MarkdownLink>,
+    pub images: Vec<MarkdownImage>,
     pub code_spans: Vec<(Range<usize>, Range<usize>)>,
 }
 
@@ -83,6 +92,7 @@ pub struct ParsedDocument {
     pub inline_spans: Vec<StyledSpan>,
     pub conceal_groups: Vec<ConcealGroup>,
     pub links: Vec<MarkdownLink>,
+    pub images: Vec<MarkdownImage>,
     pub inline_code_spans: Vec<(Range<usize>, Range<usize>)>,
 }
 
@@ -357,6 +367,8 @@ pub fn parse_inline_slice(
     let mut link_stack: Vec<OpenLinkFrame> = Vec::new();
     let mut image_depth: usize = 0;
     let mut image_range: Option<Range<usize>> = None;
+    let mut image_url: Option<String> = None;
+    let mut image_alt = String::new();
     let mut last_emitted_local_end: usize = 0;
 
     let compute_style = |stack: &[OpenStyleFrame]| -> InlineStyle {
@@ -566,9 +578,11 @@ pub fn parse_inline_slice(
                     last_emitted_local_end = last_emitted_local_end.max(frame.local_range.end);
                 }
             }
-            Event::Start(Tag::Image { .. }) => {
+            Event::Start(Tag::Image { dest_url, .. }) => {
                 if image_depth == 0 {
                     image_range = clip_range(raw_range);
+                    image_url = Some(dest_url.into_string());
+                    image_alt.clear();
                 }
                 image_depth += 1;
             }
@@ -576,7 +590,18 @@ pub fn parse_inline_slice(
                 if image_depth > 0 {
                     image_depth -= 1;
                     if image_depth == 0 {
+                        let url = image_url.take().unwrap_or_default();
+                        let alt = std::mem::take(&mut image_alt);
                         if let Some(lr) = image_range.take() {
+                            let full_abs = (base_offset + lr.start)..(base_offset + lr.end);
+                            if !url.is_empty() {
+                                result.images.push(MarkdownImage {
+                                    line_index,
+                                    full_range: full_abs.clone(),
+                                    alt,
+                                    url,
+                                });
+                            }
                             if let Some(link) = link_stack.last_mut() {
                                 link.max_child_end = link.max_child_end.max(lr.end);
                             }
@@ -584,7 +609,7 @@ pub fn parse_inline_slice(
                                 let style = compute_style(&style_stack);
                                 push_span(
                                     &mut result.spans,
-                                    (base_offset + lr.start)..(base_offset + lr.end),
+                                    full_abs,
                                     &slice[lr.start..lr.end],
                                     style,
                                 );
@@ -594,8 +619,12 @@ pub fn parse_inline_slice(
                     }
                 }
             }
-            Event::Code(_) => {
-                if image_depth > 0 || link_stack.last().is_some_and(|l| !l.is_inline) {
+            Event::Code(cow) => {
+                if image_depth > 0 {
+                    image_alt.push_str(&cow);
+                    continue;
+                }
+                if link_stack.last().is_some_and(|l| !l.is_inline) {
                     continue;
                 }
                 if let Some(lr) = clip_range(raw_range) {
@@ -635,7 +664,11 @@ pub fn parse_inline_slice(
                 }
             }
             Event::Text(cow) => {
-                if image_depth > 0 || link_stack.last().is_some_and(|l| !l.is_inline) {
+                if image_depth > 0 {
+                    image_alt.push_str(&cow);
+                    continue;
+                }
+                if link_stack.last().is_some_and(|l| !l.is_inline) {
                     continue;
                 }
                 if let Some(mut lr) = clip_range(raw_range) {
@@ -910,6 +943,7 @@ pub fn parse_document(
         doc.inline_spans.extend(parsed.spans);
         doc.conceal_groups.extend(parsed.conceal_groups);
         doc.links.extend(parsed.links);
+        doc.images.extend(parsed.images);
         doc.inline_code_spans.extend(parsed.code_spans);
     }
 
@@ -1767,5 +1801,35 @@ mod tests {
         assert_eq!(code_doc.lines[2].kind, LineKind::CodeBlockBody);
         assert!(code_doc.fences.is_empty());
         assert!(code_doc.inline_spans.is_empty());
+    }
+
+    #[test]
+    fn parses_markdown_images_with_alt_text_and_ignores_fenced_code() {
+        let text = concat!(
+            "Intro line\n",
+            "![App screenshot](images/img-1.png)\n",
+            "```\n",
+            "![Not an image](images/ignored.png)\n",
+            "```\n",
+            "Inline ![`code` alt](<images/with spaces.png>) end"
+        );
+        let doc = parse_document(text, false, false);
+        assert_eq!(doc.images.len(), 2);
+
+        assert_eq!(doc.images[0].line_index, 1);
+        assert_eq!(doc.images[0].alt, "App screenshot");
+        assert_eq!(doc.images[0].url, "images/img-1.png");
+        assert_eq!(
+            &text[doc.images[0].full_range.clone()],
+            "![App screenshot](images/img-1.png)"
+        );
+
+        assert_eq!(doc.images[1].line_index, 5);
+        assert_eq!(doc.images[1].alt, "code alt");
+        assert_eq!(doc.images[1].url, "images/with spaces.png");
+        assert_eq!(
+            &text[doc.images[1].full_range.clone()],
+            "![`code` alt](<images/with spaces.png>)"
+        );
     }
 }

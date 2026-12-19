@@ -39,7 +39,8 @@ Command-line flags:
 - **Timers and AutoPaste.** Type `timer`, `timer 3.5`, `timer 3:30`, `timer 9AM`, `timer 5: Errands: bank`, `timer 5 1`, or `timer pomo` on any line and press Enter. Type `paste` or `paste(, )` and press Enter to collect clipboard text automatically.
 - **Extensions (`::`).** Ships 37 built-in commands (`::today`, `::business_day`, `::uuid`, `::roll(2d6)`, `::sort_lines_az`, `::dedupe`, `::json_format`, `::csv_to_json`, case conversions, base64, URL encoding) and loads AntiNote-compatible JavaScript extensions (`extension.json` + `index.js`) in a sandboxed `boa_engine` runtime enforcing `dataScope` and `endpoints`.
 - **Themes, paper types, and translucency.** Loads AntiNote JSON themes (`themes/*.json`), ships 10 built-in light and dark themes (including Paper Cream and Gruvbox), includes an inline Theme Maker, supports separate Light, Dark, and Slotted themes, draws Blank, Lines, Dots, Small Grid, and Large Grid stationery backgrounds, and supports translucent window mode.
-- **Local OCR and export.** Drag and drop `.png`, `.jpg`, `.jpeg`, or `.gif` images (or trigger clipboard OCR) to extract plain text offline with `tesseract`. Export notes to `.txt`, `.md`, `.pdf`, `.zip` (all notes), Obsidian, Bear, or custom URL schemes (`{CONTENT}`, `{TITLE}`, `{DATE}`).
+- **Inline images and screenshots.** Paste screenshots directly from the clipboard (`Cmd/Ctrl+V`), drag and drop `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.bmp`, or `.svg` files onto a note, or pick files with `Cmd/Ctrl+Shift+I` (or the bottom bar image button). Images are stored locally in `images/` as Markdown (`![alt](images/...)`), render inline inside the editor, and support click-to-zoom lightbox preview, copy back to clipboard, one-click offline OCR with `tesseract`, and bundling into ZIP exports.
+- **Local OCR and export.** Extract plain text offline from clipboard or embedded images with `tesseract`. Export notes to `.txt`, `.md`, `.pdf`, `.zip` (all notes plus attached images), Obsidian, Bear, or custom URL schemes (`{CONTENT}`, `{TITLE}`, `{DATE}`).
 - **In-app and CLI updates.** Check for and install signed GitHub Releases from Settings > General, the macOS app menu (`Check for Updates…`), or the CLI (`--check-update`, `--update`). Archives are verified against `SHA256SUMS.txt`, checked for path traversal before extraction, and swapped atomically before relaunch.
 - **Privacy gates and backups.** All network features (including automatic update checks on launch) default to off and live in Settings > Privacy with a one-click Turn Everything Off switch. SQLite backups use the WAL-safe online backup API with configurable retention and one-click restore.
 
@@ -60,7 +61,8 @@ Use `Cmd` on macOS and `Ctrl` on Linux/Windows.
 | `Cmd/Ctrl+Shift+H` / `Cmd/Ctrl+/` | Cycle heading / toggle comment |
 | `Alt+Up` / `Alt+Down` | Move line or code block up / down |
 | `Cmd/Ctrl+Shift+K` / `Cmd/Ctrl+Shift+M` | Toggle checkbox / cycle list marker |
-| `Cmd/Ctrl+C` / `Cmd/Ctrl+X` / `Cmd/Ctrl+V` / `Cmd/Ctrl+Shift+V` | Smart copy / cut line / stripped paste / raw paste |
+| `Cmd/Ctrl+C` / `Cmd/Ctrl+X` / `Cmd/Ctrl+V` / `Cmd/Ctrl+Shift+V` | Smart copy / cut line / stripped paste (or paste screenshot) / raw paste |
+| `Cmd/Ctrl+Shift+I` | Insert image from file |
 | `Cmd/Ctrl+P` | Pin or unpin window on top |
 | `Cmd/Ctrl++` / `Cmd/Ctrl+-` | Increase / decrease text size |
 | `Cmd/Ctrl+S` / `Cmd/Ctrl+,` / `Cmd/Ctrl+W` | Quick export / Settings / Close window |

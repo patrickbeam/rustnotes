@@ -1,14 +1,17 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, Utc};
 use rune::tok::motion;
 use rune::{
-    canvas_with, col, el, row, text, AppHandle, Color, Cursor, Cx, El, Key, KeyEvent, LineCap,
-    MenuItem, Mods, Shape, Shortcut, Tx, WheelHandler, WindowHandle,
+    canvas_with, col, el, row, text, AppHandle, Color, Cursor, Cx, El, FileDialogOptions, Image,
+    ImageCache, Key, KeyEvent, LineCap, MenuItem, Mods, Shape, Shortcut, SurfaceFit, Tx, Waker,
+    WheelHandler, WindowHandle,
 };
 
 use crate::domain::{
@@ -23,13 +26,15 @@ use crate::engine::timer::{TimerCommand, TimerState, TimerStatus};
 use crate::extensions::{CommandType, ExtensionRegistry};
 use crate::integrations::{
     build_bear_url, build_custom_url, build_obsidian_url, check_for_update_at, execute_url_action,
-    export_all_to_zip, export_to_markdown, export_to_pdf, export_to_txt, fetch_daily_rates,
-    install_update, is_supported_image_path, ocr_image_bytes, ocr_image_file,
+    export_all_to_zip_with_images, export_to_markdown, export_to_pdf, export_to_txt,
+    fetch_daily_rates, install_update, ocr_image_bytes, ocr_image_file,
     resolved_releases_api_url, spawn_relaunch_helper, InstallTarget, UpdateCheckOutcome,
     UpdateEvent, UpdateState, UrlAction, UrlActionOutcome, RELEASES_PAGE_URL,
 };
 use crate::storage::{
-    create_backup, list_backups, restore_backup, should_auto_backup, NoteStore,
+    create_backup, format_image_markdown, import_image_file, insert_image_markdown,
+    is_supported_image_file, list_backups, remove_image_markdown, restore_backup, save_image_bytes,
+    should_auto_backup, NoteStore, SUPPORTED_IMAGE_EXTENSIONS,
 };
 use crate::ui::editor::{
     apply_extension_result, apply_list_check_trigger, apply_slash_keyword_result,
@@ -49,6 +54,104 @@ use crate::ui::timer_view::{
     fire_timer_alert, view_fullscreen_timer, view_timer_pill, TimerUiState,
 };
 use crate::ui::void_modal::{view_void_modal, VoidModalState};
+
+pub struct AppImageCache {
+    cache: ImageCache,
+    handles: Mutex<HashMap<PathBuf, Image>>,
+    full_handle: Mutex<Option<(PathBuf, Image)>>,
+    pending: Mutex<Vec<Image>>,
+}
+
+impl AppImageCache {
+    pub fn new(waker: Waker) -> Self {
+        Self {
+            cache: ImageCache::new(waker),
+            handles: Mutex::new(HashMap::new()),
+            full_handle: Mutex::new(None),
+            pending: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn track_if_pending(&self, img: &Image) {
+        if !img.is_ready() {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let id = img.id();
+            if !pending.iter().any(|p| p.id() == id) {
+                pending.push(img.clone());
+            }
+        }
+    }
+
+    /// Returns `(any_newly_ready, any_still_pending)` so `poll()` can force a view rebuild
+    /// as soon as background image decodes finish.
+    pub fn poll_pending(&self) -> (bool, bool) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_empty() {
+            return (false, false);
+        }
+        let before = pending.len();
+        pending.retain(|img| !img.is_ready());
+        let newly_ready = pending.len() < before;
+        let still_pending = !pending.is_empty();
+        (newly_ready, still_pending)
+    }
+
+    pub fn get_or_load(&self, path: &Path, scale: f32) -> Image {
+        let img = {
+            let mut map = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(path) {
+                existing.clone()
+            } else {
+                if map.len() >= 64 {
+                    map.clear();
+                }
+                let img = self.cache.file_scaled(path, 800.0, scale.max(1.0));
+                map.insert(path.to_path_buf(), img.clone());
+                img
+            }
+        };
+        self.track_if_pending(&img);
+        img
+    }
+
+    pub fn load_full(&self, path: &Path, scale: f32) -> Image {
+        let img = {
+            let mut slot = self.full_handle.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_path, img)) = slot.as_ref() {
+                if cached_path == path {
+                    img.clone()
+                } else {
+                    let img = self.cache.file(path, 1600.0, scale.max(1.0));
+                    *slot = Some((path.to_path_buf(), img.clone()));
+                    img
+                }
+            } else {
+                let img = self.cache.file(path, 1600.0, scale.max(1.0));
+                *slot = Some((path.to_path_buf(), img.clone()));
+                img
+            }
+        };
+        self.track_if_pending(&img);
+        img
+    }
+
+    pub fn invalidate(&self, path: &Path) {
+        let mut map = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(path);
+        let mut slot = self.full_handle.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|(p, _)| p == path) {
+            *slot = None;
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LightboxImage {
+    pub path: PathBuf,
+    pub alt: String,
+    pub is_secondary: bool,
+    pub markdown_range: Range<usize>,
+}
 
 pub struct IpcRequest {
     pub action: UrlAction,
@@ -100,6 +203,8 @@ pub struct RustNotesApp {
 
     pub toast: Option<(String, f64)>,
     pub confirm_delete_id: Option<NoteId>,
+    pub images: AppImageCache,
+    pub lightbox_image: Option<LightboxImage>,
     pub top_chrome_hovered: bool,
     pub bottom_chrome_hovered: bool,
     pub export_menu_open: bool,
@@ -229,6 +334,8 @@ impl RustNotesApp {
             currency_updated_at,
             toast: None,
             confirm_delete_id: None,
+            images: AppImageCache::new(Arc::new(|| {})),
+            lightbox_image: None,
             top_chrome_hovered: false,
             bottom_chrome_hovered: false,
             export_menu_open: false,
@@ -1390,7 +1497,7 @@ impl RustNotesApp {
             "rustnotes-all-{}.zip",
             Local::now().format("%Y%m%d-%H%M%S")
         ));
-        match export_all_to_zip(&all, &path, &self.settings) {
+        match export_all_to_zip_with_images(&all, &path, Some(&self.data_dir), &self.settings) {
             Ok(n) => self.show_toast(format!("Exported {n} notes to {}", path.display()), now_secs),
             Err(e) => self.show_toast(format!("ZIP export failed: {e}"), now_secs),
         }
@@ -1405,6 +1512,180 @@ impl RustNotesApp {
         updated.push_str(snippet);
         let len = updated.len();
         self.apply_pane_content_edit(is_sec, updated, len);
+    }
+
+    pub fn set_image_waker(&mut self, waker: Waker) {
+        self.images = AppImageCache::new(waker);
+    }
+
+    pub fn open_image_lightbox(&mut self, lb: LightboxImage) {
+        self.export_menu_open = false;
+        self.lightbox_image = Some(lb);
+    }
+
+    pub fn close_image_lightbox(&mut self, tx: &mut Tx) {
+        self.lightbox_image = None;
+        self.focus_active_editor(tx);
+    }
+
+    pub fn insert_image_bytes_in_pane(
+        &mut self,
+        is_secondary: bool,
+        bytes: &[u8],
+        extension: &str,
+        alt: &str,
+        now_secs: f64,
+    ) -> bool {
+        match save_image_bytes(&self.data_dir, bytes, extension) {
+            Ok(rel_path) => {
+                let md = format_image_markdown(alt, &rel_path);
+                let content = self.pane_note_content(is_secondary).to_owned();
+                let (cursor, selection) = {
+                    let pane = if is_secondary {
+                        &mut self.secondary_pane
+                    } else {
+                        &mut self.primary_pane
+                    };
+                    pane.sync_cursor_tracking();
+                    (pane.last_cursor_byte, pane.last_selection)
+                };
+                let (next, next_cursor) =
+                    insert_image_markdown(&content, cursor, selection, &md);
+                self.apply_pane_content_edit(is_secondary, next, next_cursor);
+                self.show_toast("Added image", now_secs);
+                true
+            }
+            Err(err) => {
+                self.show_toast(format!("Couldn't add image: {err}"), now_secs);
+                false
+            }
+        }
+    }
+
+    pub fn insert_image_files_in_pane(
+        &mut self,
+        is_secondary: bool,
+        paths: &[PathBuf],
+        now_secs: f64,
+    ) -> usize {
+        let mut snippets = Vec::new();
+        let mut last_err: Option<String> = None;
+        for path in paths {
+            if !is_supported_image_file(path) {
+                continue;
+            }
+            match import_image_file(&self.data_dir, path) {
+                Ok((alt, rel_path)) => {
+                    snippets.push(format_image_markdown(&alt, &rel_path));
+                }
+                Err(err) => {
+                    last_err = Some(err.to_string());
+                }
+            }
+        }
+        if snippets.is_empty() {
+            if let Some(err) = last_err {
+                self.show_toast(format!("Couldn't add image: {err}"), now_secs);
+            }
+            return 0;
+        }
+        let joined = snippets.join("\n");
+        let content = self.pane_note_content(is_secondary).to_owned();
+        let (cursor, selection) = {
+            let pane = if is_secondary {
+                &mut self.secondary_pane
+            } else {
+                &mut self.primary_pane
+            };
+            pane.sync_cursor_tracking();
+            (pane.last_cursor_byte, pane.last_selection)
+        };
+        let (next, next_cursor) = insert_image_markdown(&content, cursor, selection, &joined);
+        self.apply_pane_content_edit(is_secondary, next, next_cursor);
+        let count = snippets.len();
+        self.show_toast(
+            if count == 1 {
+                "Added image".to_owned()
+            } else {
+                format!("Added {count} images")
+            },
+            now_secs,
+        );
+        count
+    }
+
+    pub fn paste_image_from_clipboard(&mut self, now_secs: f64) {
+        let Ok(mut cb) = arboard::Clipboard::new() else {
+            self.show_toast("Clipboard unavailable", now_secs);
+            return;
+        };
+        let Ok(img) = cb.get_image() else {
+            self.show_toast("No image found in clipboard", now_secs);
+            return;
+        };
+        let png = encode_rgba_to_png(img.width as u32, img.height as u32, &img.bytes);
+        let is_sec = self.settings.split_screen && self.active_pane_is_secondary;
+        self.insert_image_bytes_in_pane(is_sec, &png, "png", "screenshot", now_secs);
+    }
+
+    pub fn pick_images_to_insert(&mut self, tx: &mut Tx) {
+        let is_sec = self.settings.split_screen && self.active_pane_is_secondary;
+        let opts = FileDialogOptions::new()
+            .filter("Images", SUPPORTED_IMAGE_EXTENSIONS)
+            .confirm_label("Insert");
+        tx.open_files(opts, move |s: &mut RustNotesApp, res, tx| match res {
+            Ok(Some(paths)) if !paths.is_empty() => {
+                s.insert_image_files_in_pane(is_sec, &paths, tx.t());
+                s.focus_active_editor(tx);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                s.show_toast(format!("Couldn't open image picker: {err}"), tx.t());
+            }
+        });
+    }
+
+    pub fn ocr_image_at_path(
+        &mut self,
+        path: &Path,
+        is_secondary: bool,
+        insert_after_byte: usize,
+        now_secs: f64,
+    ) {
+        match ocr_image_file(path) {
+            Ok(extracted) if !extracted.is_empty() => {
+                let content = self.pane_note_content(is_secondary).to_owned();
+                let clamped = crate::ui::editor::clamp_char_boundary(&content, insert_after_byte);
+                let line_end = content[clamped..]
+                    .find('\n')
+                    .map_or(content.len(), |rel| clamped + rel);
+                let mut next = String::with_capacity(content.len() + extracted.len() + 2);
+                next.push_str(&content[..line_end]);
+                next.push('\n');
+                next.push_str(&extracted);
+                let cur = next.len();
+                next.push_str(&content[line_end..]);
+                self.apply_pane_content_edit(is_secondary, next, cur);
+                self.show_toast("Inserted OCR text", now_secs);
+            }
+            Ok(_) => self.show_toast("OCR found no text in image", now_secs),
+            Err(err) => self.show_toast(format!("OCR error: {err}"), now_secs),
+        }
+    }
+
+    pub fn remove_image_in_pane(
+        &mut self,
+        is_secondary: bool,
+        range: Range<usize>,
+        now_secs: f64,
+    ) {
+        let content = self.pane_note_content(is_secondary).to_owned();
+        let (next, next_cursor) = remove_image_markdown(&content, range);
+        if next != content {
+            self.apply_pane_content_edit(is_secondary, next, next_cursor);
+            self.lightbox_image = None;
+            self.show_toast("Removed image", now_secs);
+        }
     }
 
     pub fn run_ocr_from_clipboard(&mut self, now_secs: f64) {
@@ -1428,24 +1709,22 @@ impl RustNotesApp {
     }
 
     pub fn handle_dropped_files(&mut self, paths: &[PathBuf], now_secs: f64) {
-        let mut extracted = Vec::new();
-        for path in paths {
-            if is_supported_image_path(path) {
-                match ocr_image_file(path) {
-                    Ok(t) if !t.is_empty() => extracted.push(t),
-                    Ok(_) => {}
-                    Err(e) => self.show_toast(format!("OCR error: {e}"), now_secs),
-                }
+        let image_paths: Vec<PathBuf> = paths
+            .iter()
+            .filter(|p| is_supported_image_file(p))
+            .cloned()
+            .collect();
+        if image_paths.is_empty() {
+            if !paths.is_empty() {
+                self.show_toast(
+                    "Drop a PNG, JPG, GIF, WebP, BMP, or SVG image",
+                    now_secs,
+                );
             }
+            return;
         }
-        if !extracted.is_empty() {
-            let joined = extracted.join("\n");
-            self.insert_text_into_active_note(&joined, "\n");
-            self.show_toast(
-                format!("Extracted OCR text from {} image(s)", extracted.len()),
-                now_secs,
-            );
-        }
+        let is_sec = self.settings.split_screen && self.active_pane_is_secondary;
+        self.insert_image_files_in_pane(is_sec, &image_paths, now_secs);
     }
 
     fn drain_ipc(&mut self, now_secs: f64) -> bool {
@@ -1539,6 +1818,14 @@ pub fn poll(s: &mut RustNotesApp, now: f64, tx: &mut Tx) -> bool {
 
     if s.drain_ipc(now) {
         dirty = true;
+    }
+
+    let (images_ready, images_pending) = s.images.poll_pending();
+    if images_ready {
+        dirty = true;
+    }
+    if images_pending {
+        tx.wake_after(Duration::from_millis(50));
     }
 
     if s.auto_update_check
@@ -1636,6 +1923,10 @@ pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool 
 
     // Escape dismisses topmost modal/overlay
     if ev.key == Key::Escape && ev.mods.is_empty() {
+        if s.lightbox_image.is_some() {
+            s.close_image_lightbox(tx);
+            return true;
+        }
         if s.settings_ui.open {
             s.settings_ui.open = false;
             s.focus_active_editor(tx);
@@ -1672,8 +1963,8 @@ pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool 
         return false;
     }
 
-    // While a full modal or fullscreen timer is open, block global note shortcuts
-    if s.settings_ui.open || s.void_modal.open || s.timer_ui.fullscreen {
+    // While a full modal, lightbox, or fullscreen timer is open, block global note shortcuts
+    if s.lightbox_image.is_some() || s.settings_ui.open || s.void_modal.open || s.timer_ui.fullscreen {
         return false;
     }
     if s.confirm_delete_id.is_some() {
@@ -1693,6 +1984,13 @@ pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool 
 
     if ev.mods.alt {
         return false;
+    }
+
+    // Cmd/Ctrl+Shift+I insert image from file
+    if ev.is_command('i') && ev.mods.shift {
+        s.export_menu_open = false;
+        s.pick_images_to_insert(tx);
+        return true;
     }
 
     // Cmd/Ctrl+N create new ephemeral note
@@ -1828,6 +2126,8 @@ pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool 
 /// Root Rune view function.
 pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
     let system_dark = cx.system_dark();
+    let (win_w, win_h) = cx.window_size();
+    let scale = cx.env().scale;
     let chrome_insets = cx.chrome_insets();
     let titlebar_leading = chrome_insets.leading.max(cx.titlebar_inset());
     let active_theme = s.active_theme(system_dark);
@@ -1851,6 +2151,11 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
     let active_find = s.find_bar.active_match();
 
     // Main editor canvas (single or split screen)
+    let split_pane_w = if s.settings.split_screen && s.settings.split_horizontally {
+        ((win_w - 1.0) * 0.5).max(180.0)
+    } else {
+        win_w.max(240.0)
+    };
     let workspace = if s.settings.split_screen {
         let eph_theme = s.themes.resolve_for_space(&s.settings, false, system_dark);
         let slot_theme = s.themes.resolve_for_space(&s.settings, true, system_dark);
@@ -1867,6 +2172,10 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
             eph_theme,
             &s.currency_rates,
             &s.extensions,
+            &s.data_dir,
+            &s.images,
+            split_pane_w,
+            scale,
             if !s.active_pane_is_secondary {
                 &s.find_bar.matches
             } else {
@@ -1890,6 +2199,10 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
             slot_theme,
             &s.currency_rates,
             &s.extensions,
+            &s.data_dir,
+            &s.images,
+            split_pane_w,
+            scale,
             if s.active_pane_is_secondary {
                 &s.find_bar.matches
             } else {
@@ -1962,6 +2275,10 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
                 &active_theme,
                 &s.currency_rates,
                 &s.extensions,
+                &s.data_dir,
+                &s.images,
+                win_w.max(240.0),
+                scale,
                 &s.find_bar.matches,
                 active_find.as_ref(),
                 &s.primary_pane,
@@ -2097,6 +2414,18 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
         &s.update_state,
     ) {
         main_stack = main_stack.child(sm);
+    }
+
+    // Image lightbox modal
+    if let Some(lb) = &s.lightbox_image {
+        main_stack = main_stack.child(view_image_lightbox(
+            lb,
+            &s.images,
+            &active_theme,
+            win_w,
+            win_h,
+            scale,
+        ));
     }
 
     // Toast notification pill
@@ -2352,9 +2681,68 @@ fn view_bottom_chrome(s: &RustNotesApp, theme: &ThemePalette) -> El {
             )
     };
 
+    let img_icon_color = fg;
+    let img_icon = canvas_with(move |[w, h], _scale| {
+        let left = 2.0;
+        let top = 2.5;
+        let right = w - 2.0;
+        let bot = h - 2.5;
+        Shape::new()
+            .line([left, top], [right, top], 1.2, LineCap::Round, img_icon_color)
+            .line([right, top], [right, bot], 1.2, LineCap::Round, img_icon_color)
+            .line([right, bot], [left, bot], 1.2, LineCap::Round, img_icon_color)
+            .line([left, bot], [left, top], 1.2, LineCap::Round, img_icon_color)
+            .line(
+                [left + 1.2, bot - 1.2],
+                [left + 4.2, bot - 4.4],
+                1.15,
+                LineCap::Round,
+                img_icon_color.alpha(0.9),
+            )
+            .line(
+                [left + 4.2, bot - 4.4],
+                [left + 6.4, bot - 2.4],
+                1.15,
+                LineCap::Round,
+                img_icon_color.alpha(0.9),
+            )
+            .line(
+                [left + 6.4, bot - 2.4],
+                [right - 2.2, bot - 5.2],
+                1.15,
+                LineCap::Round,
+                img_icon_color.alpha(0.9),
+            )
+            .line(
+                [right - 2.2, bot - 5.2],
+                [right - 1.0, bot - 1.2],
+                1.15,
+                LineCap::Round,
+                img_icon_color.alpha(0.9),
+            )
+    })
+    .size(14.0, 14.0);
+
     let mut right = row()
         .gap(6.0)
         .items_center()
+        .child(
+            el()
+                .key("bot-btn-image")
+                .role("button")
+                .label("Insert Image (Cmd+Shift+I)")
+                .size(26.0, 26.0)
+                .radius(13.0)
+                .center()
+                .fill(pill_bg)
+                .border(1.0, border)
+                .hover(accent.alpha(0.18))
+                .cursor(Cursor::Pointer)
+                .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+                    s.pick_images_to_insert(tx);
+                })
+                .child(img_icon),
+        )
         .child(
             circle_btn("bot-btn-prev", "<", "Previous / Newer Note (Cmd+[)", false).on_press(
                 |s: &mut RustNotesApp, tx: &mut Tx| {
@@ -2526,6 +2914,14 @@ fn view_export_popup(s: &RustNotesApp, theme: &ThemePalette, hairline: Color) ->
         .child(item("exp-m-ocr", "OCR Image from Clipboard").on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
             s.export_menu_open = false;
             s.run_ocr_from_clipboard(tx.t());
+        }))
+        .child(item("exp-m-img-file", "Insert Image…").on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+            s.export_menu_open = false;
+            s.pick_images_to_insert(tx);
+        }))
+        .child(item("exp-m-img-clip", "Paste Image from Clipboard").on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+            s.export_menu_open = false;
+            s.paste_image_from_clipboard(tx.t());
         }));
 
     if s.deletable_current_note_id().is_some() {
@@ -2643,6 +3039,159 @@ fn view_delete_confirm_modal(theme: &ThemePalette) -> El {
         .child(panel)
 }
 
+fn view_image_lightbox(
+    lb: &LightboxImage,
+    images: &AppImageCache,
+    theme: &ThemePalette,
+    win_w: f32,
+    win_h: f32,
+    scale: f32,
+) -> El {
+    let panel_bg = if theme.is_dark_theme {
+        Color::srgb_u8(32, 35, 37)
+    } else {
+        hex_to_color(&theme.background)
+    };
+    let well_bg = if theme.is_dark_theme {
+        Color::srgb_u8(20, 22, 24)
+    } else {
+        hex_to_color(&theme.background_fade)
+    };
+    let border = if theme.is_dark_theme {
+        Color::srgba_u8(255, 255, 255, 28)
+    } else {
+        hex_to_color(&theme.type_hyper_light)
+    };
+    let fg = hex_to_color(&theme.type_main);
+    let subtle = hex_to_color(&theme.type_subtle);
+    let accent = hex_to_color(&theme.accent2_main);
+    let danger = Color::srgb_u8(215, 68, 76);
+
+    let full_img = images.load_full(&lb.path, scale);
+    let panel_w = (win_w - 56.0).clamp(280.0, 960.0);
+    let panel_h = (win_h - 64.0).clamp(220.0, 720.0);
+    let img_area_h = (panel_h - 52.0).max(140.0);
+
+    let dim_suffix = full_img
+        .intrinsic_size()
+        .map(|[w, h]| format!(" · {}×{}", w.round() as u32, h.round() as u32))
+        .unwrap_or_default();
+
+    let img_for_copy = full_img.clone();
+    let path_for_open = lb.path.clone();
+    let path_for_ocr = lb.path.clone();
+    let is_sec = lb.is_secondary;
+    let ocr_after = lb.markdown_range.end;
+    let remove_range = lb.markdown_range.clone();
+
+    let tool_btn = |key: &str, label: &str, tint: Color, hover_bg: Color| {
+        el()
+            .key(key)
+            .role("button")
+            .label(label)
+            .px(9.0)
+            .py(4.0)
+            .radius(6.0)
+            .hover(hover_bg)
+            .cursor(Cursor::Pointer)
+            .child(text(label).font(ui_text_style(11.5, true)).color(tint))
+    };
+
+    let header = row()
+        .key("lightbox-header")
+        .w_full()
+        .h(40.0)
+        .px(12.0)
+        .gap(8.0)
+        .items_center()
+        .justify_between()
+        .child(
+            text(format!("{}{dim_suffix}", lb.alt))
+                .font(ui_text_style(12.0, true))
+                .color(fg)
+                .truncate()
+                .shrink(),
+        )
+        .child(
+            row()
+                .key("lightbox-actions")
+                .gap(4.0)
+                .items_center()
+                .child(
+                    tool_btn("lightbox-copy", "Copy", fg, accent.alpha(0.16)).on_press(
+                        move |s: &mut RustNotesApp, tx: &mut Tx| {
+                            tx.copy_image(&img_for_copy);
+                            s.show_toast("Copied image", tx.t());
+                        },
+                    ),
+                )
+                .child(
+                    tool_btn("lightbox-ocr", "OCR", fg, accent.alpha(0.16)).on_press(
+                        move |s: &mut RustNotesApp, tx: &mut Tx| {
+                            s.ocr_image_at_path(&path_for_ocr, is_sec, ocr_after, tx.t());
+                            s.close_image_lightbox(tx);
+                        },
+                    ),
+                )
+                .child(
+                    tool_btn("lightbox-open", "Open", fg, accent.alpha(0.16)).on_press(
+                        move |s: &mut RustNotesApp, tx: &mut Tx| {
+                            let _ = tx.open_path(&path_for_open);
+                            s.show_toast("Opened image", tx.t());
+                        },
+                    ),
+                )
+                .child(
+                    tool_btn("lightbox-remove", "Remove", danger, danger.alpha(0.18)).on_press(
+                        move |s: &mut RustNotesApp, tx: &mut Tx| {
+                            s.remove_image_in_pane(is_sec, remove_range.clone(), tx.t());
+                            s.focus_active_editor(tx);
+                        },
+                    ),
+                )
+                .child(
+                    tool_btn("lightbox-close", "Close", subtle, accent.alpha(0.12)).on_press(
+                        |s: &mut RustNotesApp, tx: &mut Tx| {
+                            s.close_image_lightbox(tx);
+                        },
+                    ),
+                ),
+        );
+
+    let panel = col()
+        .key("image-lightbox-panel")
+        .w(panel_w)
+        .h(panel_h)
+        .radius(12.0)
+        .fill(panel_bg)
+        .border(1.0, border)
+        .shadow(10.0, 28.0, Color::srgba_u8(0, 0, 0, 150))
+        .clip_rounded(12.0)
+        .no_window_drag()
+        .on_press(|_: &mut RustNotesApp| {})
+        .child(header)
+        .child(el().w_full().h(1.0).fill(border))
+        .child(
+            el()
+                .key("image-lightbox-canvas")
+                .w_full()
+                .h(img_area_h)
+                .padding(10.0)
+                .fill(well_bg)
+                .pixels_fit(full_img.pixels(), SurfaceFit::Fit),
+        );
+
+    el()
+        .key("image-lightbox-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .fill(Color::srgba_u8(0, 0, 0, 165))
+        .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+            s.close_image_lightbox(tx);
+        })
+        .child(panel)
+}
+
 /// Apply named Rune headless snapshot scenes (`--scene bullets`, `--scene math`, etc.).
 pub fn scene_bullets(s: &mut RustNotesApp) {
     s.settings.color_mode = ColorMode::Dark;
@@ -2663,6 +3212,14 @@ pub fn scene_math(s: &mut RustNotesApp) {
 
 /// Native application menu items (installed in the macOS "RustNotes" app menu).
 pub fn native_menu_items() -> Vec<MenuItem<RustNotesApp>> {
+    let mut insert_image = MenuItem::new("Insert Image…", |s: &mut RustNotesApp, tx: &mut Tx| {
+        s.pick_images_to_insert(tx);
+    })
+    .id("insert-image");
+    if let Ok(shortcut) = "mod+shift+i".parse::<Shortcut>() {
+        insert_image = insert_image.key_equivalent(shortcut);
+    }
+
     let check_updates = MenuItem::new("Check for Updates…", |s: &mut RustNotesApp, _tx: &mut Tx| {
         s.open_settings_tab(SettingsTab::General);
         s.start_update_check(true);
@@ -2676,7 +3233,56 @@ pub fn native_menu_items() -> Vec<MenuItem<RustNotesApp>> {
     if let Ok(shortcut) = "mod+comma".parse::<Shortcut>() {
         settings = settings.key_equivalent(shortcut);
     }
-    vec![MenuItem::separator(), check_updates, settings]
+    vec![MenuItem::separator(), insert_image, check_updates, settings]
+}
+
+pub fn scene_image(s: &mut RustNotesApp) {
+    s.settings.color_mode = ColorMode::Dark;
+    s.settings.dark_theme = "Shadow Moss".into();
+    // Create a crisp synthetic screenshot fixture image inside data_dir/images/
+    let w = 360u32;
+    let h = 200u32;
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 4) as usize;
+            let is_header = y < 28;
+            let is_card = x > 24 && x < w - 24 && y > 44 && y < h - 24;
+            let is_bar = x > 42 && x < 240 && y > 68 && y < 86;
+            let is_bar2 = x > 42 && x < 190 && y > 98 && y < 112;
+            let is_accent = x > 42 && x < 124 && y > 130 && y < 156;
+            let (r, g, b) = if is_header {
+                (44, 52, 56)
+            } else if is_accent {
+                (92, 168, 132)
+            } else if is_bar {
+                (212, 222, 226)
+            } else if is_bar2 {
+                (148, 162, 168)
+            } else if is_card {
+                (54, 62, 66)
+            } else {
+                (34, 40, 44)
+            };
+            rgba[idx] = r;
+            rgba[idx + 1] = g;
+            rgba[idx + 2] = b;
+            rgba[idx + 3] = 255;
+        }
+    }
+    let png = encode_rgba_to_png(w, h, &rgba);
+    if let Ok(rel) = save_image_bytes(&s.data_dir, &png, "png") {
+        let sample = format!(
+            "# UI Review Screenshot\nCaptured the updated dashboard layout:\n![Dashboard screenshot]({rel})\nLooks crisp — let's ship this after QA."
+        );
+        let id = s.ephemeral[0].id.clone();
+        s.persist_note_by_id(&id, &sample);
+        s.sync_panes_to_notes();
+        if let Some(resolved) = crate::storage::resolve_image_path(&s.data_dir, &rel) {
+            let decoded = s.images.get_or_load(&resolved, 2.0);
+            let _ = decoded.wait();
+        }
+    }
 }
 
 pub fn scene_settings(s: &mut RustNotesApp) {
@@ -3470,9 +4076,20 @@ mod tests {
     #[test]
     fn native_app_menu_includes_settings_item_and_opens_settings() {
         let items = native_menu_items();
-        assert_eq!(items.len(), 3);
+        assert_eq!(items.len(), 4);
         assert!(items[0].is_separator());
         assert_eq!(items[0].location(), &rune::MenuLocation::App);
+
+        let insert_img_item = items
+            .iter()
+            .find(|i| i.item_id() == "insert-image")
+            .expect("Insert Image menu item missing");
+        assert_eq!(insert_img_item.location(), &rune::MenuLocation::App);
+        assert_eq!(insert_img_item.title(), "Insert Image…");
+        assert_eq!(
+            insert_img_item.key_equivalent_shortcut(),
+            Some(&"mod+shift+i".parse::<Shortcut>().unwrap())
+        );
 
         let check_item = items
             .iter()
@@ -3912,6 +4529,7 @@ mod tests {
         rt.frame(0.1);
 
         let keys = [
+            "bot-btn-image",
             "bot-btn-prev",
             "bot-btn-next",
             "bot-btn-split",
@@ -3937,5 +4555,122 @@ mod tests {
         assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
         assert!(rt.live_only_warnings().is_empty());
         assert!(rt.portal_warnings().is_empty());
+    }
+
+    #[test]
+    fn paste_screenshot_renders_inline_widget_opens_lightbox_and_removes_cleanly() {
+        let mut rt = test_runtime(test_app());
+        rt.enable_key_warnings();
+        rt.frame(0.1);
+
+        // Focus primary editor and type an intro line
+        let id = rt.state.ephemeral[0].id.clone();
+        rt.state.persist_note_by_id(&id, "Bug repro:");
+        rt.state.sync_panes_to_notes();
+        rt.click(PRIMARY_EDITOR_KEY);
+        rt.frame(0.2);
+
+        // Simulate Cmd/Ctrl+V with a PNG screenshot on the clipboard
+        let png = encode_rgba_to_png(64, 32, &vec![120u8; 64 * 32 * 4]);
+        let clip_img = rune::ClipboardImage::from_png(png).expect("valid PNG");
+        rt.paste_content(rune::ClipboardContent::new("").with_image(clip_img));
+        rt.frame(0.3);
+
+        let content = rt.state.ephemeral[0].content.clone();
+        assert!(
+            content.starts_with("Bug repro:\n![screenshot](images/img-"),
+            "unexpected content after screenshot paste: {content:?}"
+        );
+
+        // Wait for background image decode to complete, then render a frame
+        let doc = crate::engine::markdown::parse_document(&content, false, false);
+        assert_eq!(doc.images.len(), 1);
+        let resolved =
+            crate::storage::resolve_image_path(&rt.state.data_dir, &doc.images[0].url).unwrap();
+        assert!(resolved.exists());
+        let decoded = rt.state.images.get_or_load(&resolved, 1.0);
+        assert_eq!(decoded.wait().unwrap(), [64, 32]);
+        rt.frame(0.4);
+
+        // Inline line_widget card and surface must be mounted with positive height
+        let card = element_info(&rt, "img-card-primary-0");
+        assert!(card.rect[2] >= 200.0 && card.rect[3] >= 48.0);
+        let surface = element_info(&rt, "img-surface-primary-0");
+        assert!(surface.rect[3] >= 48.0);
+
+        // Clicking the image opens the lightbox
+        rt.click("img-surface-primary-0");
+        rt.frame(0.5);
+        assert!(rt.state.lightbox_image.is_some());
+        assert!(rt.find("image-lightbox-panel").is_some());
+
+        // Pressing Escape dismisses the lightbox
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(0.6);
+        assert!(rt.state.lightbox_image.is_none());
+        assert!(rt.find("image-lightbox-panel").is_none());
+
+        // Clicking the inline Remove button removes the image markdown from the note
+        rt.click("img-del-primary-0");
+        rt.frame(0.7);
+        assert!(
+            !rt.state.ephemeral[0].content.contains("![screenshot]"),
+            "expected image markdown removed: {:?}",
+            rt.state.ephemeral[0].content
+        );
+        assert!(rt.find("img-card-primary-0").is_none());
+
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+        let _ = std::fs::remove_dir_all(&rt.state.data_dir);
+    }
+
+    #[test]
+    fn drop_image_file_imports_into_data_dir_and_bundles_in_zip_export() {
+        let mut app = test_app();
+        let src_dir = std::env::temp_dir().join(format!("rustnotes-drop-src-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let src_img = src_dir.join("Architecture Diagram.png");
+        let png = encode_rgba_to_png(32, 24, &vec![200u8; 32 * 24 * 4]);
+        std::fs::write(&src_img, &png).unwrap();
+
+        app.handle_dropped_files(&[src_img.clone()], 1.0);
+        let content = app.ephemeral[0].content.clone();
+        assert!(
+            content.contains("![Architecture Diagram](images/img-"),
+            "expected dropped image markdown, got: {content:?}"
+        );
+
+        let doc = crate::engine::markdown::parse_document(&content, false, false);
+        assert_eq!(doc.images.len(), 1);
+        let rel = &doc.images[0].url;
+        let saved_path = crate::storage::resolve_image_path(&app.data_dir, rel).unwrap();
+        assert!(saved_path.exists());
+
+        // ZIP export includes the referenced image under `images/...`
+        let zip_path = app.data_dir.join("exports").join("bundle.zip");
+        let count = export_all_to_zip_with_images(
+            &app.ephemeral,
+            &zip_path,
+            Some(&app.data_dir),
+            &app.settings,
+        )
+        .unwrap();
+        assert_eq!(count, 1);
+
+        let file = std::fs::File::open(&zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut found_img = false;
+        for i in 0..archive.len() {
+            let entry = archive.by_index(i).unwrap();
+            if entry.name().ok().as_deref() == Some(rel.as_str()) {
+                found_img = true;
+            }
+        }
+        assert!(found_img, "expected {rel} bundled inside ZIP archive");
+
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&app.data_dir);
     }
 }
