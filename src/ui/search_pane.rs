@@ -71,6 +71,26 @@ fn format_relative_time(ts: DateTime<Utc>, now: DateTime<Utc>) -> String {
     }
 }
 
+fn format_preview_line(line: &str) -> String {
+    if let Some(rest) = line.strip_prefix("![") {
+        if let Some(close_bracket) = rest.find("](") {
+            if rest[close_bracket + 2..].ends_with(')') {
+                let alt = rest[..close_bracket].trim();
+                return if alt.is_empty() {
+                    "[Image]".to_owned()
+                } else {
+                    format!("[Image: {alt}]")
+                };
+            }
+        }
+    }
+    if let Some(rest) = line.strip_prefix("- ") {
+        format!("• {rest}")
+    } else {
+        line.to_owned()
+    }
+}
+
 fn note_title_and_preview(note: &Note) -> (String, String) {
     let mut lines = note.content.lines().map(str::trim).filter(|l| !l.is_empty());
     let first = lines.next().unwrap_or("");
@@ -80,17 +100,11 @@ fn note_title_and_preview(note: &Note) -> (String, String) {
             NoteSpace::Slotted(slot) => slot.default_title().to_owned(),
         }
     } else {
-        first.chars().take(54).collect()
+        format_preview_line(first).chars().take(54).collect()
     };
     let preview: String = lines
         .take(2)
-        .map(|l| {
-            if let Some(rest) = l.strip_prefix("- ") {
-                format!("• {rest}")
-            } else {
-                l.to_owned()
-            }
-        })
+        .map(format_preview_line)
         .collect::<Vec<_>>()
         .join(" · ")
         .chars()

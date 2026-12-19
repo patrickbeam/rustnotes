@@ -2,12 +2,13 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 use rune::{
     col, el, row, text, text_input, Block, ClipboardContent, CodeBlockStyle, Color, Cursor,
     DisplayMap, El, FieldMenuContext, InputPress, Key, KeyEvent, LineFill, Link, LinkPaint,
-    PopupEntry, PopupItem, PopupMenu, RichStyle, ScrollSpec, Span, TextEdit, TextHighlight, Tx,
-    MAX_LIST_LEVEL,
+    PopupEntry, PopupItem, PopupMenu, RichStyle, ScrollSpec, Span, SurfaceFit, TextEdit,
+    TextHighlight, Tx, MAX_LIST_LEVEL,
 };
 
 use crate::domain::{KeywordKind, NoteId, PaperType, Settings};
@@ -26,7 +27,8 @@ use crate::engine::keyword::{apply_slash_keyword, parse_header, slash_command_it
 use crate::engine::links::{detect_links_from_doc, link_at_offset, DetectedLink};
 use crate::engine::markdown::{
     cycle_heading_lines, insert_markdown_link, move_lines, parse_document, parse_inline_slice,
-    toggle_comment_lines, toggle_wrap_markdown, ConcealGroup, LineKind, ParsedDocument, StyledSpan,
+    toggle_comment_lines, toggle_wrap_markdown, ConcealGroup, LineKind, MarkdownImage,
+    ParsedDocument, StyledSpan,
 };
 use crate::engine::math::{
     autocomplete_variables, evaluate_math_note_with_start, MathContext, MathEvaluation,
@@ -34,7 +36,8 @@ use crate::engine::math::{
 };
 use crate::engine::timer::{parse_timer_command, TimerCommand};
 use crate::extensions::{parse_extension_trigger, CommandType, ExtensionRegistry};
-use crate::ui::app::RustNotesApp;
+use crate::storage::{is_supported_image_file, resolve_image_path};
+use crate::ui::app::{AppImageCache, LightboxImage, RustNotesApp};
 use crate::ui::fonts::{note_text_style, ui_text_style};
 use crate::ui::paper::{paper_canvas, paper_line_height};
 use crate::ui::theme::{hex_to_color, hex_to_color_alpha, ThemePalette};
@@ -881,6 +884,43 @@ pub fn build_note_decorations(
         }
     }
 
+    // Markdown image caption preview (cursor-aware: compact label away from caret, raw syntax under caret)
+    for img in &doc.images {
+        if img.full_range.start >= img.full_range.end || img.full_range.end > text.len() {
+            continue;
+        }
+        let overlaps_replacement = deco
+            .replacements
+            .iter()
+            .any(|(r, _)| r.start < img.full_range.end && img.full_range.start < r.end);
+        let overlaps_conceal = deco
+            .concealed
+            .iter()
+            .any(|r| r.start < img.full_range.end && img.full_range.start < r.end);
+        if overlaps_replacement || overlaps_conceal {
+            continue;
+        }
+        if !caret_intersects(caret_selection, &img.full_range) {
+            let label = img.alt.trim();
+            let caption = if label.is_empty() {
+                "▸ image".to_owned()
+            } else {
+                format!("▸ {label}")
+            };
+            deco.replacements.push((img.full_range.clone(), caption));
+            deco.spans.push(
+                Span::new(img.full_range.start, img.full_range.end)
+                    .size((base_px * 0.85).max(11.0))
+                    .italic()
+                    .color(fg_light),
+            );
+        } else {
+            deco.spans.push(
+                Span::new(img.full_range.start, img.full_range.end).color(fg_subtle),
+            );
+        }
+    }
+
     // Link styling & bare URL shortening (cursor-aware, never overlapping conceal or math)
     for link in links {
         if link.range.start >= link.range.end || link.range.end > text.len() {
@@ -1073,8 +1113,8 @@ fn prepend_link_menu_items(menu: PopupMenu) -> PopupMenu {
     out
 }
 
-/// Build the full Rune note pane element (stationery paper, rich `text_input`, inline summary,
-/// non-equals math results, and interactive popovers).
+/// Build the full Rune note pane element (stationery paper, rich `text_input`, inline image
+/// widgets, inline summary, non-equals math results, and interactive popovers).
 #[allow(clippy::too_many_arguments)]
 pub fn view_note_pane(
     is_secondary: bool,
@@ -1085,6 +1125,10 @@ pub fn view_note_pane(
     theme: &ThemePalette,
     currency_rates: &BTreeMap<String, f64>,
     extensions: &ExtensionRegistry,
+    data_dir: &Path,
+    images: &AppImageCache,
+    pane_width: f32,
+    scale: f32,
     find_matches: &[Range<usize>],
     active_find_match: Option<&Range<usize>>,
     state: &NotePaneState,
@@ -1350,6 +1394,26 @@ pub fn view_note_pane(
         }
     }
 
+    // Inline Markdown image previews attached directly below their Markdown lines
+    if !doc.images.is_empty() {
+        let content_w = (pane_width - 68.0).max(180.0);
+        for (idx, img) in doc.images.iter().enumerate() {
+            if let Some((widget_h, widget_el)) = build_inline_image_widget(
+                is_secondary,
+                state.pane_id,
+                idx,
+                img,
+                data_dir,
+                images,
+                content_w,
+                scale,
+                theme,
+            ) {
+                editor = editor.line_widget(img.full_range.start, widget_h, widget_el);
+            }
+        }
+    }
+
     let mut content_col = col()
         .key(format!("pane-content-{}-{note_id_key}", state.pane_id))
         .w_full()
@@ -1501,6 +1565,314 @@ pub fn view_note_pane(
     }
 
     root
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_inline_image_widget(
+    is_secondary: bool,
+    pane_id: &'static str,
+    idx: usize,
+    img: &MarkdownImage,
+    data_dir: &Path,
+    images: &AppImageCache,
+    content_w: f32,
+    scale: f32,
+    theme: &ThemePalette,
+) -> Option<(f32, El)> {
+    let path = resolve_image_path(data_dir, &img.url)?;
+    let alt_label = if img.alt.trim().is_empty() {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("image")
+            .to_owned()
+    } else {
+        img.alt.trim().to_owned()
+    };
+
+    let card_bg = if theme.is_dark_theme {
+        Color::srgba_u8(28, 31, 33, 225)
+    } else {
+        hex_to_color(&theme.background_fade)
+    };
+    let well_bg = if theme.is_dark_theme {
+        Color::srgba_u8(18, 20, 22, 235)
+    } else {
+        Color::srgba_u8(0, 0, 0, 12)
+    };
+    let card_border = if theme.is_dark_theme {
+        Color::srgba_u8(255, 255, 255, 28)
+    } else {
+        hex_to_color(&theme.type_hyper_light)
+    };
+    let fg = hex_to_color(&theme.type_main);
+    let subtle = hex_to_color(&theme.type_subtle);
+    let accent = hex_to_color(&theme.accent2_main);
+    let danger = Color::srgb_u8(215, 68, 76);
+
+    let max_img_w = content_w.min(540.0);
+    let max_img_h = 320.0_f32;
+    let outer_pad_v = 14.0_f32;
+    let footer_h = 26.0_f32;
+    let md_range = img.full_range.clone();
+
+    if !path.exists() {
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&img.url)
+            .to_owned();
+        let remove_range = md_range.clone();
+        let bar = row()
+            .key(format!("img-missing-card-{pane_id}-{idx}"))
+            .w(max_img_w.min(360.0))
+            .h(40.0)
+            .px(10.0)
+            .gap(8.0)
+            .items_center()
+            .justify_between()
+            .radius(8.0)
+            .fill(card_bg)
+            .border(1.0, card_border)
+            .child(
+                text(format!("Missing image: {filename}"))
+                    .font(ui_text_style(11.5, false))
+                    .color(subtle)
+                    .truncate(),
+            )
+            .child(
+                el()
+                    .key(format!("img-missing-del-{pane_id}-{idx}"))
+                    .role("button")
+                    .label("Remove missing image")
+                    .px(8.0)
+                    .py(3.0)
+                    .radius(5.0)
+                    .hover(danger.alpha(0.18))
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                        s.remove_image_in_pane(is_secondary, remove_range.clone(), tx.t());
+                    })
+                    .child(text("Remove").font(ui_text_style(11.0, true)).color(danger)),
+            );
+
+        let wrap = el()
+            .key(format!("img-widget-{pane_id}-{idx}"))
+            .w_full()
+            .pt(6.0)
+            .pb(8.0)
+            .child(bar);
+        return Some((40.0 + outer_pad_v, wrap));
+    }
+
+    let decoded = images.get_or_load(&path, scale);
+
+    if let Some(err) = decoded.error() {
+        let err_msg = format!("Couldn't display image: {err}");
+        let remove_range = md_range.clone();
+        let bar = row()
+            .key(format!("img-err-card-{pane_id}-{idx}"))
+            .w(max_img_w.min(380.0))
+            .h(40.0)
+            .px(10.0)
+            .gap(8.0)
+            .items_center()
+            .justify_between()
+            .radius(8.0)
+            .fill(card_bg)
+            .border(1.0, card_border)
+            .child(
+                text(err_msg)
+                    .font(ui_text_style(11.5, false))
+                    .color(subtle)
+                    .truncate(),
+            )
+            .child(
+                el()
+                    .key(format!("img-err-del-{pane_id}-{idx}"))
+                    .role("button")
+                    .label("Remove broken image")
+                    .px(8.0)
+                    .py(3.0)
+                    .radius(5.0)
+                    .hover(danger.alpha(0.18))
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                        s.remove_image_in_pane(is_secondary, remove_range.clone(), tx.t());
+                    })
+                    .child(text("Remove").font(ui_text_style(11.0, true)).color(danger)),
+            );
+
+        let wrap = el()
+            .key(format!("img-widget-{pane_id}-{idx}"))
+            .w_full()
+            .pt(6.0)
+            .pb(8.0)
+            .child(bar);
+        return Some((40.0 + outer_pad_v, wrap));
+    }
+
+    let Some([iw, ih]) = decoded.intrinsic_size() else {
+        let placeholder = el()
+            .key(format!("img-loading-card-{pane_id}-{idx}"))
+            .w(max_img_w.min(280.0))
+            .h(92.0)
+            .center()
+            .radius(9.0)
+            .fill(card_bg)
+            .border(1.0, card_border)
+            .child(
+                text(format!("Loading {alt_label}…"))
+                    .font(ui_text_style(11.5, false))
+                    .color(subtle),
+            );
+        let wrap = el()
+            .key(format!("img-widget-{pane_id}-{idx}"))
+            .w_full()
+            .pt(6.0)
+            .pb(8.0)
+            .child(placeholder);
+        return Some((92.0 + outer_pad_v, wrap));
+    };
+
+    if iw <= 0.0 || ih <= 0.0 {
+        return None;
+    }
+
+    // Scale preserving aspect ratio without upscaling small screenshots/icons beyond native size
+    let mut disp_w = iw.min(max_img_w);
+    let mut disp_h = ih * (disp_w / iw);
+    if disp_h > max_img_h {
+        let ratio = max_img_h / disp_h;
+        disp_h = max_img_h;
+        disp_w *= ratio;
+    }
+    let img_box_h = disp_h.clamp(48.0, max_img_h).round();
+    let card_w = disp_w.max(210.0).min(max_img_w).round();
+    let widget_h = img_box_h + footer_h + outer_pad_v + 2.0;
+
+    let path_for_lightbox = path.clone();
+    let alt_for_lightbox = alt_label.clone();
+    let range_for_lightbox = md_range.clone();
+
+    let img_for_copy = decoded.clone();
+    let path_for_ocr = path.clone();
+    let ocr_after_byte = md_range.end;
+    let range_for_remove = md_range.clone();
+
+    let action_btn = |key: String, label: &str, a11y: &str, tint: Color, hover_bg: Color| {
+        el()
+            .key(key)
+            .role("button")
+            .label(a11y.to_owned())
+            .px(6.0)
+            .py(2.0)
+            .radius(4.0)
+            .hover(hover_bg)
+            .cursor(Cursor::Pointer)
+            .child(text(label.to_owned()).font(ui_text_style(10.5, true)).color(tint))
+    };
+
+    let footer = row()
+        .key(format!("img-footer-{pane_id}-{idx}"))
+        .w_full()
+        .h(footer_h)
+        .px(8.0)
+        .gap(6.0)
+        .items_center()
+        .justify_between()
+        .fill(card_bg)
+        .child(
+            text(format!(
+                "{alt_label} · {}×{}",
+                iw.round() as u32,
+                ih.round() as u32
+            ))
+            .font(ui_text_style(10.5, false))
+            .color(subtle)
+            .truncate()
+            .shrink(),
+        )
+        .child(
+            row()
+                .key(format!("img-actions-{pane_id}-{idx}"))
+                .gap(2.0)
+                .items_center()
+                .child(
+                    action_btn(
+                        format!("img-copy-{pane_id}-{idx}"),
+                        "Copy",
+                        "Copy image to clipboard",
+                        fg,
+                        accent.alpha(0.16),
+                    )
+                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                        tx.copy_image(&img_for_copy);
+                        s.show_toast("Copied image", tx.t());
+                    }),
+                )
+                .child(
+                    action_btn(
+                        format!("img-ocr-{pane_id}-{idx}"),
+                        "OCR",
+                        "Extract text from image with OCR",
+                        fg,
+                        accent.alpha(0.16),
+                    )
+                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                        s.ocr_image_at_path(&path_for_ocr, is_secondary, ocr_after_byte, tx.t());
+                    }),
+                )
+                .child(
+                    action_btn(
+                        format!("img-del-{pane_id}-{idx}"),
+                        "×",
+                        "Remove image from note",
+                        danger,
+                        danger.alpha(0.18),
+                    )
+                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                        s.remove_image_in_pane(is_secondary, range_for_remove.clone(), tx.t());
+                    }),
+                ),
+        );
+
+    let card = col()
+        .key(format!("img-card-{pane_id}-{idx}"))
+        .w(card_w)
+        .radius(9.0)
+        .fill(card_bg)
+        .border(1.0, card_border)
+        .clip_rounded(9.0)
+        .child(
+            el()
+                .key(format!("img-surface-{pane_id}-{idx}"))
+                .role("button")
+                .label(format!("Inspect image {alt_label}"))
+                .w_full()
+                .h(img_box_h)
+                .fill(well_bg)
+                .pixels_fit(decoded.pixels(), SurfaceFit::Fit)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut RustNotesApp| {
+                    s.open_image_lightbox(LightboxImage {
+                        path: path_for_lightbox.clone(),
+                        alt: alt_for_lightbox.clone(),
+                        is_secondary,
+                        markdown_range: range_for_lightbox.clone(),
+                    });
+                }),
+        )
+        .child(el().w_full().h(1.0).fill(card_border))
+        .child(footer);
+
+    let wrap = el()
+        .key(format!("img-widget-{pane_id}-{idx}"))
+        .w_full()
+        .pt(6.0)
+        .pb(8.0)
+        .child(card);
+
+    Some((widget_h, wrap))
 }
 
 fn view_popovers(
@@ -1743,9 +2115,35 @@ fn handle_pane_paste(
     s: &mut RustNotesApp,
     is_secondary: bool,
     clip: &ClipboardContent,
-    _tx: &mut Tx,
+    tx: &mut Tx,
 ) -> bool {
     let raw = clip.text();
+    if raw.trim().is_empty() {
+        if let Some(img) = clip.image() {
+            if s.insert_image_bytes_in_pane(is_secondary, img.png(), "png", "screenshot", tx.t()) {
+                return true;
+            }
+        }
+        let image_files: Vec<PathBuf> = clip
+            .files()
+            .iter()
+            .filter(|p| is_supported_image_file(p))
+            .cloned()
+            .collect();
+        if !image_files.is_empty()
+            && s.insert_image_files_in_pane(is_secondary, &image_files, tx.t()) > 0
+        {
+            return true;
+        }
+    } else if !clip.files().is_empty()
+        && clip.files().iter().all(|p| is_supported_image_file(p))
+    {
+        let image_files: Vec<PathBuf> = clip.files().to_vec();
+        if s.insert_image_files_in_pane(is_secondary, &image_files, tx.t()) > 0 {
+            return true;
+        }
+    }
+
     let content = s.pane_note_content(is_secondary).to_owned();
     let header = parse_header(&content, &s.settings);
     let is_code_note = header.kind == Some(KeywordKind::Code);

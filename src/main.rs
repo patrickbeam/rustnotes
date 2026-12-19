@@ -13,8 +13,8 @@ use rustnotes::integrations::{
 };
 use rustnotes::storage::{create_backup, NoteStore};
 use rustnotes::ui::app::{
-    native_menu_items, on_key_capture, on_modifiers, poll, scene_bullets, scene_math, scene_search,
-    scene_settings, scene_void, view, AppLaunchConfig, IpcRequest, RustNotesApp,
+    native_menu_items, on_key_capture, on_modifiers, poll, scene_bullets, scene_image, scene_math,
+    scene_search, scene_settings, scene_void, view, AppLaunchConfig, IpcRequest, RustNotesApp,
 };
 use rustnotes::ui::fonts::{APP_FAMILIES, APP_FONTS};
 
@@ -449,6 +449,7 @@ fn main() {
         min_size: Some((420.0, 280.0)),
         scenes: &[
             ("bullets", scene_bullets),
+            ("image", scene_image),
             ("math", scene_math),
             ("search", scene_search),
             ("settings", scene_settings),
@@ -456,6 +457,7 @@ fn main() {
         ],
         fonts: APP_FONTS,
         families: APP_FAMILIES,
+        setup: Some(|s, waker| s.set_image_waker(waker)),
         poll: Some(poll),
         ..AppSpec::without_init("RustNotes", (win_w, win_h), view)
     };
