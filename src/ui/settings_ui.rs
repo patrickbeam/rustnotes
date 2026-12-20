@@ -5,14 +5,16 @@ use rune::{col, el, row, text, text_input, Color, Cursor, El, ScrollSpec, TextEd
 
 use crate::domain::{
     AutoDeletePeriod, BackupInterval, CheckedItemAction, ColorMode, ExportDestination, ListStyle,
-    NewNoteAfter, PaperOpacity, PaperType, Settings, TextSize, VoidAutoEmpty,
+    NewNoteAfter, PaperOpacity, PaperType, Settings, TextSize, VoidAutoEmpty, DEFAULT_FONT_FAMILY,
 };
 use crate::extensions::ExtensionRegistry;
 use crate::integrations::currency::DEFAULT_RATES_ENDPOINT;
 use crate::integrations::updater::{UpdateState, CURRENT_VERSION, DEFAULT_RELEASES_API_URL};
 use crate::storage::BackupInfo;
 use crate::ui::app::RustNotesApp;
-use crate::ui::fonts::ui_text_style;
+use crate::ui::fonts::{
+    font_display_name, note_text_style, ui_text_style, FontFilter, FontRegistry, FontSourceKind,
+};
 use crate::ui::theme::{hex_to_color, ThemePalette, ThemeRegistry};
 
 const MAC_BLUE: Color = Color {
@@ -73,6 +75,9 @@ pub struct SettingsUiState {
     pub theme_bg_edit: TextEdit,
     pub theme_fg_edit: TextEdit,
     pub theme_accent_edit: TextEdit,
+    pub font_search_edit: TextEdit,
+    pub font_filter: FontFilter,
+    pub show_all_fonts: bool,
     pub custom_rate_code: TextEdit,
     pub custom_rate_val: TextEdit,
     pub obsidian_vault_edit: TextEdit,
@@ -93,6 +98,9 @@ impl SettingsUiState {
             theme_bg_edit: TextEdit::new(&draft.background),
             theme_fg_edit: TextEdit::new(&draft.type_main),
             theme_accent_edit: TextEdit::new(&draft.accent1_main),
+            font_search_edit: TextEdit::default(),
+            font_filter: FontFilter::All,
+            show_all_fonts: false,
             theme_draft: draft,
             custom_rate_code: TextEdit::default(),
             custom_rate_val: TextEdit::default(),
@@ -144,9 +152,11 @@ impl SettingsColors {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn view_settings_modal(
     settings: &Settings,
     themes: &ThemeRegistry,
+    fonts: &FontRegistry,
     extensions: &ExtensionRegistry,
     data_dir: &Path,
     active_theme: &ThemePalette,
@@ -186,6 +196,9 @@ pub fn view_settings_modal(
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut RustNotesApp| {
                     s.settings_ui.tab = tab;
+                    if tab == SettingsTab::Appearance {
+                        s.fonts.ensure_system_fonts_loaded();
+                    }
                 })
                 .child(
                     text(tab.label())
@@ -226,7 +239,9 @@ pub fn view_settings_modal(
 
     let tab_body = match state.tab {
         SettingsTab::General => view_tab_general(settings, update_state, c),
-        SettingsTab::Appearance => view_tab_appearance(settings, themes, state, c),
+        SettingsTab::Appearance => {
+            view_tab_appearance(settings, themes, fonts, active_theme, state, c)
+        }
         SettingsTab::Editor => view_tab_editor(settings, c),
         SettingsTab::Notes => view_tab_notes(settings, data_dir, state, c),
         SettingsTab::Keywords => view_tab_keywords(settings, state, c),
@@ -729,9 +744,402 @@ fn view_tab_general(settings: &Settings, update_state: &UpdateState, c: Settings
         ))
 }
 
+const MAX_VISIBLE_FONTS: usize = 120;
+
+fn font_badge(label: &str, c: SettingsColors) -> El {
+    el()
+        .px(6.0)
+        .py(2.0)
+        .radius(4.0)
+        .fill(c.ctrl_bg)
+        .child(
+            text(label.to_owned())
+                .font(ui_text_style(10.0, false))
+                .color(c.subtle),
+        )
+}
+
+fn view_font_card(
+    settings: &Settings,
+    fonts: &FontRegistry,
+    active_theme: &ThemePalette,
+    state: &SettingsUiState,
+    c: SettingsColors,
+) -> El {
+    let active_display = font_display_name(&settings.font_family);
+    let active_meta = match fonts.find(&settings.font_family) {
+        Some(opt) => {
+            let src = match opt.source {
+                FontSourceKind::Bundled => "Built-in",
+                FontSourceKind::Custom => "Custom",
+                FontSourceKind::System => "System",
+            };
+            if opt.monospace {
+                format!("{active_display} · {src} · Monospace")
+            } else {
+                format!("{active_display} · {src}")
+            }
+        }
+        None => format!("{active_display} · Not installed (using {DEFAULT_FONT_FAMILY} fallback)"),
+    };
+
+    let mut header_actions = row().gap(6.0).items_center().child(action_btn(
+        "font-import",
+        "Import Font…",
+        false,
+        c,
+        |s, tx| {
+            s.pick_font_files_to_import(tx);
+        },
+    ));
+    if !settings.font_family.eq_ignore_ascii_case(DEFAULT_FONT_FAMILY) {
+        header_actions = header_actions.child(action_btn(
+            "font-reset",
+            "Reset",
+            false,
+            c,
+            |s, tx| {
+                s.reset_font_family(tx);
+            },
+        ));
+    }
+
+    let header_row = row()
+        .w_full()
+        .px(12.0)
+        .py(9.0)
+        .gap(10.0)
+        .items_center()
+        .justify_between()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text("Editor font")
+                        .font(ui_text_style(12.5, false))
+                        .color(c.fg),
+                )
+                .child(
+                    text(active_meta)
+                        .font(ui_text_style(11.0, false))
+                        .color(c.subtle)
+                        .truncate(),
+                ),
+        )
+        .child(header_actions);
+
+    let preview_bg = hex_to_color(&active_theme.background);
+    let preview_fg = hex_to_color(&active_theme.type_main);
+    let preview_subtle = hex_to_color(&active_theme.type_subtle_plus);
+    let preview_accent = hex_to_color(&active_theme.accent3_main);
+    let preview_size = settings.effective_font_px().clamp(12.0, 20.0);
+
+    let preview_row = col()
+        .w_full()
+        .px(12.0)
+        .py(9.0)
+        .child(
+            col()
+                .key("font-live-preview")
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .gap(4.0)
+                .radius(7.0)
+                .fill(preview_bg)
+                .border(1.0, c.card_border)
+                .child(
+                    text(format!("{active_display} — Quick Note Preview"))
+                        .font(note_text_style(preview_size, true, false))
+                        .color(preview_fg)
+                        .truncate(),
+                )
+                .child(
+                    text("The quick brown fox jumps over 123 lazy dogs (0O 1lI -> !=)")
+                        .font(note_text_style((preview_size - 1.5).max(11.0), false, false))
+                        .color(preview_fg)
+                        .wrap(),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .flex_wrap()
+                        .items_center()
+                        .child(
+                            text("Italic emphasis & markdown")
+                                .font(note_text_style(
+                                    (preview_size - 2.0).max(11.0),
+                                    false,
+                                    true,
+                                ))
+                                .color(preview_subtle),
+                        )
+                        .child(
+                            text("$42.50 + 18% = $50.15")
+                                .font(note_text_style(
+                                    (preview_size - 2.0).max(11.0),
+                                    true,
+                                    false,
+                                ))
+                                .color(preview_accent),
+                        ),
+                ),
+        );
+
+    let query = state.font_search_edit.text.as_str();
+    let filtered = fonts.filtered(query, state.font_filter);
+    let total_matches = filtered.len();
+    let visible_limit = if state.show_all_fonts {
+        total_matches
+    } else {
+        total_matches.min(MAX_VISIBLE_FONTS)
+    };
+
+    let mut search_box = row()
+        .grow(1.0)
+        .min_w(160.0)
+        .px(8.0)
+        .py(4.0)
+        .gap(6.0)
+        .items_center()
+        .radius(6.0)
+        .fill(c.ctrl_bg)
+        .child(
+            text_input(&state.font_search_edit, ui_text_style(12.0, false))
+                .key("font-search")
+                .label("Filter fonts")
+                .single_line()
+                .placeholder("Filter fonts…", c.subtle.alpha(0.65))
+                .color(c.fg)
+                .grow(1.0)
+                .on_edit(|s: &mut RustNotesApp| &mut s.settings_ui.font_search_edit)
+                .on_input_change(|s: &mut RustNotesApp, _| {
+                    s.settings_ui.show_all_fonts = false;
+                }),
+        );
+    if !query.is_empty() {
+        search_box = search_box.child(
+            el()
+                .key("font-search-clear")
+                .role("button")
+                .label("Clear font filter")
+                .px(4.0)
+                .py(1.0)
+                .radius(4.0)
+                .hover(c.card_border)
+                .cursor(Cursor::Pointer)
+                .on_press(|s: &mut RustNotesApp| {
+                    s.settings_ui.font_search_edit.replace_text("");
+                    s.settings_ui.show_all_fonts = false;
+                })
+                .child(text("×").font(ui_text_style(12.0, true)).color(c.subtle)),
+        );
+    }
+
+    let mut filter_options: Vec<(&str, FontFilter)> = vec![
+        ("All", FontFilter::All),
+        ("Mono", FontFilter::Monospace),
+        ("Proportional", FontFilter::Proportional),
+    ];
+    if fonts.has_custom_fonts() {
+        filter_options.push(("Custom", FontFilter::Custom));
+    }
+
+    let mut filter_chips = row().gap(4.0).items_center().flex_wrap();
+    for (idx, (label, kind)) in filter_options.into_iter().enumerate() {
+        let active = state.font_filter == kind;
+        filter_chips = filter_chips.child(
+            el()
+                .key(format!("font-filter-{idx}"))
+                .role("button")
+                .label(label)
+                .px(8.0)
+                .py(4.0)
+                .radius(6.0)
+                .fill(if active { MAC_BLUE } else { c.ctrl_bg })
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut RustNotesApp| {
+                    s.settings_ui.font_filter = kind;
+                    s.settings_ui.show_all_fonts = false;
+                })
+                .child(
+                    text(label)
+                        .font(ui_text_style(11.0, active))
+                        .color(if active { Color::WHITE } else { c.fg }),
+                ),
+        );
+    }
+
+    let controls_row = row()
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(8.0)
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .child(search_box)
+        .child(filter_chips);
+
+    let mut list_col = col().key("font-list-items").w_full().padding(6.0).gap(2.0);
+    if filtered.is_empty() {
+        list_col = list_col.child(
+            el()
+                .key("font-list-empty")
+                .w_full()
+                .py(28.0)
+                .center()
+                .child(
+                    text("No fonts match your filter.")
+                        .font(ui_text_style(11.5, false))
+                        .color(c.subtle),
+                ),
+        );
+    } else {
+        for opt in filtered.into_iter().take(visible_limit) {
+            let active = settings.font_family.eq_ignore_ascii_case(&opt.family);
+            let family_for_pick = opt.family.clone();
+            let mut badges = row().gap(4.0).items_center();
+            if opt.monospace {
+                badges = badges.child(font_badge("Mono", c));
+            }
+            match opt.source {
+                FontSourceKind::Bundled => badges = badges.child(font_badge("Built-in", c)),
+                FontSourceKind::Custom => badges = badges.child(font_badge("Custom", c)),
+                FontSourceKind::System => {}
+            }
+
+            let select_btn = row()
+                .key(format!("font-opt-{}", opt.family))
+                .role("button")
+                .label(opt.display_name.clone())
+                .grow(1.0)
+                .min_w(0.0)
+                .px(8.0)
+                .py(6.0)
+                .gap(8.0)
+                .radius(6.0)
+                .items_center()
+                .justify_between()
+                .fill(if active {
+                    MAC_BLUE.alpha(0.16)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(if active {
+                    MAC_BLUE.alpha(0.22)
+                } else {
+                    c.ctrl_bg.alpha(0.6)
+                })
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                    s.select_font_family(family_for_pick.clone(), tx);
+                })
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .items_center()
+                        .child(
+                            text(if active { "✓" } else { " " })
+                                .font(ui_text_style(11.5, true))
+                                .color(MAC_BLUE)
+                                .w(12.0),
+                        )
+                        .child(
+                            text(opt.display_name.clone())
+                                .font(ui_text_style(12.0, active))
+                                .color(if active { MAC_BLUE } else { c.fg })
+                                .truncate(),
+                        ),
+                )
+                .child(badges);
+
+            let mut item_row = row()
+                .key(format!("font-row-{}", opt.family))
+                .w_full()
+                .gap(4.0)
+                .items_center()
+                .child(select_btn);
+            if opt.source == FontSourceKind::Custom {
+                let family_for_remove = opt.family.clone();
+                item_row = item_row.child(
+                    el()
+                        .key(format!("font-remove-{}", opt.family))
+                        .role("button")
+                        .label(format!("Remove {}", opt.display_name))
+                        .px(7.0)
+                        .py(5.0)
+                        .radius(5.0)
+                        .fill(c.ctrl_bg)
+                        .hover(Color::srgba_u8(220, 68, 68, 55))
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                            s.remove_custom_font(&family_for_remove, tx);
+                        })
+                        .child(
+                            text("Remove")
+                                .font(ui_text_style(10.5, false))
+                                .color(c.subtle),
+                        ),
+                );
+            }
+            list_col = list_col.child(item_row);
+        }
+
+        if total_matches > visible_limit {
+            list_col = list_col.child(
+                row()
+                    .key("font-list-show-all-row")
+                    .w_full()
+                    .px(8.0)
+                    .py(8.0)
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text(format!(
+                            "Showing {visible_limit} of {total_matches} fonts — type to filter"
+                        ))
+                        .font(ui_text_style(11.0, false))
+                        .color(c.subtle),
+                    )
+                    .child(action_btn(
+                        "font-show-all",
+                        "Show All",
+                        false,
+                        c,
+                        |s, _| {
+                            s.settings_ui.show_all_fonts = true;
+                        },
+                    )),
+            );
+        }
+    }
+
+    let font_list = col()
+        .key("font-list-scroll")
+        .w_full()
+        .h(184.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(list_col);
+
+    card(
+        "app-font",
+        "Font",
+        c,
+        vec![header_row, preview_row, controls_row, font_list],
+    )
+}
+
 fn view_tab_appearance(
     settings: &Settings,
     themes: &ThemeRegistry,
+    fonts: &FontRegistry,
+    active_theme: &ThemePalette,
     state: &SettingsUiState,
     c: SettingsColors,
 ) -> El {
@@ -940,6 +1348,7 @@ fn view_tab_appearance(
                 ),
             ],
         ))
+        .child(view_font_card(settings, fonts, active_theme, state, c))
         .child(card(
             "app-paper",
             "Stationery Paper & Translucency",

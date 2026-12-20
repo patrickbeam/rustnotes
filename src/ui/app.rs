@@ -43,7 +43,10 @@ use crate::ui::editor::{
     NotePaneState, PRIMARY_EDITOR_KEY, SECONDARY_EDITOR_KEY,
 };
 use crate::ui::find_bar::{view_find_bar, FindBarState, FIND_INPUT_KEY};
-use crate::ui::fonts::ui_text_style;
+use crate::ui::fonts::{
+    font_display_name, note_font_stack, ui_text_style, FontFilter, FontRegistry,
+    DEFAULT_FONT_FAMILY, SUPPORTED_FONT_EXTENSIONS,
+};
 use crate::ui::search_pane::{
     handle_search_pane_key, view_search_pane, SearchPaneState, SEARCH_INPUT_KEY,
 };
@@ -174,7 +177,9 @@ pub struct RustNotesApp {
     pub data_dir: PathBuf,
     pub settings: Settings,
     pub themes: ThemeRegistry,
+    pub fonts: FontRegistry,
     pub extensions: ExtensionRegistry,
+    applied_font_stack: Option<String>,
 
     pub ephemeral: Vec<Note>,
     pub ephemeral_idx: usize,
@@ -289,6 +294,9 @@ impl RustNotesApp {
         let themes_dir = config.data_dir.join("themes");
         let themes = ThemeRegistry::new(themes_dir);
 
+        let fonts_dir = config.data_dir.join("fonts");
+        let fonts = FontRegistry::new(fonts_dir);
+
         let ext_dir = settings
             .custom_extensions_dir
             .as_deref()
@@ -311,7 +319,9 @@ impl RustNotesApp {
             data_dir: config.data_dir,
             settings,
             themes,
+            fonts,
             extensions,
+            applied_font_stack: None,
             ephemeral,
             ephemeral_idx: 0,
             slotted,
@@ -1148,10 +1158,111 @@ impl RustNotesApp {
         self.settings_ui.tab = tab;
         self.settings_ui.open = true;
         self.settings_ui.backups = list_backups(&self.data_dir.join("backups")).unwrap_or_default();
+        if tab == SettingsTab::Appearance {
+            self.fonts.ensure_system_fonts_loaded();
+        }
     }
 
     pub fn open_settings(&mut self) {
         self.open_settings_tab(self.settings_ui.tab);
+    }
+
+    pub fn sync_runtime_fonts(&mut self, tx: &mut Tx) -> bool {
+        let mut changed = self
+            .fonts
+            .register_pending_custom_fonts(|bytes| tx.add_font(bytes));
+        let desired = note_font_stack(&self.settings.font_family);
+        if self.applied_font_stack.as_deref() != Some(desired.as_str()) {
+            tx.set_font_families(DEFAULT_FONT_FAMILY, &desired);
+            self.applied_font_stack = Some(desired);
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn select_font_family(&mut self, family: impl Into<String>, tx: &mut Tx) {
+        let raw = family.into();
+        let trimmed = raw.trim();
+        let next = if trimmed.is_empty() {
+            DEFAULT_FONT_FAMILY.to_owned()
+        } else {
+            trimmed.to_owned()
+        };
+        self.settings.font_family = next;
+        self.save_settings();
+        self.sync_runtime_fonts(tx);
+    }
+
+    pub fn reset_font_family(&mut self, tx: &mut Tx) {
+        self.select_font_family(DEFAULT_FONT_FAMILY, tx);
+        self.show_toast(format!("Reset font to {DEFAULT_FONT_FAMILY}"), tx.t());
+    }
+
+    pub fn pick_font_files_to_import(&mut self, tx: &mut Tx) {
+        let opts = FileDialogOptions::new()
+            .filter("Fonts", SUPPORTED_FONT_EXTENSIONS)
+            .confirm_label("Import");
+        tx.open_files(opts, move |s: &mut RustNotesApp, res, tx| match res {
+            Ok(Some(paths)) if !paths.is_empty() => {
+                s.import_font_files(&paths, tx);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                s.show_toast(format!("Couldn't open font picker: {err}"), tx.t());
+            }
+        });
+    }
+
+    pub fn import_font_files(&mut self, paths: &[PathBuf], tx: &mut Tx) -> usize {
+        let mut imported_count = 0usize;
+        let mut first_family: Option<String> = None;
+        let mut last_err: Option<String> = None;
+
+        for path in paths {
+            match self
+                .fonts
+                .import_font_file(path, |bytes| tx.add_font(bytes))
+            {
+                Ok(families) => {
+                    imported_count += 1;
+                    if first_family.is_none() {
+                        first_family = families.into_iter().next();
+                    }
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        if let Some(family) = first_family {
+            self.select_font_family(family.clone(), tx);
+            let label = font_display_name(&family);
+            let msg = if imported_count == 1 {
+                format!("Added font '{label}'")
+            } else {
+                format!("Added {imported_count} font files — using '{label}'")
+            };
+            self.show_toast(msg, tx.t());
+        } else if let Some(err) = last_err {
+            self.show_toast(format!("Couldn't import font: {err}"), tx.t());
+        }
+
+        imported_count
+    }
+
+    pub fn remove_custom_font(&mut self, family: &str, tx: &mut Tx) {
+        let removed = self.fonts.remove_custom_font_family(family);
+        if removed == 0 {
+            return;
+        }
+        if self.settings.font_family.eq_ignore_ascii_case(family) {
+            self.select_font_family(DEFAULT_FONT_FAMILY, tx);
+        }
+        if !self.fonts.has_custom_fonts() && self.settings_ui.font_filter == FontFilter::Custom {
+            self.settings_ui.font_filter = FontFilter::All;
+        }
+        self.show_toast(format!("Removed font '{family}'"), tx.t());
     }
 
     pub fn start_update_check(&mut self, manual: bool) {
@@ -1797,6 +1908,10 @@ pub fn poll(s: &mut RustNotesApp, now: f64, tx: &mut Tx) -> bool {
     s.last_clock_secs = now;
     let mut dirty = false;
 
+    if s.sync_runtime_fonts(tx) {
+        dirty = true;
+    }
+
     if let Some(ms) = s.exit_after_ms {
         let elapsed_ms = s.started_at.elapsed().as_millis() as u64;
         if elapsed_ms >= ms {
@@ -2407,6 +2522,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
     if let Some(sm) = view_settings_modal(
         &s.settings,
         &s.themes,
+        &s.fonts,
         &s.extensions,
         &s.data_dir,
         &active_theme,
@@ -3287,6 +3403,7 @@ pub fn scene_image(s: &mut RustNotesApp) {
 
 pub fn scene_settings(s: &mut RustNotesApp) {
     scene_bullets(s);
+    s.fonts.ensure_system_fonts_loaded();
     s.settings_ui.open = true;
 }
 
@@ -4672,5 +4789,154 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&src_dir);
         let _ = std::fs::remove_dir_all(&app.data_dir);
+    }
+
+    #[test]
+    fn settings_appearance_font_picker_switches_filters_persists_and_resets() {
+        let mut app = test_app();
+        app.fonts.set_system_fonts_for_test(vec![
+            ("JetBrains Mono".into(), true),
+            ("Inter".into(), false),
+            ("Georgia".into(), false),
+        ]);
+        let mut rt = test_runtime(app);
+        rt.enable_key_warnings();
+
+        rt.click("top-btn-settings");
+        rt.frame(0.1);
+        assert!(rt.state.settings_ui.open);
+        assert_eq!(rt.state.settings_ui.tab, SettingsTab::Appearance);
+        assert!(rt.find("app-font").is_some());
+        assert!(rt.find("font-live-preview").is_some());
+        assert!(rt.find("font-search").is_some());
+        assert!(rt.find("font-opt-Meslo LG M").is_some());
+        assert!(rt.find("font-opt-JetBrains Mono").is_some());
+        assert!(rt.find("font-reset").is_none());
+
+        // Scroll Font card into view and select JetBrains Mono
+        rt.update(|_, tx| tx.scroll_to_instant("settings-scroll", 0.0, 380.0));
+        rt.frame(0.2);
+        rt.click("font-opt-JetBrains Mono");
+        rt.frame(0.3);
+
+        assert_eq!(rt.state.settings.font_family, "JetBrains Mono");
+        assert_eq!(
+            rt.state.store.load_settings().unwrap().font_family,
+            "JetBrains Mono"
+        );
+        assert_eq!(
+            rt.font_families(),
+            ("Meslo LG M", "\"JetBrains Mono\", \"Meslo LG M\"")
+        );
+        assert!(rt.find("font-reset").is_some());
+
+        // Filter to Proportional fonts
+        rt.click("font-filter-2");
+        rt.frame(0.4);
+        assert!(rt.find("font-opt-Inter").is_some());
+        assert!(rt.find("font-opt-Georgia").is_some());
+        assert!(rt.find("font-opt-JetBrains Mono").is_none());
+
+        // Search inside Proportional fonts by focusing and typing into font-search
+        rt.click("font-search");
+        rt.frame(0.45);
+        rt.key(KeyEvent {
+            key: Key::Text("geor".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.5);
+        assert_eq!(rt.state.settings_ui.font_search_edit.text, "geor");
+        assert!(rt.find("font-opt-Georgia").is_some());
+        assert!(rt.find("font-opt-Inter").is_none());
+        assert!(rt.find("font-search-clear").is_some());
+
+        rt.click("font-search-clear");
+        rt.frame(0.6);
+        assert!(rt.state.settings_ui.font_search_edit.text.is_empty());
+        assert!(rt.find("font-opt-Inter").is_some());
+
+        // Reset restores bundled default Meslo LG M
+        rt.click("font-reset");
+        rt.frame(0.7);
+        assert_eq!(rt.state.settings.font_family, DEFAULT_FONT_FAMILY);
+        assert_eq!(
+            rt.state.store.load_settings().unwrap().font_family,
+            DEFAULT_FONT_FAMILY
+        );
+        assert_eq!(rt.font_families(), (DEFAULT_FONT_FAMILY, DEFAULT_FONT_FAMILY));
+        assert!(rt.find("font-reset").is_none());
+
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+        let _ = std::fs::remove_dir_all(&rt.state.data_dir);
+    }
+
+    #[test]
+    fn startup_applies_saved_font_family_on_first_frame() {
+        let mut app = test_app();
+        app.settings.font_family = "ui-monospace".into();
+        app.save_settings();
+
+        let mut rt = test_runtime(app);
+        // Frame 0 in test_runtime runs poll() and applies saved font families
+        assert_eq!(
+            rt.font_families(),
+            (DEFAULT_FONT_FAMILY, "ui-monospace, \"Meslo LG M\"")
+        );
+
+        // Clean up thread-local chosen families for sibling tests
+        rt.update(|s, tx| s.reset_font_family(tx));
+        rt.frame(0.1);
+        assert_eq!(rt.font_families(), (DEFAULT_FONT_FAMILY, DEFAULT_FONT_FAMILY));
+        let _ = std::fs::remove_dir_all(&rt.state.data_dir);
+    }
+
+    #[test]
+    fn import_font_files_rejects_corrupt_and_persists_valid_font() {
+        let mut rt = test_runtime(test_app());
+        let src_dir =
+            std::env::temp_dir().join(format!("rustnotes-font-imp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        // Corrupt font file is rejected without copying to <data_dir>/fonts
+        let bad_path = src_dir.join("broken.ttf");
+        std::fs::write(&bad_path, b"not a real font").unwrap();
+        rt.update({
+            let bad = bad_path.clone();
+            move |s, tx| {
+                assert_eq!(s.import_font_files(&[bad], tx), 0);
+            }
+        });
+        rt.frame(0.1);
+        assert!(!rt.state.data_dir.join("fonts").exists());
+        assert!(rt
+            .state
+            .toast
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("Couldn't import font")));
+
+        // Valid TTF file is accepted, copied to <data_dir>/fonts, and registered
+        let good_path = src_dir.join("MesloCopy.ttf");
+        std::fs::write(&good_path, crate::ui::fonts::APP_FONTS[0]).unwrap();
+        rt.update({
+            let good = good_path.clone();
+            move |s, tx| {
+                assert_eq!(s.import_font_files(&[good], tx), 1);
+            }
+        });
+        rt.frame(0.2);
+        assert!(rt.state.data_dir.join("fonts").join("MesloCopy.ttf").exists());
+        assert!(rt
+            .state
+            .toast
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("Added font")));
+
+        // Clean up
+        rt.update(|s, tx| s.reset_font_family(tx));
+        rt.frame(0.3);
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&rt.state.data_dir);
     }
 }

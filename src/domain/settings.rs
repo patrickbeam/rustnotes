@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::note::KeywordKind;
 
+pub const DEFAULT_FONT_FAMILY: &str = "Meslo LG M";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum NewNoteAfter {
     Always,
@@ -307,6 +309,7 @@ pub struct Settings {
     pub paper_type: PaperType,
     pub paper_opacity: PaperOpacity,
     pub slotted_paper_type: Option<PaperType>,
+    pub font_family: String,
     pub text_size: TextSize,
     pub double_font_size: bool,
     pub translucent_mode: bool,
@@ -399,6 +402,7 @@ impl Default for Settings {
             paper_type: PaperType::Blank,
             paper_opacity: PaperOpacity::Subtle,
             slotted_paper_type: None,
+            font_family: DEFAULT_FONT_FAMILY.into(),
             text_size: TextSize::M,
             double_font_size: false,
             translucent_mode: false,
@@ -496,6 +500,12 @@ impl Settings {
         self.backups_to_keep = self.backups_to_keep.clamp(1, 100);
         self.translucency_opacity = self.translucency_opacity.clamp(0.2, 1.0);
         self.timer_alert_volume = self.timer_alert_volume.clamp(0.0, 1.0);
+        let trimmed_font = self.font_family.trim();
+        if trimmed_font.is_empty() {
+            self.font_family = DEFAULT_FONT_FAMILY.into();
+        } else if trimmed_font.len() != self.font_family.len() {
+            self.font_family = trimmed_font.to_owned();
+        }
     }
 }
 
@@ -536,6 +546,7 @@ mod tests {
         assert_eq!(s.math_secondary_currency, "EUR");
         assert_eq!(s.light_theme, "Paper Cream");
         assert_eq!(s.dark_theme, "Shadow Moss");
+        assert_eq!(s.font_family, DEFAULT_FONT_FAMILY);
         assert_eq!(s.translucency_opacity, 0.85);
         assert_eq!(s.backups_to_keep, 20);
         assert_eq!(s.timer_alert_volume, 0.7);
@@ -597,10 +608,18 @@ mod tests {
         assert!(s.pinned);
         assert_eq!(s.global_hotkey, "Alt+A");
         assert_eq!(s.light_theme, "Paper Cream");
+        assert_eq!(s.font_family, DEFAULT_FONT_FAMILY);
         assert_eq!(s.clamped_math_significant_digits(), 7);
         assert_eq!(s.clamped_backups_to_keep(), 1);
+        s.font_family = "   ".into();
         s.normalize();
+        assert_eq!(s.font_family, DEFAULT_FONT_FAMILY);
         assert_eq!(s.math_significant_digits, 7);
         assert_eq!(s.backups_to_keep, 1);
+
+        let mut s2: Settings =
+            serde_json::from_str(r#"{"font_family": "  JetBrains Mono  "}"#).unwrap();
+        s2.normalize();
+        assert_eq!(s2.font_family, "JetBrains Mono");
     }
 }
