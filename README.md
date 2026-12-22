@@ -1,12 +1,41 @@
 # rustnotes
 
+[![Build Release Binaries](https://github.com/patrickbeam/rustnotes/actions/workflows/build.yml/badge.svg)](https://github.com/patrickbeam/rustnotes/actions/workflows/build.yml)
+[![GitHub Release](https://img.shields.io/github/v/release/patrickbeam/rustnotes)](https://github.com/patrickbeam/rustnotes/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A native Rust desktop scratchpad inspired by AntiNote v2.0, built with the [Rune](https://github.com/anomalyco/rune) GPU UI framework, bundled SQLite (`rusqlite`), and an embedded JavaScript runtime (`boa_engine`).
 
-## Running
+## Installation
+
+### Prebuilt Binaries
+
+Download the latest release from [GitHub Releases](https://github.com/patrickbeam/rustnotes/releases):
+
+- **macOS (Apple Silicon):** Download `RustNotes-macos-arm64.dmg`, open it, and drag **RustNotes.app** into **Applications**. Official release builds are signed and notarized with Apple Developer ID.
+- **Linux (`x86_64`):** Download `rustnotes-linux-x86_64.tar.gz`, extract it, and place the `rustnotes` binary on your `PATH`.
+
+Release archives include `SHA256SUMS.txt` for integrity verification.
+
+### Build from Source
+
+Prerequisites:
+
+- **Rust** stable toolchain ([rustup.rs](https://rustup.rs/))
+- **macOS:** Xcode Command Line Tools (`xcode-select --install`)
+- **Linux (Debian/Ubuntu):**
+  ```bash
+  sudo apt-get install -y pkg-config libx11-dev libxcb1-dev libxcb-render0-dev \
+    libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-0 \
+    libwayland-dev libgl1-mesa-dev libegl1-mesa-dev mesa-vulkan-drivers
+  ```
+- **Optional:** `tesseract` on `PATH` for offline image OCR.
 
 ```bash
 cargo run --release
 ```
+
+## Running
 
 Start with sample notes (math, list, sum, code, and markdown) in a temporary directory:
 
@@ -38,7 +67,7 @@ Command-line flags:
 - **Search, Find and Replace, and The Void.** `Cmd/Ctrl+F` opens search with list and card-grid views, drag-to-reorder, multi-select, and Ephemeral/Slotted filtering. `Cmd/Ctrl+Shift+F` opens Find and Replace (`Contains`, `Word`, `Starts`, `Ends`, `Regex`, and `Aa` case sensitivity). Deleting sends notes to The Void for recovery.
 - **Timers and AutoPaste.** Type `timer`, `timer 3.5`, `timer 3:30`, `timer 9AM`, `timer 5: Errands: bank`, `timer 5 1`, or `timer pomo` on any line and press Enter. Type `paste` or `paste(, )` and press Enter to collect clipboard text automatically.
 - **Extensions (`::`).** Ships 37 built-in commands (`::today`, `::business_day`, `::uuid`, `::roll(2d6)`, `::sort_lines_az`, `::dedupe`, `::json_format`, `::csv_to_json`, case conversions, base64, URL encoding) and loads AntiNote-compatible JavaScript extensions (`extension.json` + `index.js`) in a sandboxed `boa_engine` runtime enforcing `dataScope` and `endpoints`.
-- **Themes, paper types, and translucency.** Loads AntiNote JSON themes (`themes/*.json`), ships 10 built-in light and dark themes (including Paper Cream and Gruvbox), includes an inline Theme Maker, supports separate Light, Dark, and Slotted themes, draws Blank, Lines, Dots, Small Grid, and Large Grid stationery backgrounds, and supports translucent window mode.
+- **Themes, fonts, paper types, and translucency.** Loads AntiNote JSON themes (`themes/*.json`), ships 10 built-in light and dark themes (including Paper Cream and Gruvbox), includes an inline Theme Maker, supports separate Light, Dark, and Slotted themes, draws Blank, Lines, Dots, Small Grid, and Large Grid stationery backgrounds, and supports translucent window mode. Ships with bundled **Meslo LG M** plus an Appearance font picker with search/category filters (`All`, `Monospace`, `Proportional`, `Custom`) and custom `.ttf`/`.otf`/`.ttc`/`.otc` font import.
 - **Inline images and screenshots.** Paste screenshots directly from the clipboard (`Cmd/Ctrl+V`), drag and drop `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.bmp`, or `.svg` files onto a note, or pick files with `Cmd/Ctrl+Shift+I` (or the bottom bar image button). Images are stored locally in `images/` as Markdown (`![alt](images/...)`), render inline inside the editor, and support click-to-zoom lightbox preview, copy back to clipboard, one-click offline OCR with `tesseract`, and bundling into ZIP exports.
 - **Local OCR and export.** Extract plain text offline from clipboard or embedded images with `tesseract`. Export notes to `.txt`, `.md`, `.pdf`, `.zip` (all notes plus attached images), Obsidian, Bear, or custom URL schemes (`{CONTENT}`, `{TITLE}`, `{DATE}`).
 - **In-app and CLI updates.** Check for and install signed GitHub Releases from Settings > General, the macOS app menu (`Check for Updates…`), or the CLI (`--check-update`, `--update`). Archives are verified against `SHA256SUMS.txt`, checked for path traversal before extraction, and swapped atomically before relaunch.
@@ -97,4 +126,16 @@ bind = ALT, A, exec, /path/to/rustnotes --url antinote://x-callback-url/hotkey
 - **Offline OCR.** Screenshot-to-text shells out to local `tesseract` instead of Apple Vision. Install `tesseract` on Linux/macOS to use image OCR.
 - **Wayland window management.** Global hotkeys, always-on-top pinning, hide/show toggling, and window translucency depend on compositor support (for example, Hyprland `bind` and `windowrulev2` rules).
 - **Desktop URL scheme handler.** Registering a `.desktop` handler for `x-scheme-handler/antinote` is left to the user so external apps can route `antinote://` URLs to `rustnotes --url %u`.
+
+## Contributing
+
+Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, test commands, and pull request guidelines. Please review our [Code of Conduct](CODE_OF_CONDUCT.md) and [Security Policy](SECURITY.md) before participating.
+
+## License
+
+`rustnotes` is licensed under the [MIT License](LICENSE).
+
+### Third-Party Assets
+
+- **Meslo LG M** (`assets/fonts/MesloLGM-*.ttf`) is licensed under the Apache License, Version 2.0. See [`assets/fonts/LICENSE-Meslo.txt`](assets/fonts/LICENSE-Meslo.txt).
 

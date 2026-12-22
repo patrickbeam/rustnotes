@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: build-${{ github.ref }}
@@ -77,7 +77,7 @@ jobs:
         run: |
           mkdir -p dist/rustnotes-${{ matrix.name }}
           cp target/${{ matrix.target }}/release/rustnotes dist/rustnotes-${{ matrix.name }}/
-          cp README.md dist/rustnotes-${{ matrix.name }}/
+          cp README.md LICENSE assets/fonts/LICENSE-Meslo.txt dist/rustnotes-${{ matrix.name }}/
           chmod +x dist/rustnotes-${{ matrix.name }}/rustnotes
           tar -C dist -czf dist/rustnotes-${{ matrix.name }}.tar.gz rustnotes-${{ matrix.name }}
 
@@ -164,7 +164,9 @@ jobs:
           cp target/${{ matrix.target }}/release/rustnotes "${APP}/Contents/MacOS/rustnotes"
           cp assets/icons/Assets.car "${APP}/Contents/Resources/Assets.car"
           cp assets/icons/AppIcon.icns "${APP}/Contents/Resources/AppIcon.icns"
-          cp README.md "${STAGE}/README.md"
+          cp LICENSE "${APP}/Contents/Resources/LICENSE"
+          cp assets/fonts/LICENSE-Meslo.txt "${APP}/Contents/Resources/LICENSE-Meslo.txt"
+          cp README.md LICENSE assets/fonts/LICENSE-Meslo.txt "${STAGE}/"
           chmod +x "${STAGE}/rustnotes" "${APP}/Contents/MacOS/rustnotes"
           cat > "${APP}/Contents/Info.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
@@ -271,6 +273,8 @@ jobs:
     name: Publish GitHub Release
     needs: build
     if: github.event_name != 'pull_request'
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository

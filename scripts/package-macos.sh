@@ -121,6 +121,8 @@ mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
 
 cp "${BIN_PATH}" "${APP_BUNDLE}/Contents/MacOS/${BIN_NAME}"
 chmod +x "${APP_BUNDLE}/Contents/MacOS/${BIN_NAME}"
+cp "${ROOT_DIR}/LICENSE" "${APP_BUNDLE}/Contents/Resources/LICENSE"
+cp "${ROOT_DIR}/assets/fonts/LICENSE-Meslo.txt" "${APP_BUNDLE}/Contents/Resources/LICENSE-Meslo.txt"
 
 if [[ -d "${ICON_BUNDLE}" ]] && xcrun --find actool >/dev/null 2>&1; then
   echo "==> Compiling Liquid Glass AppIcon.icon via actool..."

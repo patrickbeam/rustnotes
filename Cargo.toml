@@ -1,8 +1,14 @@
 [package]
 name = "rustnotes"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Native Rust desktop scratchpad inspired by AntiNote v2.0"
+license = "MIT"
+authors = ["Patrick Beam"]
+repository = "https://github.com/patrickbeam/rustnotes"
+readme = "README.md"
+keywords = ["notes", "scratchpad", "markdown", "calculator", "desktop"]
+categories = ["gui", "text-editors"]
 
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "5f247285e0524a0dce00b1ab65682428e6e19eb3", features = ["native-file-dialog"] }
