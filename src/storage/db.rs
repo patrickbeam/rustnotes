@@ -784,21 +784,7 @@ impl NoteStore {
 
         let tokens = extract_fts_tokens(trimmed);
         if tokens.is_empty() {
-            let pattern = format!("%{}%", escape_like_pattern(&trimmed.to_lowercase()));
-            let sql = if slotted {
-                "SELECT id, slot_index, content, stack_order, created_at, updated_at
-                 FROM notes
-                 WHERE slot_index IS NOT NULL AND LOWER(content) LIKE ?1 ESCAPE '\\'
-                 ORDER BY slot_index ASC"
-            } else {
-                "SELECT id, slot_index, content, stack_order, created_at, updated_at
-                 FROM notes
-                 WHERE slot_index IS NULL AND LOWER(content) LIKE ?1 ESCAPE '\\'
-                 ORDER BY stack_order DESC, created_at DESC"
-            };
-            let mut stmt = self.conn.prepare_cached(sql)?;
-            let rows = stmt.query_map(params![pattern], map_note_row)?;
-            return collect_rows(rows);
+            return self.search_notes_like_fallback(trimmed, slotted);
         }
 
         let mut fts_query = String::with_capacity(trimmed.len() + tokens.len() * 8);
@@ -876,6 +862,10 @@ impl NoteStore {
             });
         }
 
+        if scored.is_empty() {
+            return self.search_notes_like_fallback(trimmed, slotted);
+        }
+
         if slotted {
             scored.sort_unstable_by(|(sa, a), (sb, b)| {
                 sa.total_cmp(sb).then_with(|| a.stack_order.cmp(&b.stack_order))
@@ -889,6 +879,83 @@ impl NoteStore {
         }
 
         Ok(scored.into_iter().map(|(_, note)| note).collect())
+    }
+
+    fn search_notes_like_fallback(
+        &self,
+        trimmed: &str,
+        slotted: bool,
+    ) -> Result<Vec<Note>, StoreError> {
+        let terms: Vec<&str> = trimmed.split_whitespace().collect();
+        if terms.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let all_ascii = terms.iter().all(|t| t.is_ascii());
+        let mut notes = if all_ascii {
+            let patterns: Vec<String> = terms
+                .iter()
+                .map(|t| format!("%{}%", escape_like_pattern(t)))
+                .collect();
+            let mut sql = String::from(
+                "SELECT id, slot_index, content, stack_order, created_at, updated_at
+                 FROM notes
+                 WHERE ",
+            );
+            sql.push_str(if slotted {
+                "slot_index IS NOT NULL"
+            } else {
+                "slot_index IS NULL"
+            });
+            for idx in 1..=patterns.len() {
+                sql.push_str(&format!(" AND content LIKE ?{idx} ESCAPE '\\'"));
+            }
+            let mut stmt = self.conn.prepare_cached(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(patterns.iter()), map_note_row)?;
+            collect_rows(rows)?
+        } else {
+            // Non-ASCII queries need Unicode-aware case folding, which SQLite's built-in
+            // ASCII-only LIKE/LOWER does not cover.
+            let all = if slotted {
+                self.list_slotted()?
+            } else {
+                self.list_ephemeral()?
+            };
+            all.into_iter()
+                .filter(|n| terms.iter().all(|t| contains_ignore_case(&n.content, t)))
+                .collect()
+        };
+
+        // Rank with title-first preference: all terms in title > partial title hits > body only.
+        let total_terms = terms.len();
+        notes.sort_unstable_by(|a, b| {
+            let a_title = a.first_line();
+            let b_title = b.first_line();
+            let a_hits = terms
+                .iter()
+                .filter(|t| contains_ignore_case(a_title, t))
+                .count();
+            let b_hits = terms
+                .iter()
+                .filter(|t| contains_ignore_case(b_title, t))
+                .count();
+            let a_all = a_hits == total_terms;
+            let b_all = b_hits == total_terms;
+            b_all
+                .cmp(&a_all)
+                .then_with(|| b_hits.cmp(&a_hits))
+                .then_with(|| {
+                    if slotted {
+                        a.stack_order.cmp(&b.stack_order)
+                    } else {
+                        b.stack_order
+                            .cmp(&a.stack_order)
+                            .then_with(|| b.created_at.cmp(&a.created_at))
+                    }
+                })
+        });
+
+        Ok(notes)
     }
 
     pub fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
@@ -1470,6 +1537,46 @@ mod tests {
         let after_restore = store.search_notes("nebula", false).unwrap();
         assert_eq!(after_restore.len(), 1);
         assert_eq!(after_restore[0].id, title_note.id);
+    }
+
+    #[test]
+    fn search_notes_midword_like_fallback_and_title_ranking() {
+        let store = NoteStore::open_in_memory().unwrap();
+        let body_match = store
+            .create_ephemeral("Weekly Notes\nDiscussing rust compiler architecture and 50%_gain")
+            .unwrap();
+        let title_match = store
+            .create_ephemeral("Quantum Compiler Deep Dive\nPerformance checklist")
+            .unwrap();
+        let _unrelated = store
+            .create_ephemeral("Groceries\nApples and oats")
+            .unwrap();
+
+        // Mid-word substring ("piler") finds "compiler" and ranks title match above body match
+        let hits = store.search_notes("piler", false).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].id, title_match.id);
+        assert_eq!(hits[1].id, body_match.id);
+
+        // Multi-token query mixing normal word + mid-word substring
+        let multi = store.search_notes("rust piler", false).unwrap();
+        assert_eq!(multi.len(), 1);
+        assert_eq!(multi[0].id, body_match.id);
+
+        // Escaped LIKE wildcards (`%`, `_`) match literally instead of wildcarding
+        let esc = store.search_notes("50%_gain", false).unwrap();
+        assert_eq!(esc.len(), 1);
+        assert_eq!(esc[0].id, body_match.id);
+        assert!(store.search_notes("50X_gain", false).unwrap().is_empty());
+
+        // Slotted note mid-word fallback works too
+        let slotted = store.list_slotted().unwrap();
+        store
+            .update_note_content(&slotted[0].id, "Zeus\nMicrocompiler notes")
+            .unwrap();
+        let slot_hits = store.search_notes("piler", true).unwrap();
+        assert_eq!(slot_hits.len(), 1);
+        assert_eq!(slot_hits[0].id, slotted[0].id);
     }
 
     #[test]
