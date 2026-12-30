@@ -788,7 +788,16 @@ pub fn handle_enter_in_list(
     let is_numbered = matches!(raw.kind, RawMarkerKind::Numbered { .. });
 
     if raw.text.trim().is_empty() {
-        lines[line_index] = String::new();
+        if !indent.is_empty() {
+            let outdented_indent = indent
+                .strip_prefix('\t')
+                .or_else(|| indent.strip_prefix("  "))
+                .or_else(|| indent.strip_prefix(' '))
+                .unwrap_or("");
+            lines[line_index] = format!("{outdented_indent}{}", raw.prefix);
+        } else {
+            lines[line_index] = String::new();
+        }
         let joined = lines.join("\n");
         return Some(if is_numbered {
             renumber_lists(&joined)
@@ -857,8 +866,9 @@ pub fn renumber_lists(content: &str) -> String {
                 top.1 += 1;
                 n
             } else {
-                stack.push((indent_level, number + 1));
-                number
+                let start = if !stack.is_empty() { 1 } else { number };
+                stack.push((indent_level, start + 1));
+                start
             };
             out.push(format!("{indent}{assigned}. {text}"));
         } else {
@@ -1269,6 +1279,47 @@ mod tests {
         assert_eq!(
             toggle_check_lines("[] a\n[] b\n[] c", 0, 1, false, &settings),
             "[] c\n[x] a\n[x] b"
+        );
+    }
+
+    #[test]
+    fn enter_on_empty_nested_list_outdents_one_level_and_renumbers() {
+        let settings = Settings::default();
+        assert_eq!(
+            handle_enter_in_list("- parent\n  - ", 1, false, &settings).as_deref(),
+            Some("- parent\n- ")
+        );
+        assert_eq!(
+            handle_enter_in_list("- parent\n    - ", 1, false, &settings).as_deref(),
+            Some("- parent\n  - ")
+        );
+        assert_eq!(
+            handle_enter_in_list("- [ ] parent\n  - [ ] ", 1, false, &settings).as_deref(),
+            Some("- [ ] parent\n- [ ] ")
+        );
+        assert_eq!(
+            handle_enter_in_list("1. parent\n  1. \n2. next", 1, false, &settings).as_deref(),
+            Some("1. parent\n2. \n3. next")
+        );
+        assert_eq!(
+            handle_enter_in_list("- a\n- \nNext", 1, false, &settings).as_deref(),
+            Some("- a\n\nNext")
+        );
+    }
+
+    #[test]
+    fn renumber_lists_resets_nested_sublist_start_to_one() {
+        assert_eq!(
+            renumber_lists("1. A\n  2. B\n3. C"),
+            "1. A\n  1. B\n2. C"
+        );
+        assert_eq!(
+            renumber_lists("1. A\n1. B\n2. C"),
+            "1. A\n2. B\n3. C"
+        );
+        assert_eq!(
+            renumber_lists("1. A\n  3. B\n  9. C\n2. D\n  4. E"),
+            "1. A\n  1. B\n  2. C\n2. D\n  1. E"
         );
     }
 }

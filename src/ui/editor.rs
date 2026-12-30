@@ -19,18 +19,20 @@ use crate::engine::aggregate::{
 use crate::engine::autopaste::parse_autopaste_command;
 use crate::engine::checklist::{
     apply_check_trigger_if_typed, cycle_list_marker, handle_enter_in_list, indent_line,
-    indent_lines, outdent_line, outdent_lines, parse_list_lines, parse_list_lines_with_doc,
-    parse_single_non_numbered_list_line, toggle_check_lines, LineMarkerKind, ParsedListLine,
+    indent_lines, outdent_line, outdent_lines, parse_list_lines_with_doc,
+    parse_list_lines_with_fences, parse_single_non_numbered_list_line, renumber_lists,
+    toggle_check_lines, LineMarkerKind, ParsedListLine,
 };
 use crate::engine::clipboard::{cut_current_line, prepare_copy, transform_paste};
 use crate::engine::code::{tokenize_lines, CodeToken, TokenKind};
 use crate::engine::keyword::{apply_slash_keyword, parse_header, slash_command_items, NoteHeader};
 use crate::engine::links::{detect_links_from_doc, link_at_offset, DetectedLink};
 use crate::engine::markdown::{
-    classify_non_fence_line, cycle_heading_lines, insert_markdown_link, move_lines,
-    parse_document, parse_inline_slice_with_buf, parse_table_row_pipes_into, toggle_comment_lines,
-    toggle_wrap_markdown, ConcealGroup, InlineParseResult, LineKind, MarkdownImage, ParsedDocument,
-    StyledSpan,
+    blockquote_prefix_len, classify_non_fence_line, cycle_heading_lines,
+    find_code_fence_blocks_detailed, insert_markdown_link, move_lines, parse_document,
+    parse_inline_slice_with_buf, parse_table_row_pipes_into, toggle_comment_lines,
+    toggle_wrap_markdown, CodeFenceBlock, ConcealGroup, InlineParseResult, LineKind,
+    MarkdownImage, ParsedDocument, StyledSpan,
 };
 use crate::engine::math::{
     autocomplete_variables, evaluate_math_note_with_start, MathContext, MathEvaluation,
@@ -3647,12 +3649,26 @@ pub fn handle_pane_input_key(
         }
     }
 
-    // 5. Enter: timer / autopaste / list continuation
+    // 5. Enter: timer / autopaste / code block indent / list & blockquote continuation
     if ev.key == Key::Enter && ev.mods.is_empty() && selection.is_none() {
         let (line_start, line_end) = line_bounds_at_byte(&content, cursor_byte);
         let current_line = &content[line_start..line_end];
 
         if !is_code_note {
+            let cur_line = line_index_at_byte(&content, cursor_byte);
+            let fences = find_code_fence_blocks_detailed(&content);
+            if is_line_in_code_fence_body(&fences, cur_line) {
+                if let Some((next, next_cursor)) =
+                    indent_on_enter_in_code_line(&content, cursor_byte)
+                {
+                    s.apply_pane_content_edit(is_secondary, next, next_cursor);
+                    return true;
+                }
+                return false;
+            }
+            if is_line_in_any_code_fence(&fences, cur_line) {
+                return false;
+            }
             if let Some(cmd) = parse_timer_command(current_line) {
                 let (next, next_cursor) = remove_line_at_byte(&content, cursor_byte);
                 s.apply_pane_content_edit(is_secondary, next, next_cursor);
@@ -3665,13 +3681,19 @@ pub fn handle_pane_input_key(
                 s.toggle_autopaste(delim, tx.t());
                 return true;
             }
-            let cur_line = line_index_at_byte(&content, cursor_byte);
             if cursor_byte == line_end {
                 if let Some(next) =
                     handle_enter_in_list(&content, cur_line, is_list_note, &s.settings)
                 {
-                    let next_line = cur_line + 1;
-                    let next_cursor = line_bounds_at_byte(&next, line_start_byte(&next, next_line)).1;
+                    let old_newlines = content.bytes().filter(|&b| b == b'\n').count();
+                    let new_newlines = next.bytes().filter(|&b| b == b'\n').count();
+                    let target_line = if new_newlines > old_newlines {
+                        cur_line + 1
+                    } else {
+                        cur_line
+                    };
+                    let next_cursor =
+                        line_bounds_at_byte(&next, line_start_byte(&next, target_line)).1;
                     s.apply_pane_content_edit(is_secondary, next, next_cursor);
                     return true;
                 }
@@ -3681,34 +3703,45 @@ pub fn handle_pane_input_key(
                 s.apply_pane_content_edit(is_secondary, next, next_cursor);
                 return true;
             }
+            if let Some((next, next_cursor)) = handle_enter_in_blockquote(&content, cursor_byte) {
+                s.apply_pane_content_edit(is_secondary, next, next_cursor);
+                return true;
+            }
         }
     }
 
     // 6. Tab / Shift+Tab: indent/outdent single or selected lines
     if ev.key == Key::Tab && !ev.mods.cmd && !ev.mods.alt && !is_code_note {
         let (start_line, end_line) = selected_line_range(&content, cursor_byte, selection);
+        let should_renumber = (s.settings.auto_numbered_lists || is_list_note) && {
+            let fences = find_code_fence_blocks_detailed(&content);
+            (start_line..=end_line).any(|l| !is_line_in_any_code_fence(&fences, l))
+        };
         if selection.is_some() {
-            let next = if ev.mods.shift {
+            let mut next = if ev.mods.shift {
                 outdent_lines(&content, start_line, end_line)
             } else {
                 indent_lines(&content, start_line, end_line)
             };
             if next != content {
+                if should_renumber {
+                    next = renumber_lists(&next);
+                }
                 let new_sel = line_range_selection(&next, start_line, end_line);
                 s.apply_pane_content_edit_with_selection(is_secondary, next, new_sel);
                 return true;
             }
         } else {
-            let (line_start, _) = line_bounds_at_byte(&content, cursor_byte);
-            let next = if ev.mods.shift {
+            let mut next = if ev.mods.shift {
                 outdent_line(&content, start_line)
             } else {
                 indent_line(&content, start_line)
             };
             if next != content {
-                let delta = next.len() as isize - content.len() as isize;
-                let shifted = (cursor_byte as isize + delta).max(line_start as isize) as usize;
-                let new_cursor = shifted.min(next.len());
+                if should_renumber {
+                    next = renumber_lists(&next);
+                }
+                let new_cursor = shifted_column_cursor(&content, &next, start_line, cursor_byte);
                 s.apply_pane_content_edit(is_secondary, next, new_cursor);
                 return true;
             }
@@ -3874,8 +3907,98 @@ pub fn handle_pane_input_key(
     false
 }
 
-/// If the caret sits immediately after a concealed bullet marker (`indent + "- "`), outdent one
-/// level for nested bullets (`"  - item"` -> `"- item"`) or strip `"- "` on top-level bullets.
+fn is_line_in_code_fence_body(fences: &[CodeFenceBlock], line_idx: usize) -> bool {
+    fences.iter().any(|b| {
+        line_idx > b.start_line
+            && if b.closed {
+                line_idx < b.end_line
+            } else {
+                line_idx <= b.end_line
+            }
+    })
+}
+
+fn is_line_in_any_code_fence(fences: &[CodeFenceBlock], line_idx: usize) -> bool {
+    fences
+        .iter()
+        .any(|b| line_idx >= b.start_line && line_idx <= b.end_line)
+}
+
+fn indent_on_enter_in_code_line(content: &str, cursor_byte: usize) -> Option<(String, usize)> {
+    let (line_start, line_end) = line_bounds_at_byte(content, cursor_byte);
+    let raw_line = &content[line_start..line_end];
+    let clean_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    let indent_len = clean_line
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    let effective_len = indent_len.min(cursor_byte.saturating_sub(line_start));
+    if effective_len == 0 {
+        return None;
+    }
+    let indent = &clean_line[..effective_len];
+    let mut out = String::with_capacity(content.len() + 1 + indent.len());
+    out.push_str(&content[..cursor_byte]);
+    out.push('\n');
+    out.push_str(indent);
+    out.push_str(&content[cursor_byte..]);
+    Some((out, cursor_byte + 1 + indent.len()))
+}
+
+fn strip_one_blockquote_level(prefix: &str) -> String {
+    let Some(last_gt) = prefix.rfind('>') else {
+        return String::new();
+    };
+    let mut reduced = prefix[..last_gt].to_string();
+    if reduced.ends_with('>') {
+        reduced.push(' ');
+    }
+    reduced
+}
+
+fn handle_enter_in_blockquote(content: &str, cursor_byte: usize) -> Option<(String, usize)> {
+    let (line_start, line_end) = line_bounds_at_byte(content, cursor_byte);
+    let raw_line = &content[line_start..line_end];
+    let clean_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    let prefix_len = blockquote_prefix_len(clean_line)?;
+    let prefix = &clean_line[..prefix_len];
+    let body = &clean_line[prefix_len..];
+
+    if body.trim().is_empty() && cursor_byte >= line_start + prefix_len {
+        let gt_count = prefix.bytes().filter(|&b| b == b'>').count();
+        let replacement = if gt_count > 1 {
+            strip_one_blockquote_level(prefix)
+        } else {
+            String::new()
+        };
+        let mut out = String::with_capacity(
+            content.len().saturating_sub(line_end - line_start) + replacement.len(),
+        );
+        out.push_str(&content[..line_start]);
+        out.push_str(&replacement);
+        out.push_str(&content[line_end..]);
+        return Some((out, line_start + replacement.len()));
+    }
+
+    if cursor_byte < line_start + prefix_len {
+        return None;
+    }
+
+    let mut cont_prefix = prefix.to_string();
+    if !cont_prefix.ends_with(' ') && !cont_prefix.ends_with('\t') {
+        cont_prefix.push(' ');
+    }
+    let mut out = String::with_capacity(content.len() + 1 + cont_prefix.len());
+    out.push_str(&content[..cursor_byte]);
+    out.push('\n');
+    out.push_str(&cont_prefix);
+    out.push_str(&content[cursor_byte..]);
+    Some((out, cursor_byte + 1 + cont_prefix.len()))
+}
+
+/// If the caret sits immediately after a list marker (bullet, checkbox, or numbered) or a
+/// blockquote prefix, outdent one level for nested lists, strip one `> ` level for blockquotes,
+/// or remove the marker on top-level list items.
 pub fn strip_bullet_prefix_on_backspace(
     content: &str,
     cursor_byte: usize,
@@ -3883,34 +4006,64 @@ pub fn strip_bullet_prefix_on_backspace(
     settings: &Settings,
 ) -> Option<(String, usize)> {
     let cur_line = line_index_at_byte(content, cursor_byte);
+    if is_list_note && cur_line == 0 {
+        return None;
+    }
+    let fences = find_code_fence_blocks_detailed(content);
+    if is_line_in_any_code_fence(&fences, cur_line) {
+        return None;
+    }
     let (line_start, line_end) = line_bounds_at_byte(content, cursor_byte);
     let raw_line = &content[line_start..line_end];
     let clean_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-    let parsed = parse_list_lines(content, is_list_note, false, settings);
-    let item = parsed.get(cur_line)?;
-    if item.marker != Some(LineMarkerKind::Bullet) {
-        return None;
+    let parsed = parse_list_lines_with_fences(content, is_list_note, false, settings, &fences);
+
+    if let Some(item) = parsed.get(cur_line) {
+        if let Some(marker) = &item.marker {
+            let prefix_len = clean_line.len().saturating_sub(item.text.len());
+            let indent_len = clean_line
+                .bytes()
+                .take_while(|&b| b == b' ' || b == b'\t')
+                .count();
+            if prefix_len > indent_len && cursor_byte == line_start + prefix_len {
+                let is_numbered = matches!(marker, LineMarkerKind::Numbered { .. });
+                if indent_len > 0 {
+                    let mut out = outdent_line(content, cur_line);
+                    if is_numbered {
+                        out = renumber_lists(&out);
+                    }
+                    let next_cursor = shifted_column_cursor(content, &out, cur_line, cursor_byte);
+                    return Some((out, next_cursor));
+                }
+                let mut out = String::with_capacity(content.len() - prefix_len);
+                out.push_str(&content[..line_start]);
+                out.push_str(&content[line_start + prefix_len..]);
+                if is_numbered {
+                    out = renumber_lists(&out);
+                }
+                let next_cursor = line_start_byte(&out, cur_line);
+                return Some((out, next_cursor));
+            }
+        }
     }
-    let prefix_len = clean_line.len().saturating_sub(item.text.len());
-    if prefix_len == 0 || cursor_byte != line_start + prefix_len {
-        return None;
+
+    if let Some(prefix_len) = blockquote_prefix_len(clean_line) {
+        if cursor_byte == line_start + prefix_len {
+            let prefix = &clean_line[..prefix_len];
+            let replacement = strip_one_blockquote_level(prefix);
+            let mut out = String::with_capacity(content.len() - prefix_len + replacement.len());
+            out.push_str(&content[..line_start]);
+            out.push_str(&replacement);
+            out.push_str(&content[line_start + prefix_len..]);
+            return Some((out, line_start + replacement.len()));
+        }
     }
-    let indent_len = clean_line
-        .bytes()
-        .take_while(|&b| b == b' ' || b == b'\t')
-        .count();
-    if indent_len > 0 {
-        let out = outdent_line(content, cur_line);
-        let removed = content.len().saturating_sub(out.len());
-        return Some((out, cursor_byte.saturating_sub(removed)));
-    }
-    let mut out = String::with_capacity(content.len() - prefix_len);
-    out.push_str(&content[..line_start]);
-    out.push_str(&content[line_start + prefix_len..]);
-    Some((out, line_start))
+
+    None
 }
 
-/// Pressing Enter in the middle of a bullet line splits it into two bullet lines at the same indent.
+/// Pressing Enter in the middle of a list line (bullet, checkbox, or numbered) splits it into
+/// two list items at the same indent and renumbers numbered lists.
 pub fn split_bullet_line_on_enter(
     content: &str,
     cursor_byte: usize,
@@ -3918,25 +4071,73 @@ pub fn split_bullet_line_on_enter(
     settings: &Settings,
 ) -> Option<(String, usize)> {
     let cur_line = line_index_at_byte(content, cursor_byte);
+    if is_list_note && cur_line == 0 {
+        return None;
+    }
+    let fences = find_code_fence_blocks_detailed(content);
+    if is_line_in_any_code_fence(&fences, cur_line) {
+        return None;
+    }
     let (line_start, line_end) = line_bounds_at_byte(content, cursor_byte);
     let raw_line = &content[line_start..line_end];
     let clean_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-    let parsed = parse_list_lines(content, is_list_note, false, settings);
+    let parsed = parse_list_lines_with_fences(content, is_list_note, false, settings, &fences);
     let item = parsed.get(cur_line)?;
-    if item.marker != Some(LineMarkerKind::Bullet) {
-        return None;
-    }
+    let marker = item.marker.as_ref()?;
     let prefix_len = clean_line.len().saturating_sub(item.text.len());
-    if prefix_len == 0 || cursor_byte < line_start + prefix_len {
+    let indent_len = clean_line
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    if prefix_len <= indent_len || cursor_byte < line_start + prefix_len {
         return None;
     }
-    let prefix = &clean_line[..prefix_len];
-    let mut out = String::with_capacity(content.len() + 1 + prefix.len());
+    let indent = &clean_line[..indent_len];
+    let raw_marker = &clean_line[indent_len..prefix_len];
+    let (next_prefix, is_numbered) = match marker {
+        LineMarkerKind::Bullet => (clean_line[..prefix_len].to_string(), false),
+        LineMarkerKind::Checkbox { .. } => {
+            let cont = if raw_marker.starts_with("- [") {
+                format!("{indent}- [ ] ")
+            } else if raw_marker.starts_with("[ ]") {
+                format!("{indent}[ ] ")
+            } else {
+                format!("{indent}[] ")
+            };
+            (cont, false)
+        }
+        LineMarkerKind::Numbered { number, .. } => (format!("{indent}{}. ", number + 1), true),
+    };
+
+    let mut out = String::with_capacity(content.len() + 1 + next_prefix.len());
     out.push_str(&content[..cursor_byte]);
     out.push('\n');
-    out.push_str(prefix);
+    out.push_str(&next_prefix);
     out.push_str(&content[cursor_byte..]);
-    Some((out, cursor_byte + 1 + prefix.len()))
+
+    if is_numbered {
+        let renumbered = renumber_lists(&out);
+        let next_line_start = line_start_byte(&renumbered, cur_line + 1);
+        let (_, next_line_end) = line_bounds_at_byte(&renumbered, next_line_start);
+        let next_line = &renumbered[next_line_start..next_line_end];
+        let next_indent_len = next_line
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        let after_indent = &next_line[next_indent_len..];
+        let digits = after_indent
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        let marker_len = if digits > 0 && after_indent[digits..].starts_with(". ") {
+            next_indent_len + digits + 2
+        } else {
+            next_prefix.len()
+        };
+        return Some((renumbered, next_line_start + marker_len));
+    }
+
+    Some((out, cursor_byte + 1 + next_prefix.len()))
 }
 
 pub fn apply_slash_keyword_result(content: &str, kind: KeywordKind, settings: &Settings) -> (String, usize) {
@@ -3977,6 +4178,7 @@ pub fn start_timer_from_cmd(cmd: TimerCommand, state: &mut crate::engine::timer:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::checklist::parse_list_lines;
     use crate::ui::theme::ThemeRegistry;
 
     #[test]
@@ -4670,5 +4872,230 @@ mod tests {
             assert_eq!(inc.list_lines, full.list_lines);
             assert_eq!(inc.links.as_ref(), full.links.as_ref());
         }
+    }
+
+    #[test]
+    fn split_list_line_on_enter_supports_checkbox_and_numbered_with_renumbering() {
+        let settings = Settings::default();
+
+        let cb = "- [ ] hello world";
+        let (next, cur) = split_bullet_line_on_enter(cb, 11, false, &settings).unwrap();
+        assert_eq!(next, "- [ ] hello\n- [ ]  world");
+        assert_eq!(cur, next.find(" world").unwrap());
+
+        let checked_cb = "  - [x] done part";
+        let (next, cur) = split_bullet_line_on_enter(checked_cb, 12, false, &settings).unwrap();
+        assert_eq!(next, "  - [x] done\n  - [ ]  part");
+        assert_eq!(cur, next.find(" part").unwrap());
+
+        let num = "1. hello world\n2. second";
+        let (next, cur) = split_bullet_line_on_enter(num, 8, false, &settings).unwrap();
+        assert_eq!(next, "1. hello\n2.  world\n3. second");
+        assert_eq!(cur, next.find(" world").unwrap());
+
+        let nested_num = "1. top\n  1. hello world\n  2. next";
+        let split_at = nested_num.find(" world").unwrap();
+        let (next, cur) =
+            split_bullet_line_on_enter(nested_num, split_at, false, &settings).unwrap();
+        assert_eq!(next, "1. top\n  1. hello\n  2.  world\n  3. next");
+        assert_eq!(cur, next.find(" world").unwrap());
+    }
+
+    #[test]
+    fn enter_in_blockquote_continues_and_exits_single_and_nested() {
+        assert_eq!(
+            handle_enter_in_blockquote("> quoted", 8),
+            Some(("> quoted\n> ".to_string(), 11))
+        );
+        assert_eq!(
+            handle_enter_in_blockquote("> hello world", 7),
+            Some(("> hello\n>  world".to_string(), 10))
+        );
+        assert_eq!(handle_enter_in_blockquote("> ", 2), Some((String::new(), 0)));
+        assert_eq!(handle_enter_in_blockquote(">", 1), Some((String::new(), 0)));
+        assert_eq!(
+            handle_enter_in_blockquote("> a\n> \nAfter", 6),
+            Some(("> a\n\nAfter".to_string(), 4))
+        );
+        assert_eq!(
+            handle_enter_in_blockquote("> > nested", 10),
+            Some(("> > nested\n> > ".to_string(), 15))
+        );
+        assert_eq!(
+            handle_enter_in_blockquote("> > ", 4),
+            Some(("> ".to_string(), 2))
+        );
+    }
+
+    #[test]
+    fn enter_in_fenced_code_preserves_indent_without_list_continuation() {
+        let code = "```rust\n    - not a bullet\n```";
+        let eol = code.find("\n```").unwrap();
+        let (next, cur) = indent_on_enter_in_code_line(code, eol).unwrap();
+        assert_eq!(next, "```rust\n    - not a bullet\n    \n```");
+        assert_eq!(cur, eol + 5);
+
+        let no_indent = "```rust\n- plain\n```";
+        let eol2 = no_indent.find("\n```").unwrap();
+        assert_eq!(indent_on_enter_in_code_line(no_indent, eol2), None);
+    }
+
+    #[test]
+    fn backspace_strips_checkbox_numbered_and_blockquote_prefixes() {
+        let settings = Settings::default();
+
+        assert_eq!(
+            strip_bullet_prefix_on_backspace("- [ ] item", 6, false, &settings),
+            Some(("item".to_string(), 0))
+        );
+        assert_eq!(
+            strip_bullet_prefix_on_backspace("- [x] item", 6, false, &settings),
+            Some(("item".to_string(), 0))
+        );
+        assert_eq!(
+            strip_bullet_prefix_on_backspace("[ ] item", 4, false, &settings),
+            Some(("item".to_string(), 0))
+        );
+        assert_eq!(
+            strip_bullet_prefix_on_backspace("  - [ ] item", 8, false, &settings),
+            Some(("- [ ] item".to_string(), 6))
+        );
+        assert_eq!(
+            strip_bullet_prefix_on_backspace("1. item", 3, false, &settings),
+            Some(("item".to_string(), 0))
+        );
+        assert_eq!(
+            strip_bullet_prefix_on_backspace("1. A\n  1. B\n2. C", 10, false, &settings),
+            Some(("1. A\n2. B\n3. C".to_string(), 8))
+        );
+        assert_eq!(
+            strip_bullet_prefix_on_backspace("> quote", 2, false, &settings),
+            Some(("quote".to_string(), 0))
+        );
+        assert_eq!(
+            strip_bullet_prefix_on_backspace("> > nested", 4, false, &settings),
+            Some(("> nested".to_string(), 2))
+        );
+        assert_eq!(
+            strip_bullet_prefix_on_backspace("```\n- inside\n```", 6, false, &settings),
+            None
+        );
+    }
+
+    #[test]
+    fn handle_pane_input_key_editing_ergonomics_end_to_end() {
+        use crate::ui::app::{on_key_capture, on_modifiers, poll, view, AppLaunchConfig};
+        use rune::{App, AppSpec, Env, Mods};
+
+        let run_key = |initial: &str, cursor: usize, key: Key, shift: bool| -> (String, usize) {
+            let dir = std::env::temp_dir().join(format!(
+                "rustnotes-ergo-test-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut app = RustNotesApp::new(AppLaunchConfig {
+                data_dir: dir.clone(),
+                custom_data_dir: Some(dir.clone()),
+                demo: false,
+                debug: false,
+                auto_update_check: false,
+                exit_after_ms: None,
+                ipc_rx: None,
+            })
+            .unwrap();
+            let id = app.ephemeral[0].id.clone();
+            app.persist_note_by_id(&id, initial);
+            app.sync_panes_to_notes();
+
+            let spec = AppSpec {
+                fonts: crate::ui::fonts::APP_FONTS,
+                families: crate::ui::fonts::APP_FAMILIES,
+                poll: Some(poll),
+                ..AppSpec::without_init("RustNotes", (640.0, 480.0), view)
+            };
+            let mut rt = App::new(spec)
+                .with_state(app)
+                .on_key_capture(on_key_capture)
+                .on_modifiers(on_modifiers)
+                .headless_runtime((640.0, 480.0), Env { system_dark: true, scale: 2.0 });
+            rt.frame(0.0);
+            rt.click(PRIMARY_EDITOR_KEY);
+            rt.frame(0.02);
+            rt.state.primary_pane.edit.anchor = cursor;
+            rt.state.primary_pane.edit.focus = cursor;
+            rt.state.primary_pane.sync_cursor_tracking();
+
+            let ev = KeyEvent {
+                key,
+                mods: Mods {
+                    shift,
+                    ..Mods::default()
+                },
+            };
+            let mut handled = false;
+            rt.update(|s, tx| {
+                handled = handle_pane_input_key(s, false, &ev, tx);
+            });
+            if !handled {
+                rt.key(ev);
+            }
+            rt.frame(0.04);
+            let out = (
+                rt.state.primary_pane.edit.text.clone(),
+                rt.state.primary_pane.edit.focus,
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+            out
+        };
+
+        assert_eq!(
+            run_key("- a\n- \nNext", 6, Key::Enter, false),
+            ("- a\n\nNext".to_string(), 4)
+        );
+        assert_eq!(
+            run_key("- parent\n  - ", 13, Key::Enter, false),
+            ("- parent\n- ".to_string(), 11)
+        );
+        assert_eq!(
+            run_key("- [ ] hello world", 11, Key::Enter, false),
+            ("- [ ] hello\n- [ ]  world".to_string(), 18)
+        );
+        assert_eq!(
+            run_key("1. hello world", 8, Key::Enter, false),
+            ("1. hello\n2.  world".to_string(), 12)
+        );
+        assert_eq!(
+            run_key("> quoted", 8, Key::Enter, false),
+            ("> quoted\n> ".to_string(), 11)
+        );
+        assert_eq!(run_key("> ", 2, Key::Enter, false), (String::new(), 0));
+        assert_eq!(
+            run_key("1. A\n2. B\n3. C", 7, Key::Tab, false),
+            ("1. A\n  1. B\n2. C".to_string(), 9)
+        );
+        assert_eq!(
+            run_key("1. A\n  1. B\n2. C", 9, Key::Tab, true),
+            ("1. A\n2. B\n3. C".to_string(), 7)
+        );
+        assert_eq!(
+            run_key("- item", 2, Key::Backspace, false),
+            ("item".to_string(), 0)
+        );
+        assert_eq!(
+            run_key("- [ ] item", 6, Key::Backspace, false),
+            ("item".to_string(), 0)
+        );
+        assert_eq!(
+            run_key("1. item", 3, Key::Backspace, false),
+            ("item".to_string(), 0)
+        );
+        assert_eq!(
+            run_key("> quote", 2, Key::Backspace, false),
+            ("quote".to_string(), 0)
+        );
+        assert_eq!(
+            run_key("```rust\n    - not a bullet\n```", 26, Key::Enter, false),
+            ("```rust\n    - not a bullet\n    \n```".to_string(), 31)
+        );
     }
 }

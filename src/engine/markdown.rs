@@ -255,7 +255,7 @@ fn parse_heading_prefix(clean_line: &str) -> Option<(u8, usize)> {
     }
 }
 
-fn blockquote_prefix_len(clean_line: &str) -> Option<usize> {
+pub(crate) fn blockquote_prefix_len(clean_line: &str) -> Option<usize> {
     let bytes = clean_line.as_bytes();
     let mut i = 0;
     while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
