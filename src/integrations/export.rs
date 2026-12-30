@@ -361,6 +361,53 @@ pub fn export_to_pdf(content: &str, path: &Path, settings: &Settings) -> std::io
                         });
                     }
                 }
+                LineKind::TableHeader => {
+                    let runs = extract_line_runs(
+                        &doc.inline_spans,
+                        &doc.links,
+                        line.body_start,
+                        line.range.end,
+                        11.0,
+                        true,
+                        false,
+                    );
+                    for wrapped in wrap_styled_runs(&runs, 82) {
+                        elements.push(PdfElement::TextLine {
+                            x: MARGIN_LEFT,
+                            runs: wrapped,
+                            leading: 15.0,
+                            space_before: 2.0,
+                            color: COLOR_BLACK,
+                            quote_bar: false,
+                            code_bg: false,
+                        });
+                    }
+                }
+                LineKind::TableDelimiter => {
+                    elements.push(PdfElement::HorizontalRule { leading: 10.0 });
+                }
+                LineKind::TableRow => {
+                    let runs = extract_line_runs(
+                        &doc.inline_spans,
+                        &doc.links,
+                        line.body_start,
+                        line.range.end,
+                        11.0,
+                        false,
+                        false,
+                    );
+                    for wrapped in wrap_styled_runs(&runs, 82) {
+                        elements.push(PdfElement::TextLine {
+                            x: MARGIN_LEFT,
+                            runs: wrapped,
+                            leading: 15.0,
+                            space_before: 0.0,
+                            color: COLOR_BLACK,
+                            quote_bar: false,
+                            code_bg: false,
+                        });
+                    }
+                }
                 LineKind::Comment => {
                     let raw = &body[line.range.start..line.range.end];
                     let runs = vec![StyledRun {

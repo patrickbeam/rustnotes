@@ -19,7 +19,7 @@ use crate::engine::aggregate::{
 use crate::engine::autopaste::parse_autopaste_command;
 use crate::engine::checklist::{
     apply_check_trigger_if_typed, cycle_list_marker, handle_enter_in_list, indent_line,
-    indent_lines, outdent_line, outdent_lines, parse_list_lines, parse_list_lines_with_fences,
+    indent_lines, outdent_line, outdent_lines, parse_list_lines, parse_list_lines_with_doc,
     parse_single_non_numbered_list_line, toggle_check_lines, LineMarkerKind, ParsedListLine,
 };
 use crate::engine::clipboard::{cut_current_line, prepare_copy, transform_paste};
@@ -28,8 +28,9 @@ use crate::engine::keyword::{apply_slash_keyword, parse_header, slash_command_it
 use crate::engine::links::{detect_links_from_doc, link_at_offset, DetectedLink};
 use crate::engine::markdown::{
     classify_non_fence_line, cycle_heading_lines, insert_markdown_link, move_lines,
-    parse_document, parse_inline_slice_with_buf, toggle_comment_lines, toggle_wrap_markdown,
-    ConcealGroup, InlineParseResult, LineKind, MarkdownImage, ParsedDocument, StyledSpan,
+    parse_document, parse_inline_slice_with_buf, parse_table_row_pipes_into, toggle_comment_lines,
+    toggle_wrap_markdown, ConcealGroup, InlineParseResult, LineKind, MarkdownImage, ParsedDocument,
+    StyledSpan,
 };
 use crate::engine::math::{
     autocomplete_variables, evaluate_math_note_with_start, MathContext, MathEvaluation,
@@ -211,6 +212,9 @@ fn compute_list_inline_parses(
                     | LineKind::CodeFence
                     | LineKind::Comment
                     | LineKind::HorizontalRule
+                    | LineKind::TableHeader
+                    | LineKind::TableDelimiter
+                    | LineKind::TableRow
             )
         {
             continue;
@@ -267,7 +271,7 @@ fn compute_note_parse(
     let skip_first_line = header.kind.is_some();
     let doc = parse_document(content, skip_first_line, is_code_note);
     let list_lines =
-        parse_list_lines_with_fences(content, is_list_note, is_code_note, settings, &doc.fences);
+        parse_list_lines_with_doc(content, is_list_note, is_code_note, settings, &doc);
     let list_inline_parses = compute_list_inline_parses(content, &header, &doc, &list_lines);
     let code_line_tokens = compute_code_line_tokens(content, &header, &doc, settings);
     let links = Arc::new(detect_links_from_doc(
@@ -460,7 +464,9 @@ fn try_update_note_parse_incremental(
     }
 
     let old_line = &cached.doc.lines[line_idx];
-    if matches!(old_line.kind, LineKind::CodeFence | LineKind::CodeBlockBody) {
+    if matches!(old_line.kind, LineKind::CodeFence | LineKind::CodeBlockBody)
+        || old_line.kind.is_table()
+    {
         return false;
     }
     let old_line_start = old_line.range.start;
@@ -478,6 +484,24 @@ fn try_update_note_parse_incremental(
     let new_clean_line = new_raw_line.strip_suffix('\r').unwrap_or(new_raw_line);
     let new_clean_end = old_line_start + new_clean_line.len();
     let old_clean_line = old_text.get(old_line_start..old_clean_end).unwrap_or("");
+
+    let prev_touches_table = line_idx > 0
+        && (cached.doc.lines[line_idx - 1].kind.is_table()
+            || old_text
+                .get(cached.doc.lines[line_idx - 1].range.clone())
+                .is_some_and(|l| l.contains('|')));
+    let next_touches_table = line_idx + 1 < cached.doc.lines.len()
+        && (cached.doc.lines[line_idx + 1].kind.is_table()
+            || old_text
+                .get(cached.doc.lines[line_idx + 1].range.clone())
+                .is_some_and(|l| l.contains('|')));
+    if prev_touches_table
+        || next_touches_table
+        || old_clean_line.contains('|')
+        || new_clean_line.contains('|')
+    {
+        return false;
+    }
 
     let Some((new_kind, new_prefix_range, new_body_start)) =
         classify_non_fence_line(new_clean_line, old_line_start, new_clean_end)
@@ -651,6 +675,9 @@ fn try_update_note_parse_incremental(
                 | LineKind::CodeFence
                 | LineKind::Comment
                 | LineKind::HorizontalRule
+                | LineKind::TableHeader
+                | LineKind::TableDelimiter
+                | LineKind::TableRow
         ) {
             0
         } else {
@@ -988,6 +1015,9 @@ pub fn compute_blocks_for_parsed(
         blocks[i] = match line.kind {
             LineKind::CodeFence | LineKind::CodeBlockBody => Block::Code,
             LineKind::BlockQuote => Block::Quote,
+            LineKind::TableHeader | LineKind::TableDelimiter | LineKind::TableRow => {
+                Block::Paragraph
+            }
             _ => {
                 if let Some(item) = list_lines.get(i) {
                     if item.marker == Some(LineMarkerKind::Bullet) {
@@ -1018,7 +1048,7 @@ pub fn compute_blocks_for_text(
     let skip_first_line = parse_header(text, settings).kind.is_some();
     let doc = parse_document(text, skip_first_line, is_code_note);
     let list_lines =
-        parse_list_lines_with_fences(text, is_list_note, is_code_note, settings, &doc.fences);
+        parse_list_lines_with_doc(text, is_list_note, is_code_note, settings, &doc);
     compute_blocks_for_parsed(is_code_note, &doc, &list_lines)
 }
 
@@ -1281,6 +1311,10 @@ fn build_note_decorations_cached(
     let accent1 = hex_to_color(&theme.accent1_main);
     let accent3 = hex_to_color(&theme.accent3_main);
     let inline_code_bg = hex_to_color_alpha(&theme.background_fade, 200);
+    let table_header_bg = hex_to_color_alpha(&theme.type_highlight, 22);
+    let table_row_alt_bg = hex_to_color_alpha(&theme.type_highlight, 11);
+
+    const TABLE_DIVIDER_POOL: &str = "────────────────────────────────────────────────";
 
     let find_bg = hex_to_color_alpha(&theme.accent1_main, 72);
     let active_find_bg = hex_to_color_alpha(&theme.accent5_main, 145);
@@ -1314,6 +1348,11 @@ fn build_note_decorations_cached(
 
     let mut inline_span_cursor = 0usize;
     let mut conceal_cursor = 0usize;
+    let mut code_span_cursor = 0usize;
+    let mut doc_link_cursor = 0usize;
+    let mut doc_image_cursor = 0usize;
+    let mut table_row_idx = 0usize;
+    let mut table_pipe_buf: Vec<usize> = Vec::new();
     let mut fallback_inline_buf = String::new();
 
     for line in &doc.lines {
@@ -1322,6 +1361,10 @@ fn build_note_decorations_cached(
         let clean_end = line.range.end;
         let clean_line = text.get(line.range.clone()).unwrap_or("");
         let clean_len = clean_line.len();
+
+        if !line.kind.is_table() {
+            table_row_idx = 0;
+        }
 
         // Line 0 keyword header
         if line_idx == 0 && header.kind.is_some() {
@@ -1396,6 +1439,59 @@ fn build_note_decorations_cached(
             continue;
         }
 
+        // GFM table delimiter rows (`| --- | ---: |`)
+        if line.kind == LineKind::TableDelimiter {
+            table_row_idx = 0;
+            let lead_ws = clean_len - clean_line.trim_start().len();
+            let trimmed = clean_line[lead_ws..].trim_end();
+            if !trimmed.is_empty() {
+                let delim_range = (line_start + lead_ws)..(line_start + lead_ws + trimmed.len());
+                if !caret_intersects(caret_selection, &line.range) {
+                    let header_chars = line_idx
+                        .checked_sub(1)
+                        .and_then(|pi| doc.lines.get(pi))
+                        .and_then(|pl| text.get(pl.range.clone()))
+                        .map_or(0, |h| h.trim().chars().count());
+                    let divider_chars = header_chars.max(trimmed.chars().count()).clamp(12, 48);
+                    let divider_bytes = divider_chars * '─'.len_utf8();
+                    deco.replacements.push((
+                        delim_range.clone(),
+                        TABLE_DIVIDER_POOL[..divider_bytes].to_owned(),
+                    ));
+                    deco.spans
+                        .push(Span::new(delim_range.start, delim_range.end).color(fg_superlight));
+                } else {
+                    deco.spans
+                        .push(Span::new(delim_range.start, delim_range.end).color(fg_subtle));
+                }
+            }
+            continue;
+        }
+
+        let is_table_header = line.kind == LineKind::TableHeader;
+        let is_table_row = line.kind == LineKind::TableRow;
+        if is_table_header {
+            table_row_idx = 0;
+            if clean_len > 0 {
+                deco.line_fills.push(
+                    LineFill::new(line_start, clean_end)
+                        .bg(table_header_bg)
+                        .radius(4.0)
+                        .outset(6.0, 1.0),
+                );
+            }
+        } else if is_table_row {
+            if table_row_idx % 2 == 1 && clean_len > 0 {
+                deco.line_fills.push(
+                    LineFill::new(line_start, clean_end)
+                        .bg(table_row_alt_bg)
+                        .radius(3.0)
+                        .outset(6.0, 0.5),
+                );
+            }
+            table_row_idx += 1;
+        }
+
         // Headings (1..=6) and blockquotes: cursor-aware prefix conceal / dim
         let heading_px = match line.kind {
             LineKind::Heading(1) => Some(base_px * 1.40),
@@ -1428,56 +1524,58 @@ fn build_note_decorations_cached(
         let mut is_checked_item = false;
         let mut body_offset_in_line = 0usize;
 
-        if let Some(parsed) = list_lines.get(line_idx) {
-            match &parsed.marker {
-                Some(LineMarkerKind::Bullet) => {
-                    let prefix_len = clean_len.saturating_sub(parsed.text.len());
-                    if prefix_len > 0 {
-                        deco.concealed.push(line_start..(line_start + prefix_len));
-                        body_offset_in_line = prefix_len;
-                    }
-                }
-                Some(LineMarkerKind::Checkbox { checked }) => {
-                    is_checked_item = *checked;
-                    let prefix_len = clean_len.saturating_sub(parsed.text.len());
-                    let indent_len = clean_line
-                        .bytes()
-                        .take_while(|&b| b == b' ' || b == b'\t')
-                        .count();
-                    if prefix_len > indent_len {
-                        let range = (line_start + indent_len)..(line_start + prefix_len);
-                        let glyph = if *checked { "☑ " } else { "☐ " };
-                        deco.replacements.push((range.clone(), glyph.to_owned()));
-                        deco.spans.push(
-                            Span::new(range.start, range.end)
-                                .color(if *checked { accent1 } else { fg_subtle }),
-                        );
-                        deco.checkbox_hits.push((range, line_idx));
-                        body_offset_in_line = prefix_len;
-                    }
-                }
-                Some(LineMarkerKind::Numbered { display_label, .. }) => {
-                    let prefix_len = clean_len.saturating_sub(parsed.text.len());
-                    let indent_len = clean_line
-                        .bytes()
-                        .take_while(|&b| b == b' ' || b == b'\t')
-                        .count();
-                    if prefix_len > indent_len {
-                        let marker_range = (line_start + indent_len)..(line_start + prefix_len);
-                        deco.spans.push(
-                            Span::new(marker_range.start, marker_range.end).color(fg_subtle),
-                        );
-                        let raw_trimmed = clean_line[indent_len..prefix_len].trim();
-                        if raw_trimmed != display_label.as_str()
-                            && !caret_intersects(caret_selection, &marker_range)
-                        {
-                            deco.replacements
-                                .push((marker_range, format!("{display_label} ")));
+        if !line.kind.is_table() {
+            if let Some(parsed) = list_lines.get(line_idx) {
+                match &parsed.marker {
+                    Some(LineMarkerKind::Bullet) => {
+                        let prefix_len = clean_len.saturating_sub(parsed.text.len());
+                        if prefix_len > 0 {
+                            deco.concealed.push(line_start..(line_start + prefix_len));
+                            body_offset_in_line = prefix_len;
                         }
-                        body_offset_in_line = prefix_len;
                     }
+                    Some(LineMarkerKind::Checkbox { checked }) => {
+                        is_checked_item = *checked;
+                        let prefix_len = clean_len.saturating_sub(parsed.text.len());
+                        let indent_len = clean_line
+                            .bytes()
+                            .take_while(|&b| b == b' ' || b == b'\t')
+                            .count();
+                        if prefix_len > indent_len {
+                            let range = (line_start + indent_len)..(line_start + prefix_len);
+                            let glyph = if *checked { "☑ " } else { "☐ " };
+                            deco.replacements.push((range.clone(), glyph.to_owned()));
+                            deco.spans.push(
+                                Span::new(range.start, range.end)
+                                    .color(if *checked { accent1 } else { fg_subtle }),
+                            );
+                            deco.checkbox_hits.push((range, line_idx));
+                            body_offset_in_line = prefix_len;
+                        }
+                    }
+                    Some(LineMarkerKind::Numbered { display_label, .. }) => {
+                        let prefix_len = clean_len.saturating_sub(parsed.text.len());
+                        let indent_len = clean_line
+                            .bytes()
+                            .take_while(|&b| b == b' ' || b == b'\t')
+                            .count();
+                        if prefix_len > indent_len {
+                            let marker_range = (line_start + indent_len)..(line_start + prefix_len);
+                            deco.spans.push(
+                                Span::new(marker_range.start, marker_range.end).color(fg_subtle),
+                            );
+                            let raw_trimmed = clean_line[indent_len..prefix_len].trim();
+                            if raw_trimmed != display_label.as_str()
+                                && !caret_intersects(caret_selection, &marker_range)
+                            {
+                                deco.replacements
+                                    .push((marker_range, format!("{display_label} ")));
+                            }
+                            body_offset_in_line = prefix_len;
+                        }
+                    }
+                    None => {}
                 }
-                None => {}
             }
         }
 
@@ -1513,8 +1611,10 @@ fn build_note_decorations_cached(
             conceal_cursor += 1;
         }
 
+        let line_has_caret = caret_intersects(caret_selection, &line.range);
+        let concealed_start_idx = deco.concealed.len();
+
         if body_abs_start < clean_end {
-            let line_has_caret = caret_intersects(caret_selection, &line.range);
             let list_inline_owned;
             let (line_spans, line_conceal_groups): (&[StyledSpan], &[ConcealGroup]) =
                 if body_offset_in_line > 0 {
@@ -1538,7 +1638,6 @@ fn build_note_decorations_cached(
                     )
                 };
 
-            let concealed_start_idx = deco.concealed.len();
             for group in line_conceal_groups {
                 if !line_has_caret || !caret_intersects(caret_selection, &group.reveal_range) {
                     for r in &group.conceal_ranges {
@@ -1574,6 +1673,7 @@ fn build_note_decorations_cached(
                 let abs_e = sp.range.end;
                 let has_custom_style = heading_px.is_some()
                     || is_blockquote
+                    || is_table_header
                     || is_checked_item
                     || sp.style.bold
                     || sp.style.italic
@@ -1585,7 +1685,7 @@ fn build_note_decorations_cached(
                     if let Some(h_px) = heading_px {
                         span = span.size(h_px).bold();
                     }
-                    if sp.style.bold {
+                    if sp.style.bold || is_table_header {
                         span = span.bold();
                     }
                     if sp.style.italic || is_blockquote {
@@ -1595,7 +1695,7 @@ fn build_note_decorations_cached(
                         span = span.color(fg_subtle_plus).bg(inline_code_bg, 2.0);
                     } else if is_checked_item {
                         span = span.color(fg_light);
-                    } else if heading_px.is_some() {
+                    } else if heading_px.is_some() || is_table_header {
                         span = span.color(fg_highlight);
                     } else if is_blockquote {
                         span = span.color(fg_subtle_plus);
@@ -1623,6 +1723,128 @@ fn build_note_decorations_cached(
                     tail = tail.size(h_px);
                 }
                 deco.spans.push(tail);
+            }
+        }
+
+        // GFM table pipe decorations (cursor-aware: hide outer pipes + clean `│` inner separators
+        // away from caret; reveal raw `|` syntax whenever caret intersects the row)
+        if is_table_header || is_table_row {
+            while code_span_cursor < doc.inline_code_spans.len()
+                && doc.inline_code_spans[code_span_cursor].0.end <= line_start
+            {
+                code_span_cursor += 1;
+            }
+            let cs_start = code_span_cursor;
+            while code_span_cursor < doc.inline_code_spans.len()
+                && doc.inline_code_spans[code_span_cursor].0.start < clean_end
+            {
+                code_span_cursor += 1;
+            }
+            let line_code_spans = &doc.inline_code_spans[cs_start..code_span_cursor];
+
+            while doc_link_cursor < doc.links.len()
+                && doc.links[doc_link_cursor].full_range.end <= line_start
+            {
+                doc_link_cursor += 1;
+            }
+            let dl_start = doc_link_cursor;
+            while doc_link_cursor < doc.links.len()
+                && doc.links[doc_link_cursor].full_range.start < clean_end
+            {
+                doc_link_cursor += 1;
+            }
+            let line_doc_links = &doc.links[dl_start..doc_link_cursor];
+
+            while doc_image_cursor < doc.images.len()
+                && doc.images[doc_image_cursor].full_range.end <= line_start
+            {
+                doc_image_cursor += 1;
+            }
+            let di_start = doc_image_cursor;
+            while doc_image_cursor < doc.images.len()
+                && doc.images[doc_image_cursor].full_range.start < clean_end
+            {
+                doc_image_cursor += 1;
+            }
+            let line_doc_images = &doc.images[di_start..doc_image_cursor];
+
+            let inline_concealed_end = deco.concealed.len();
+            let range_overlaps_inline = |s: usize, e: usize, concealed_slice: &[Range<usize>]| -> bool {
+                concealed_slice.iter().any(|r| r.start < e && s < r.end)
+                    || line_code_spans.iter().any(|(o, _)| o.start < e && s < o.end)
+                    || line_doc_links
+                        .iter()
+                        .any(|l| l.full_range.start < e && s < l.full_range.end)
+                    || line_doc_images
+                        .iter()
+                        .any(|im| im.full_range.start < e && s < im.full_range.end)
+            };
+
+            let push_pipe_span = |spans: &mut Vec<Span>, pipe_abs: usize, color: Color| {
+                let mut sp = Span::new(pipe_abs, pipe_abs + 1).color(color);
+                if is_table_header {
+                    sp = sp.weight(400.0);
+                }
+                spans.push(sp);
+            };
+
+            if let Some(pipes) = parse_table_row_pipes_into(clean_line, &mut table_pipe_buf) {
+                let bytes = clean_line.as_bytes();
+                let pipe_color = if line_has_caret { fg_subtle } else { fg_superlight };
+                let mut lead_conceal_end: Option<usize> = None;
+
+                if let Some(lp_rel) = pipes.leading_pipe {
+                    let lp_abs = line_start + lp_rel;
+                    if !line_has_caret {
+                        let inline_c = &deco.concealed[concealed_start_idx..inline_concealed_end];
+                        let want_space = lp_rel + 1 < clean_len
+                            && bytes[lp_rel + 1] == b' '
+                            && !pipes.trailing_pipe.is_some_and(|tp| tp == lp_rel + 1)
+                            && !table_pipe_buf.first().is_some_and(|&ip| ip == lp_rel + 1);
+                        let wide_end = if want_space { lp_abs + 2 } else { lp_abs + 1 };
+                        if !range_overlaps_inline(lp_abs, wide_end, inline_c) {
+                            deco.concealed.push(lp_abs..wide_end);
+                            lead_conceal_end = Some(wide_end);
+                        } else if !range_overlaps_inline(lp_abs, lp_abs + 1, inline_c) {
+                            deco.concealed.push(lp_abs..(lp_abs + 1));
+                            lead_conceal_end = Some(lp_abs + 1);
+                        }
+                    } else {
+                        push_pipe_span(&mut deco.spans, lp_abs, pipe_color);
+                    }
+                }
+
+                for &ip_rel in &table_pipe_buf {
+                    let ip_abs = line_start + ip_rel;
+                    let inline_c = &deco.concealed[concealed_start_idx..inline_concealed_end];
+                    if range_overlaps_inline(ip_abs, ip_abs + 1, inline_c) {
+                        continue;
+                    }
+                    if !line_has_caret {
+                        deco.replacements
+                            .push((ip_abs..(ip_abs + 1), "│".to_owned()));
+                    }
+                    push_pipe_span(&mut deco.spans, ip_abs, pipe_color);
+                }
+
+                if let Some(tp_rel) = pipes.trailing_pipe {
+                    let tp_abs = line_start + tp_rel;
+                    if !line_has_caret {
+                        let inline_c = &deco.concealed[concealed_start_idx..inline_concealed_end];
+                        let want_space = tp_rel > 0
+                            && bytes[tp_rel - 1] == b' '
+                            && lead_conceal_end.is_none_or(|le| tp_abs > le)
+                            && !table_pipe_buf.last().is_some_and(|&ip| ip + 1 == tp_rel);
+                        let wide_start = if want_space { tp_abs - 1 } else { tp_abs };
+                        if !range_overlaps_inline(wide_start, tp_abs + 1, inline_c) {
+                            deco.concealed.push(wide_start..(tp_abs + 1));
+                        } else if !range_overlaps_inline(tp_abs, tp_abs + 1, inline_c) {
+                            deco.concealed.push(tp_abs..(tp_abs + 1));
+                        }
+                    } else {
+                        push_pipe_span(&mut deco.spans, tp_abs, pipe_color);
+                    }
+                }
             }
         }
 
@@ -4232,6 +4454,221 @@ mod tests {
                 inc.math_eval.as_ref().map(|m| &m.line_results),
                 full.math_eval.as_ref().map(|m| &m.line_results),
             );
+        }
+    }
+
+    #[test]
+    fn gfm_table_live_preview_decorates_and_reveals_under_caret_without_overlap() {
+        let settings = Settings::default();
+        let themes = ThemeRegistry::new(std::env::temp_dir().join("rustnotes-ed-test-themes"));
+        let theme = themes.resolve("Shadow Moss");
+        let text = concat!(
+            "Intro line\n",
+            "| 項目 | Status | Link |\n",
+            "| :--- | :---: | ---: |\n",
+            "| **Bold** | `a | b` | [Docs](https://example.com) |\n",
+            "| *Ital* | a \\| b | https://rust-lang.org/learn/guide |\n",
+            "Tail line"
+        );
+        let header = parse_header(text, &settings);
+        let doc = parse_document(text, false, false);
+        let list_lines = parse_list_lines_with_doc(text, false, false, &settings, &doc);
+        let links = detect_links_from_doc(text, &doc, false);
+        let expanded = HashSet::new();
+        let find_bold_range = {
+            let s = text.find("Bold").unwrap();
+            s..(s + 4)
+        };
+
+        let assert_ranges_valid_and_disjoint = |deco: &NoteDecorations| {
+            let mut combined: Vec<Range<usize>> = Vec::new();
+            for r in &deco.concealed {
+                assert!(
+                    r.start < r.end
+                        && r.end <= text.len()
+                        && text.is_char_boundary(r.start)
+                        && text.is_char_boundary(r.end),
+                    "invalid concealed range {r:?}"
+                );
+                combined.push(r.clone());
+            }
+            for (r, _) in &deco.replacements {
+                assert!(
+                    r.start < r.end
+                        && r.end <= text.len()
+                        && text.is_char_boundary(r.start)
+                        && text.is_char_boundary(r.end),
+                    "invalid replacement range {r:?}"
+                );
+                combined.push(r.clone());
+            }
+            combined.sort_by_key(|r| (r.start, r.end));
+            for w in combined.windows(2) {
+                assert!(
+                    w[0].end <= w[1].start,
+                    "overlapping conceal/replacement ranges: {:?} and {:?}",
+                    w[0],
+                    w[1]
+                );
+            }
+        };
+
+        // 1. Caret away from table (on "Intro line")
+        let away = build_note_decorations(
+            text,
+            &settings,
+            theme,
+            &header,
+            &doc,
+            &list_lines,
+            &links,
+            (0, 0),
+            &expanded,
+            None,
+            None,
+            std::slice::from_ref(&find_bold_range),
+            Some(&find_bold_range),
+        );
+        assert_ranges_valid_and_disjoint(&away);
+
+        // Header + odd row (row index 1) get LineFills
+        assert_eq!(
+            away.line_fills.len(),
+            2,
+            "expected header + odd body row line_fills, got {:?}",
+            away.line_fills
+        );
+        // Delimiter replaced by box-drawing hairline
+        assert!(
+            away.replacements
+                .iter()
+                .any(|(r, rep)| r == &doc.lines[2].range && rep.chars().all(|c| c == '─')),
+            "delimiter row must be replaced with hairline divider: {:?}",
+            away.replacements
+        );
+        // Inner pipes replaced with `│` (and pipe inside inline code `` `a | b` `` NOT replaced!)
+        let code_pipe_pos = text.find("`a | b`").unwrap() + 3;
+        assert!(
+            !away
+                .replacements
+                .iter()
+                .any(|(r, _)| r.start == code_pipe_pos),
+            "pipe inside inline code span must not be replaced"
+        );
+        assert!(
+            away.replacements.iter().any(|(_, rep)| rep == "│"),
+            "inner pipes must render as '│'"
+        );
+        // Find highlight preserved inside table cell
+        assert_eq!(away.highlights.len(), 1);
+        // Links detected inside table cells (markdown link + bare URL)
+        assert_eq!(links.len(), 2);
+
+        // 2. Caret on delimiter line reveals raw `| :--- | :---: | ---: |`
+        let delim_pos = doc.lines[2].range.start + 2;
+        let on_delim = build_note_decorations(
+            text,
+            &settings,
+            theme,
+            &header,
+            &doc,
+            &list_lines,
+            &links,
+            (delim_pos, delim_pos),
+            &expanded,
+            None,
+            None,
+            &[],
+            None,
+        );
+        assert_ranges_valid_and_disjoint(&on_delim);
+        assert!(
+            !on_delim
+                .replacements
+                .iter()
+                .any(|(r, _)| r == &doc.lines[2].range),
+            "delimiter row must reveal raw syntax under caret"
+        );
+
+        // 3. Caret on header line reveals raw outer and inner `|` pipes
+        let hdr_pos = doc.lines[1].range.start + 4;
+        let on_hdr = build_note_decorations(
+            text,
+            &settings,
+            theme,
+            &header,
+            &doc,
+            &list_lines,
+            &links,
+            (hdr_pos, hdr_pos),
+            &expanded,
+            None,
+            None,
+            &[],
+            None,
+        );
+        assert_ranges_valid_and_disjoint(&on_hdr);
+        assert!(
+            !on_hdr
+                .replacements
+                .iter()
+                .any(|(r, _)| r.start >= doc.lines[1].range.start && r.end <= doc.lines[1].range.end),
+            "header pipes must reveal raw '|' under caret"
+        );
+        assert!(
+            !on_hdr
+                .concealed
+                .iter()
+                .any(|r| r.start >= doc.lines[1].range.start && r.end <= doc.lines[1].range.end),
+            "header outer pipes must reveal under caret"
+        );
+    }
+
+    #[test]
+    fn incremental_edit_falls_back_cleanly_for_table_edits() {
+        let settings = Settings::default();
+        let rates = BTreeMap::new();
+        let note_id = NoteId::new();
+        let initial = concat!(
+            "Notes\n",
+            "| Key | Val |\n",
+            "| --- | --- |\n",
+            "| one | 1 |\n",
+            "After table\n",
+        );
+
+        let mut pane = NotePaneState::new("primary");
+        let edits = [
+            // Break delimiter row so table dissolves back to Normal
+            initial.replace("| --- | --- |", "| --- | foo |"),
+            // Edit a table body row
+            initial.replace("| one | 1 |", "| **one** | `1` |"),
+            // Turn line after table into a new TableRow
+            initial.replace("After table", "| two | 2 |"),
+            // Change column count of header so table dissolves
+            initial.replace("| Key | Val |", "| Key | Val | Extra |"),
+        ];
+
+        for next_text in edits {
+            pane.cached_parse = None;
+            pane.edit.text = initial.to_owned();
+            pane.ensure_parse_cache(&note_id, &settings, &rates);
+
+            pane.edit.text = next_text.clone();
+            pane.update_parse_cache_for_edit(&note_id, initial, &settings, &rates);
+            let inc = pane.cached_parse.as_ref().expect("updated cache").clone();
+            let full = compute_note_parse(
+                &note_id,
+                &next_text,
+                hash_text(&next_text),
+                settings_parse_fingerprint(&settings, &rates),
+                &settings,
+                &rates,
+            );
+            assert_eq!(inc.doc.lines, full.doc.lines);
+            assert_eq!(inc.doc.inline_spans, full.doc.inline_spans);
+            assert_eq!(inc.list_lines, full.list_lines);
+            assert_eq!(inc.links.as_ref(), full.links.as_ref());
         }
     }
 }

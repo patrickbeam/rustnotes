@@ -165,7 +165,7 @@ fn scan_line_for_bare_urls(
                 while end < stop_limit {
                     let b = bytes[end];
                     if b.is_ascii_whitespace()
-                        || matches!(b, b'<' | b'>' | b'"' | b'\'' | b'`')
+                        || matches!(b, b'<' | b'>' | b'"' | b'\'' | b'`' | b'|')
                     {
                         break;
                     }
@@ -226,7 +226,11 @@ pub fn detect_links_from_doc(
     for line in &doc.lines {
         if !matches!(
             line.kind,
-            LineKind::Normal | LineKind::Heading(_) | LineKind::BlockQuote
+            LineKind::Normal
+                | LineKind::Heading(_)
+                | LineKind::BlockQuote
+                | LineKind::TableHeader
+                | LineKind::TableRow
         ) {
             continue;
         }

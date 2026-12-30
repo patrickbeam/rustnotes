@@ -1,6 +1,7 @@
 use crate::domain::settings::{CheckedItemAction, ListStyle, Settings};
 use crate::engine::markdown::{
-    classify_line, find_code_fence_blocks_detailed, CodeFenceBlock, LineKind,
+    classify_line, find_code_fence_blocks_detailed, CodeFenceBlock, LineKind, ParsedDocument,
+    ParsedLine,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,6 +77,9 @@ fn is_non_list_rest(rest: &str) -> bool {
                 | LineKind::BlockQuote
                 | LineKind::HorizontalRule
                 | LineKind::CodeFence
+                | LineKind::TableHeader
+                | LineKind::TableDelimiter
+                | LineKind::TableRow
         )
 }
 
@@ -307,12 +311,47 @@ pub fn parse_list_lines(
     parse_list_lines_with_fences(content, is_list_keyword, is_code_keyword, settings, &fences)
 }
 
+pub fn parse_list_lines_with_doc(
+    content: &str,
+    is_list_keyword: bool,
+    is_code_keyword: bool,
+    settings: &Settings,
+    doc: &ParsedDocument,
+) -> Vec<ParsedListLine> {
+    parse_list_lines_internal(
+        content,
+        is_list_keyword,
+        is_code_keyword,
+        settings,
+        &doc.fences,
+        Some(&doc.lines),
+    )
+}
+
 pub fn parse_list_lines_with_fences(
     content: &str,
     is_list_keyword: bool,
     is_code_keyword: bool,
     settings: &Settings,
     fences: &[CodeFenceBlock],
+) -> Vec<ParsedListLine> {
+    parse_list_lines_internal(
+        content,
+        is_list_keyword,
+        is_code_keyword,
+        settings,
+        fences,
+        None,
+    )
+}
+
+fn parse_list_lines_internal(
+    content: &str,
+    is_list_keyword: bool,
+    is_code_keyword: bool,
+    settings: &Settings,
+    fences: &[CodeFenceBlock],
+    doc_lines: Option<&[ParsedLine]>,
 ) -> Vec<ParsedListLine> {
     if content.is_empty() {
         return Vec::new();
@@ -358,7 +397,10 @@ pub fn parse_list_lines_with_fences(
         let in_fence = fence_cursor < fences.len()
             && line_index >= fences[fence_cursor].start_line
             && line_index <= fences[fence_cursor].end_line;
-        if in_fence {
+        let is_table_line = doc_lines
+            .and_then(|lines| lines.get(line_index))
+            .is_some_and(|l| l.kind.is_table());
+        if in_fence || is_table_line {
             implicit_num_stack.clear();
             out.push(ParsedListLine {
                 line_index,
