@@ -1,4 +1,7 @@
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
+use std::sync::OnceLock;
 
 use crate::domain::settings::Settings;
 use crate::engine::keyword::parse_header;
@@ -269,8 +272,18 @@ pub fn parse_locale_number(raw: &str) -> Option<f64> {
     let has_dot = s.contains('.');
     let has_comma = s.contains(',');
 
+    if !has_dot && !has_comma {
+        return s.parse::<f64>().ok().filter(|v| v.is_finite());
+    }
+    if has_dot && !has_comma {
+        let first_dot = s.find('.').unwrap();
+        if !s[first_dot + 1..].contains('.') {
+            return s.parse::<f64>().ok().filter(|v| v.is_finite());
+        }
+    }
+
     let normalized = match (has_dot, has_comma) {
-        (false, false) => s.to_string(),
+        (false, false) => unreachable!(),
         (true, true) => {
             let last_dot = s.rfind('.')?;
             let last_comma = s.rfind(',')?;
@@ -356,12 +369,78 @@ pub fn evaluate_math_note(content: &str, ctx: &MathContext) -> MathEvaluation {
     evaluate_math_note_with_start(content, header.body_start_line, ctx)
 }
 
+#[derive(Default)]
+pub(crate) struct VarLookup {
+    single_word: HashMap<String, f64>,
+    multi_word: Vec<(String, f64)>,
+}
+
+impl VarLookup {
+    pub(crate) fn insert(&mut self, name: &str, value: f64) {
+        if !name.is_empty() && name.chars().all(is_word_char) {
+            self.single_word.insert(name.to_lowercase(), value);
+        } else {
+            if let Some(entry) = self
+                .multi_word
+                .iter_mut()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            {
+                entry.1 = value;
+            } else {
+                self.multi_word.push((name.to_owned(), value));
+                self.multi_word
+                    .sort_by_key(|b| std::cmp::Reverse(b.0.len()));
+            }
+        }
+    }
+
+    fn from_map(vars: &BTreeMap<String, f64>) -> Self {
+        let mut lookup = Self::default();
+        for (k, &v) in vars {
+            lookup.insert(k, v);
+        }
+        lookup
+    }
+
+    fn is_empty(&self) -> bool {
+        self.single_word.is_empty() && self.multi_word.is_empty()
+    }
+
+    fn get_single_word_ci(&self, word: &str) -> Option<f64> {
+        if self.single_word.is_empty() {
+            return None;
+        }
+        if word.is_ascii() && word.len() <= 64 {
+            let mut buf = [0u8; 64];
+            for (dst, &src) in buf.iter_mut().zip(word.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            let key = std::str::from_utf8(&buf[..word.len()]).ok()?;
+            return self.single_word.get(key).copied();
+        }
+        let lower = word.to_lowercase();
+        self.single_word.get(&lower).copied()
+    }
+
+    fn contains_ci(&self, name: &str) -> bool {
+        if !name.is_empty() && name.chars().all(is_word_char) {
+            self.get_single_word_ci(name).is_some()
+        } else {
+            self.multi_word
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case(name))
+        }
+    }
+}
+
 pub fn evaluate_math_note_with_start(
     content: &str,
     body_start_line: usize,
     ctx: &MathContext,
 ) -> MathEvaluation {
     let mut eval = MathEvaluation::default();
+    let mut var_lookup = VarLookup::default();
+    let mut canonical_names: HashMap<String, String> = HashMap::new();
     let mut last_ans: Option<f64> = None;
     let mut running_total = 0.0_f64;
 
@@ -370,10 +449,10 @@ pub fn evaluate_math_note_with_start(
             continue;
         }
 
-        if let Some(res) = evaluate_single_line(
+        if let Some(res) = evaluate_single_line_with_lookup(
             line_index,
             line,
-            &eval.variables,
+            &var_lookup,
             last_ans,
             running_total,
             ctx,
@@ -383,17 +462,15 @@ pub fn evaluate_math_note_with_start(
                 running_total += res.value;
             }
             if let Some(ref var_name) = res.variable_name {
-                if let Some(existing) = eval
-                    .variable_order
-                    .iter()
-                    .find(|k| k.eq_ignore_ascii_case(var_name))
-                    .cloned()
-                {
-                    eval.variables.insert(existing, res.value);
+                let lower = var_name.to_ascii_lowercase();
+                if let Some(existing) = canonical_names.get(&lower) {
+                    eval.variables.insert(existing.clone(), res.value);
                 } else {
+                    canonical_names.insert(lower, var_name.clone());
                     eval.variables.insert(var_name.clone(), res.value);
                     eval.variable_order.push(var_name.clone());
                 }
+                var_lookup.insert(var_name, res.value);
             }
             eval.line_results.insert(line_index, res);
         }
@@ -406,6 +483,18 @@ pub fn evaluate_single_line(
     line_index: usize,
     line: &str,
     vars: &BTreeMap<String, f64>,
+    last_ans: Option<f64>,
+    running_total: f64,
+    ctx: &MathContext,
+) -> Option<MathLineResult> {
+    let lookup = VarLookup::from_map(vars);
+    evaluate_single_line_with_lookup(line_index, line, &lookup, last_ans, running_total, ctx)
+}
+
+pub(crate) fn evaluate_single_line_with_lookup(
+    line_index: usize,
+    line: &str,
+    vars: &VarLookup,
     last_ans: Option<f64>,
     running_total: f64,
     ctx: &MathContext,
@@ -551,63 +640,145 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-fn substitute_variables(
-    expr: &str,
-    vars: &BTreeMap<String, f64>,
+fn substitute_variables<'a>(
+    expr: &'a str,
+    vars: &VarLookup,
     last_ans: Option<f64>,
     ans_keyword: &str,
-) -> String {
-    let mut entries: Vec<(String, f64)> = vars.iter().map(|(k, &v)| (k.clone(), v)).collect();
+) -> Cow<'a, str> {
+    let ans_kw = ans_keyword.trim();
+    let ans_val_if_unused = if !ans_kw.is_empty() && !vars.contains_ci(ans_kw) {
+        last_ans
+    } else {
+        None
+    };
 
-    if let Some(ans_val) = last_ans {
-        let kw = ans_keyword.trim();
-        if !kw.is_empty() && !entries.iter().any(|(k, _)| k.eq_ignore_ascii_case(kw)) {
-            entries.push((kw.to_string(), ans_val));
-        }
+    if vars.is_empty() && ans_val_if_unused.is_none() {
+        return Cow::Borrowed(expr);
     }
 
-    if entries.is_empty() {
-        return expr.to_string();
+    let ans_is_single_word =
+        ans_val_if_unused.is_some() && ans_kw.chars().all(is_word_char);
+
+    if vars.multi_word.is_empty()
+        && (ans_val_if_unused.is_none() || ans_is_single_word)
+        && !expr
+            .bytes()
+            .any(|b| b.is_ascii_alphabetic() || b == b'_' || !b.is_ascii())
+    {
+        return Cow::Borrowed(expr);
     }
 
-    entries.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-
-    let mut out = String::with_capacity(expr.len());
-    let mut idx = 0;
+    let mut out: Option<String> = None;
+    let mut copied_up_to = 0usize;
+    let mut idx = 0usize;
+    let mut prev_is_word = false;
 
     while idx < expr.len() {
-        let prev_is_word = expr[..idx].chars().next_back().is_some_and(is_word_char);
-        let mut matched = false;
-
         if !prev_is_word {
             let slice = &expr[idx..];
-            for (name, val) in &entries {
-                if let Some(byte_len) = match_case_insensitive_prefix(slice, name) {
-                    let next_idx = idx + byte_len;
-                    let next_is_word = expr[next_idx..].chars().next().is_some_and(is_word_char);
-                    if !next_is_word {
-                        let clean = if *val == 0.0 { 0.0 } else { *val };
-                        if clean < 0.0 {
-                            out.push_str(&format!("({clean})"));
-                        } else {
-                            out.push_str(&format!("{clean}"));
+            let mut best_multi: Option<(usize, f64)> = None;
+
+            if !vars.multi_word.is_empty() {
+                for (name, val) in &vars.multi_word {
+                    if let Some(byte_len) = match_case_insensitive_prefix(slice, name) {
+                        let next_idx = idx + byte_len;
+                        let next_is_word =
+                            expr[next_idx..].chars().next().is_some_and(is_word_char);
+                        if !next_is_word {
+                            best_multi = Some((byte_len, *val));
+                            break;
                         }
-                        idx = next_idx;
-                        matched = true;
-                        break;
                     }
                 }
             }
+
+            if let Some(ans_val) = ans_val_if_unused {
+                if !ans_is_single_word {
+                    if let Some(byte_len) = match_case_insensitive_prefix(slice, ans_kw) {
+                        let next_idx = idx + byte_len;
+                        let next_is_word =
+                            expr[next_idx..].chars().next().is_some_and(is_word_char);
+                        if !next_is_word
+                            && best_multi.is_none_or(|(b_len, _)| byte_len > b_len)
+                        {
+                            best_multi = Some((byte_len, ans_val));
+                        }
+                    }
+                }
+            }
+
+            if let Some((byte_len, val)) = best_multi {
+                let next_idx = idx + byte_len;
+                let buf = out.get_or_insert_with(|| String::with_capacity(expr.len() + 16));
+                buf.push_str(&expr[copied_up_to..idx]);
+                let clean = if val == 0.0 { 0.0 } else { val };
+                if clean < 0.0 {
+                    let _ = write!(buf, "({clean})");
+                } else {
+                    let _ = write!(buf, "{clean}");
+                }
+                copied_up_to = next_idx;
+                prev_is_word = expr[idx..next_idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(is_word_char);
+                idx = next_idx;
+                continue;
+            }
+
+            let first_ch = slice.chars().next().unwrap();
+            if is_word_char(first_ch) {
+                let mut word_end = idx + first_ch.len_utf8();
+                for (rel, c) in expr[word_end..].char_indices() {
+                    if is_word_char(c) {
+                        word_end = idx + first_ch.len_utf8() + rel + c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                let word = &expr[idx..word_end];
+                let matched_val = vars.get_single_word_ci(word).or_else(|| {
+                    let ans_val = ans_val_if_unused?;
+                    if !ans_is_single_word {
+                        return None;
+                    }
+                    let eq = if word.is_ascii() && ans_kw.is_ascii() {
+                        word.eq_ignore_ascii_case(ans_kw)
+                    } else {
+                        word.to_lowercase() == ans_kw.to_lowercase()
+                    };
+                    eq.then_some(ans_val)
+                });
+                if let Some(val) = matched_val {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(expr.len() + 16));
+                    buf.push_str(&expr[copied_up_to..idx]);
+                    let clean = if val == 0.0 { 0.0 } else { val };
+                    if clean < 0.0 {
+                        let _ = write!(buf, "({clean})");
+                    } else {
+                        let _ = write!(buf, "{clean}");
+                    }
+                    copied_up_to = word_end;
+                }
+                prev_is_word = true;
+                idx = word_end;
+                continue;
+            }
         }
 
-        if !matched {
-            let ch = expr[idx..].chars().next().unwrap();
-            out.push(ch);
-            idx += ch.len_utf8();
-        }
+        let ch = expr[idx..].chars().next().unwrap();
+        prev_is_word = is_word_char(ch);
+        idx += ch.len_utf8();
     }
 
-    out
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&expr[copied_up_to..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(expr),
+    }
 }
 
 fn match_case_insensitive_prefix(haystack: &str, needle: &str) -> Option<usize> {
@@ -758,7 +929,7 @@ fn extract_trailing_currency_symbol<'a>(s: &'a str, ctx: &MathContext) -> Option
 
 fn try_implicit_currency_conversion(
     raw_expr: &str,
-    vars: &BTreeMap<String, f64>,
+    vars: &VarLookup,
     last_ans: Option<f64>,
     ctx: &MathContext,
 ) -> Option<(f64, String)> {
@@ -803,26 +974,34 @@ fn try_implicit_currency_conversion(
 }
 
 fn find_conversion_splits(expr: &str) -> Vec<(&str, &str)> {
+    let bytes = expr.as_bytes();
+    if bytes.len() <= 4 {
+        return Vec::new();
+    }
     let mut splits = Vec::new();
-    for sep in ["to", "in"] {
-        let bytes = expr.as_bytes();
-        let sep_len = sep.len();
-        if bytes.len() <= sep_len + 2 {
-            continue;
-        }
-        // Scan from right to left so `10 in in cm` splits on the last ` in `.
-        let mut i = bytes.len() - sep_len;
+    for sep in [b"to", b"in"] {
+        let mut i = bytes.len() - 2;
         while i > 0 {
-            if expr.is_char_boundary(i) && expr.is_char_boundary(i + sep_len) {
-                if expr[i..i + sep_len].eq_ignore_ascii_case(sep) {
-                    let prev_ws = expr[..i].chars().next_back().is_some_and(char::is_whitespace);
-                    let next_ws = expr[i + sep_len..].chars().next().is_some_and(char::is_whitespace);
-                    if prev_ws && next_ws {
-                        let lhs = expr[..i].trim();
-                        let rhs = expr[i + sep_len..].trim();
-                        if !lhs.is_empty() && !rhs.is_empty() {
-                            splits.push((lhs, rhs));
-                        }
+            if bytes[i].eq_ignore_ascii_case(&sep[0])
+                && bytes[i + 1].eq_ignore_ascii_case(&sep[1])
+                && expr.is_char_boundary(i)
+                && expr.is_char_boundary(i + 2)
+            {
+                let prev_ws = if bytes[i - 1].is_ascii() {
+                    bytes[i - 1].is_ascii_whitespace()
+                } else {
+                    expr[..i].chars().next_back().is_some_and(char::is_whitespace)
+                };
+                let next_ws = if i + 2 < bytes.len() && bytes[i + 2].is_ascii() {
+                    bytes[i + 2].is_ascii_whitespace()
+                } else {
+                    expr[i + 2..].chars().next().is_some_and(char::is_whitespace)
+                };
+                if prev_ws && next_ws {
+                    let lhs = expr[..i].trim();
+                    let rhs = expr[i + 2..].trim();
+                    if !lhs.is_empty() && !rhs.is_empty() {
+                        splits.push((lhs, rhs));
                     }
                 }
             }
@@ -834,7 +1013,7 @@ fn find_conversion_splits(expr: &str) -> Vec<(&str, &str)> {
 
 fn try_explicit_conversion(
     raw_expr: &str,
-    vars: &BTreeMap<String, f64>,
+    vars: &VarLookup,
     last_ans: Option<f64>,
     ctx: &MathContext,
 ) -> Option<(f64, String)> {
@@ -1331,20 +1510,52 @@ fn unit_table() -> &'static [(&'static str, UnitDef)] {
     TABLE
 }
 
-fn normalize_unit_key(raw: &str) -> String {
-    let collapsed: Vec<&str> = raw.split_whitespace().collect();
-    collapsed.join(" ").to_lowercase()
+fn unit_map() -> &'static HashMap<&'static str, UnitDef> {
+    static MAP: OnceLock<HashMap<&'static str, UnitDef>> = OnceLock::new();
+    MAP.get_or_init(|| unit_table().iter().copied().collect())
 }
 
 fn lookup_unit(raw: &str) -> Option<UnitDef> {
-    let key = normalize_unit_key(raw);
-    if key.is_empty() {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    unit_table()
-        .iter()
-        .find(|&&(name, _)| name == key)
-        .map(|&(_, def)| def)
+    let map = unit_map();
+    if trimmed.is_ascii() && trimmed.len() <= 64 {
+        let mut buf = [0u8; 64];
+        let mut len = 0usize;
+        let mut in_ws = false;
+        for &b in trimmed.as_bytes() {
+            if b.is_ascii_whitespace() {
+                if !in_ws {
+                    buf[len] = b' ';
+                    len += 1;
+                    in_ws = true;
+                }
+            } else {
+                buf[len] = b.to_ascii_lowercase();
+                len += 1;
+                in_ws = false;
+            }
+        }
+        let key = std::str::from_utf8(&buf[..len]).ok()?;
+        return map.get(key).copied();
+    }
+
+    let mut key = String::with_capacity(trimmed.len());
+    let mut first = true;
+    for part in trimmed.split_whitespace() {
+        if !first {
+            key.push(' ');
+        }
+        first = false;
+        for ch in part.chars() {
+            for lc in ch.to_lowercase() {
+                key.push(lc);
+            }
+        }
+    }
+    map.get(key.as_str()).copied()
 }
 
 fn split_lhs_unit<'a>(lhs: &'a str, category: UnitCategory) -> Option<(UnitDef, &'a str)> {
@@ -1465,6 +1676,9 @@ fn token_ends_value(tok: Option<&Token>) -> bool {
 }
 
 fn tokenize(input: &str) -> Option<Vec<Token>> {
+    if !input.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let chars: Vec<(usize, char)> = input.char_indices().collect();
     let n = chars.len();
     let mut i = 0;
@@ -1630,21 +1844,29 @@ fn tokenize(input: &str) -> Option<Vec<Token>> {
             }
             let end_byte = if end_idx < n { chars[end_idx].0 } else { input.len() };
             let word = &input[start_byte..end_byte];
-            let lower = word.to_ascii_lowercase();
 
-            if lower == "of" && matches!(tokens.last(), Some(Token::Percent)) {
+            if word.eq_ignore_ascii_case("of") && matches!(tokens.last(), Some(Token::Percent)) {
                 tokens.push(Token::Of);
-            } else if let Some(func) = match lower.as_str() {
-                "sqrt" => Some(FuncKind::Sqrt),
-                "cbrt" => Some(FuncKind::Cbrt),
-                "log" | "log10" => Some(FuncKind::Log),
-                "ln" => Some(FuncKind::Ln),
-                "log2" => Some(FuncKind::Log2),
-                "ceil" => Some(FuncKind::Ceil),
-                "floor" => Some(FuncKind::Floor),
-                "round" => Some(FuncKind::Round),
-                "abs" => Some(FuncKind::Abs),
-                _ => None,
+            } else if let Some(func) = if word.eq_ignore_ascii_case("sqrt") {
+                Some(FuncKind::Sqrt)
+            } else if word.eq_ignore_ascii_case("cbrt") {
+                Some(FuncKind::Cbrt)
+            } else if word.eq_ignore_ascii_case("log") || word.eq_ignore_ascii_case("log10") {
+                Some(FuncKind::Log)
+            } else if word.eq_ignore_ascii_case("ln") {
+                Some(FuncKind::Ln)
+            } else if word.eq_ignore_ascii_case("log2") {
+                Some(FuncKind::Log2)
+            } else if word.eq_ignore_ascii_case("ceil") {
+                Some(FuncKind::Ceil)
+            } else if word.eq_ignore_ascii_case("floor") {
+                Some(FuncKind::Floor)
+            } else if word.eq_ignore_ascii_case("round") {
+                Some(FuncKind::Round)
+            } else if word.eq_ignore_ascii_case("abs") {
+                Some(FuncKind::Abs)
+            } else {
+                None
             } {
                 // Recognize function if followed by `(` (ignoring spaces) or directly by a number/root
                 let mut look = end_idx;

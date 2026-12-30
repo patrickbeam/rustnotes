@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use crate::engine::math::{
-    evaluate_single_line, format_number, is_currency_symbol_char, parse_locale_number,
-    MathContext, MathLineResult,
+    evaluate_single_line_with_lookup, format_number, is_currency_symbol_char, parse_locale_number,
+    MathContext, MathLineResult, VarLookup,
 };
 
 #[derive(Clone, Debug)]
@@ -40,7 +40,7 @@ pub fn evaluate_sum_note(
     let mut total = 0.0_f64;
     let mut line_calcs: BTreeMap<usize, MathLineResult> = BTreeMap::new();
     let mut counted_numbers: Vec<(usize, f64)> = Vec::new();
-    let mut vars: BTreeMap<String, f64> = BTreeMap::new();
+    let mut vars = VarLookup::default();
     let mut last_ans: Option<f64> = None;
 
     for (line_index, line) in content.lines().enumerate() {
@@ -54,10 +54,12 @@ pub fn evaluate_sum_note(
         let trimmed = trimmed_start.trim_end();
 
         // 1. Lines ending in `=` or variable assignments (`:`) evaluated via math engine.
-        if let Some(res) = evaluate_single_line(line_index, line, &vars, last_ans, total, ctx) {
+        if let Some(res) =
+            evaluate_single_line_with_lookup(line_index, line, &vars, last_ans, total, ctx)
+        {
             last_ans = Some(res.value);
             if let Some(ref var_name) = res.variable_name {
-                vars.insert(var_name.clone(), res.value);
+                vars.insert(var_name, res.value);
             }
             if !res.is_total {
                 total += res.value;

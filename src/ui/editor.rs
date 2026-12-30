@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rune::{
     col, el, row, text, text_input, Block, ClipboardContent, CodeBlockStyle, Color, Cursor,
@@ -13,22 +14,22 @@ use rune::{
 
 use crate::domain::{KeywordKind, NoteId, PaperType, Settings};
 use crate::engine::aggregate::{
-    evaluate_avg_note, evaluate_count_note, evaluate_sum_note, CountResult,
+    evaluate_avg_note, evaluate_count_note, evaluate_sum_note, AvgResult, CountResult, SumResult,
 };
 use crate::engine::autopaste::parse_autopaste_command;
 use crate::engine::checklist::{
     apply_check_trigger_if_typed, cycle_list_marker, handle_enter_in_list, indent_line,
-    indent_lines, outdent_line, outdent_lines, parse_list_lines, toggle_check_lines,
-    LineMarkerKind, ParsedListLine,
+    indent_lines, outdent_line, outdent_lines, parse_list_lines, parse_list_lines_with_fences,
+    parse_single_non_numbered_list_line, toggle_check_lines, LineMarkerKind, ParsedListLine,
 };
 use crate::engine::clipboard::{cut_current_line, prepare_copy, transform_paste};
 use crate::engine::code::{tokenize_lines, CodeToken, TokenKind};
 use crate::engine::keyword::{apply_slash_keyword, parse_header, slash_command_items, NoteHeader};
 use crate::engine::links::{detect_links_from_doc, link_at_offset, DetectedLink};
 use crate::engine::markdown::{
-    cycle_heading_lines, insert_markdown_link, move_lines, parse_document, parse_inline_slice,
-    toggle_comment_lines, toggle_wrap_markdown, ConcealGroup, LineKind, MarkdownImage,
-    ParsedDocument, StyledSpan,
+    classify_non_fence_line, cycle_heading_lines, insert_markdown_link, move_lines,
+    parse_document, parse_inline_slice_with_buf, toggle_comment_lines, toggle_wrap_markdown,
+    ConcealGroup, InlineParseResult, LineKind, MarkdownImage, ParsedDocument, StyledSpan,
 };
 use crate::engine::math::{
     autocomplete_variables, evaluate_math_note_with_start, MathContext, MathEvaluation,
@@ -73,7 +74,13 @@ pub struct CachedNoteParse {
     pub header: NoteHeader,
     pub doc: ParsedDocument,
     pub list_lines: Vec<ParsedListLine>,
-    pub links: Vec<DetectedLink>,
+    pub list_inline_parses: Vec<Option<InlineParseResult>>,
+    pub links: Arc<Vec<DetectedLink>>,
+    pub math_eval: Option<MathEvaluation>,
+    pub sum_eval: Option<SumResult>,
+    pub avg_eval: Option<AvgResult>,
+    pub count_eval: Option<CountResult>,
+    pub code_line_tokens: Vec<Option<Vec<CodeToken>>>,
 }
 
 fn hash_text(text: &str) -> u64 {
@@ -82,7 +89,10 @@ fn hash_text(text: &str) -> u64 {
     hasher.finish()
 }
 
-fn settings_parse_fingerprint(settings: &Settings) -> u64 {
+fn settings_parse_fingerprint(
+    settings: &Settings,
+    currency_rates: &BTreeMap<String, f64>,
+) -> u64 {
     let mut hasher = DefaultHasher::new();
     settings.enable_keywords.hash(&mut hasher);
     settings.keyword_aliases.list.hash(&mut hasher);
@@ -97,30 +107,231 @@ fn settings_parse_fingerprint(settings: &Settings) -> u64 {
     settings.default_list_style.hash(&mut hasher);
     settings.detect_and_highlight_links.hash(&mut hasher);
     settings.default_code_language.hash(&mut hasher);
+    settings.math_significant_digits.hash(&mut hasher);
+    settings.math_thousands_separator.hash(&mut hasher);
+    settings.math_ans_keyword.hash(&mut hasher);
+    settings.math_primary_currency_symbol.hash(&mut hasher);
+    settings.math_primary_currency.hash(&mut hasher);
+    settings.math_secondary_currency.hash(&mut hasher);
+    settings.math_custom_rates.len().hash(&mut hasher);
+    for (k, v) in &settings.math_custom_rates {
+        k.hash(&mut hasher);
+        v.to_bits().hash(&mut hasher);
+    }
+    currency_rates.len().hash(&mut hasher);
+    for (k, v) in currency_rates {
+        k.hash(&mut hasher);
+        v.to_bits().hash(&mut hasher);
+    }
     hasher.finish()
 }
 
-fn compute_note_parse(note_id: &NoteId, content: &str, settings: &Settings) -> CachedNoteParse {
+fn compute_code_line_tokens(
+    content: &str,
+    header: &NoteHeader,
+    doc: &ParsedDocument,
+    settings: &Settings,
+) -> Vec<Option<Vec<CodeToken>>> {
+    let is_code_note = header.kind == Some(KeywordKind::Code);
+    if !is_code_note && doc.fences.is_empty() {
+        return Vec::new();
+    }
+    let code_lang = header
+        .code_language
+        .as_deref()
+        .unwrap_or(&settings.default_code_language);
+    let mut code_line_tokens: Vec<Option<Vec<CodeToken>>> = vec![None; doc.lines.len()];
+
+    if is_code_note {
+        let start_idx = usize::from(header.kind.is_some());
+        if start_idx < doc.lines.len() {
+            let slices: Vec<&str> = doc.lines[start_idx..]
+                .iter()
+                .map(|l| content.get(l.range.clone()).unwrap_or(""))
+                .collect();
+            for (rel, toks) in tokenize_lines(&slices, code_lang).into_iter().enumerate() {
+                code_line_tokens[start_idx + rel] = Some(toks);
+            }
+        }
+    } else {
+        for fence in &doc.fences {
+            let lang = if fence.language.is_empty() {
+                code_lang
+            } else {
+                fence.language.as_str()
+            };
+            let mut body_indices = Vec::new();
+            let mut body_slices = Vec::new();
+            for line_idx in (fence.start_line + 1)..=fence.end_line {
+                if let Some(l) = doc.lines.get(line_idx) {
+                    if l.kind == LineKind::CodeBlockBody {
+                        body_indices.push(line_idx);
+                        body_slices.push(content.get(l.range.clone()).unwrap_or(""));
+                    }
+                }
+            }
+            if !body_slices.is_empty() {
+                for (idx, toks) in body_indices
+                    .into_iter()
+                    .zip(tokenize_lines(&body_slices, lang))
+                {
+                    code_line_tokens[idx] = Some(toks);
+                }
+            }
+        }
+    }
+
+    code_line_tokens
+}
+
+fn compute_list_inline_parses(
+    content: &str,
+    header: &NoteHeader,
+    doc: &ParsedDocument,
+    list_lines: &[ParsedListLine],
+) -> Vec<Option<InlineParseResult>> {
+    let is_code_note = header.kind == Some(KeywordKind::Code);
+    if is_code_note || list_lines.is_empty() {
+        return Vec::new();
+    }
+    let has_any_marker = list_lines.iter().any(|l| l.marker.is_some());
+    if !has_any_marker {
+        return Vec::new();
+    }
+
+    let mut out: Vec<Option<InlineParseResult>> = vec![None; doc.lines.len()];
+    let mut inline_buf = String::with_capacity(128);
+
+    for line in &doc.lines {
+        let line_idx = line.line_index;
+        if (line_idx == 0 && header.kind.is_some())
+            || matches!(
+                line.kind,
+                LineKind::CodeBlockBody
+                    | LineKind::CodeFence
+                    | LineKind::Comment
+                    | LineKind::HorizontalRule
+            )
+        {
+            continue;
+        }
+        let Some(parsed) = list_lines.get(line_idx) else {
+            continue;
+        };
+        if parsed.marker.is_none() {
+            continue;
+        }
+        let clean_line = content.get(line.range.clone()).unwrap_or("");
+        let clean_len = clean_line.len();
+        let prefix_len = clean_len.saturating_sub(parsed.text.len());
+        let body_offset_in_line = match &parsed.marker {
+            Some(LineMarkerKind::Bullet) => prefix_len,
+            Some(LineMarkerKind::Checkbox { .. }) | Some(LineMarkerKind::Numbered { .. }) => {
+                let indent_len = clean_line
+                    .bytes()
+                    .take_while(|&b| b == b' ' || b == b'\t')
+                    .count();
+                if prefix_len > indent_len {
+                    prefix_len
+                } else {
+                    0
+                }
+            }
+            None => 0,
+        };
+        if body_offset_in_line > 0 && line.range.start + body_offset_in_line < line.range.end {
+            let body_abs_start = line.range.start + body_offset_in_line;
+            out[line_idx] = Some(parse_inline_slice_with_buf(
+                &clean_line[body_offset_in_line..],
+                body_abs_start,
+                line_idx,
+                &mut inline_buf,
+            ));
+        }
+    }
+
+    out
+}
+
+fn compute_note_parse(
+    note_id: &NoteId,
+    content: &str,
+    text_hash: u64,
+    settings_fp: u64,
+    settings: &Settings,
+    currency_rates: &BTreeMap<String, f64>,
+) -> CachedNoteParse {
     let header = parse_header(content, settings);
     let is_code_note = header.kind == Some(KeywordKind::Code);
     let is_list_note = header.kind == Some(KeywordKind::List);
     let skip_first_line = header.kind.is_some();
     let doc = parse_document(content, skip_first_line, is_code_note);
-    let list_lines = parse_list_lines(content, is_list_note, is_code_note, settings);
-    let links = detect_links_from_doc(
+    let list_lines =
+        parse_list_lines_with_fences(content, is_list_note, is_code_note, settings, &doc.fences);
+    let list_inline_parses = compute_list_inline_parses(content, &header, &doc, &list_lines);
+    let code_line_tokens = compute_code_line_tokens(content, &header, &doc, settings);
+    let links = Arc::new(detect_links_from_doc(
         content,
         &doc,
         is_code_note || !settings.detect_and_highlight_links,
-    );
+    ));
+
+    let (math_eval, sum_eval, avg_eval, count_eval) = match header.kind {
+        Some(KeywordKind::Math) => {
+            let ctx = MathContext::from_settings(settings, currency_rates);
+            (
+                Some(evaluate_math_note_with_start(
+                    content,
+                    header.body_start_line,
+                    &ctx,
+                )),
+                None,
+                None,
+                None,
+            )
+        }
+        Some(KeywordKind::Sum) => {
+            let ctx = MathContext::from_settings(settings, currency_rates);
+            (
+                None,
+                Some(evaluate_sum_note(content, header.body_start_line, &ctx)),
+                None,
+                None,
+            )
+        }
+        Some(KeywordKind::Average) => {
+            let ctx = MathContext::from_settings(settings, currency_rates);
+            (
+                None,
+                None,
+                Some(evaluate_avg_note(content, header.body_start_line, &ctx)),
+                None,
+            )
+        }
+        Some(KeywordKind::Count) => (
+            None,
+            None,
+            None,
+            Some(evaluate_count_note(content, header.body_start_line)),
+        ),
+        _ => (None, None, None, None),
+    };
+
     CachedNoteParse {
         note_id: note_id.clone(),
         text_len: content.len(),
-        text_hash: hash_text(content),
-        settings_fingerprint: settings_parse_fingerprint(settings),
+        text_hash,
+        settings_fingerprint: settings_fp,
         header,
         doc,
         list_lines,
+        list_inline_parses,
         links,
+        math_eval,
+        sum_eval,
+        avg_eval,
+        count_eval,
+        code_line_tokens,
     }
 }
 
@@ -142,6 +353,391 @@ pub struct NotePaneState {
     pub selected_popup_idx: usize,
     pub request_focus: bool,
     pub summary_info: PaneSummaryInfo,
+}
+
+#[inline]
+fn shift_usize(val: usize, delta: isize) -> usize {
+    (val as isize + delta) as usize
+}
+
+#[inline]
+fn shift_range(r: &mut Range<usize>, delta: isize) {
+    r.start = shift_usize(r.start, delta);
+    r.end = shift_usize(r.end, delta);
+}
+
+fn shift_inline_parse_result(res: &mut InlineParseResult, delta: isize) {
+    for sp in &mut res.spans {
+        shift_range(&mut sp.range, delta);
+    }
+    for cg in &mut res.conceal_groups {
+        shift_range(&mut cg.reveal_range, delta);
+        for r in &mut cg.conceal_ranges {
+            shift_range(r, delta);
+        }
+    }
+    for link in &mut res.links {
+        shift_range(&mut link.full_range, delta);
+        shift_range(&mut link.label_range, delta);
+    }
+    for img in &mut res.images {
+        shift_range(&mut img.full_range, delta);
+    }
+    for (outer, inner) in &mut res.code_spans {
+        shift_range(outer, delta);
+        shift_range(inner, delta);
+    }
+}
+
+fn list_body_offset_in_line(clean_line: &str, parsed: &ParsedListLine) -> usize {
+    let prefix_len = clean_line.len().saturating_sub(parsed.text.len());
+    match &parsed.marker {
+        Some(LineMarkerKind::Bullet) => prefix_len,
+        Some(LineMarkerKind::Checkbox { .. }) | Some(LineMarkerKind::Numbered { .. }) => {
+            let indent_len = clean_line
+                .bytes()
+                .take_while(|&b| b == b' ' || b == b'\t')
+                .count();
+            if prefix_len > indent_len {
+                prefix_len
+            } else {
+                0
+            }
+        }
+        None => 0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_update_note_parse_incremental(
+    cached: &mut CachedNoteParse,
+    note_id: &NoteId,
+    old_text: &str,
+    new_text: &str,
+    new_text_hash: u64,
+    settings_fp: u64,
+    settings: &Settings,
+    currency_rates: &BTreeMap<String, f64>,
+) -> bool {
+    if &cached.note_id != note_id
+        || cached.settings_fingerprint != settings_fp
+        || cached.text_len != old_text.len()
+        || cached.header.kind == Some(KeywordKind::Code)
+        || old_text.is_empty()
+        || new_text.is_empty()
+    {
+        return false;
+    }
+
+    let old_bytes = old_text.as_bytes();
+    let new_bytes = new_text.as_bytes();
+    let min_len = old_bytes.len().min(new_bytes.len());
+    let mut prefix = 0usize;
+    while prefix < min_len && old_bytes[prefix] == new_bytes[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    let max_suffix = min_len - prefix;
+    while suffix < max_suffix
+        && old_bytes[old_bytes.len() - 1 - suffix] == new_bytes[new_bytes.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let old_changed = &old_bytes[prefix..old_bytes.len() - suffix];
+    let new_changed = &new_bytes[prefix..new_bytes.len() - suffix];
+    if old_changed.contains(&b'\n')
+        || new_changed.contains(&b'\n')
+        || old_changed.contains(&b'\r')
+        || new_changed.contains(&b'\r')
+    {
+        return false;
+    }
+
+    let line_idx = cached.doc.lines.partition_point(|l| l.raw_end < prefix);
+    if line_idx == 0 || line_idx >= cached.doc.lines.len() {
+        return false;
+    }
+
+    let old_line = &cached.doc.lines[line_idx];
+    if matches!(old_line.kind, LineKind::CodeFence | LineKind::CodeBlockBody) {
+        return false;
+    }
+    let old_line_start = old_line.range.start;
+    let old_clean_end = old_line.range.end;
+    let old_raw_end = old_line.raw_end;
+    if prefix < old_line_start || (old_bytes.len() - suffix) > old_raw_end {
+        return false;
+    }
+
+    let delta = new_text.len() as isize - old_text.len() as isize;
+    let new_raw_end = shift_usize(old_raw_end, delta);
+    let Some(new_raw_line) = new_text.get(old_line_start..new_raw_end) else {
+        return false;
+    };
+    let new_clean_line = new_raw_line.strip_suffix('\r').unwrap_or(new_raw_line);
+    let new_clean_end = old_line_start + new_clean_line.len();
+    let old_clean_line = old_text.get(old_line_start..old_clean_end).unwrap_or("");
+
+    let Some((new_kind, new_prefix_range, new_body_start)) =
+        classify_non_fence_line(new_clean_line, old_line_start, new_clean_end)
+    else {
+        return false;
+    };
+
+    let is_list_note = cached.header.kind == Some(KeywordKind::List);
+    if cached
+        .list_lines
+        .get(line_idx)
+        .is_some_and(|l| matches!(l.marker, Some(LineMarkerKind::Numbered { .. })))
+    {
+        return false;
+    }
+    let Some(new_list_line) =
+        parse_single_non_numbered_list_line(new_clean_line, line_idx, is_list_note, settings)
+    else {
+        return false;
+    };
+    if new_list_line.marker.is_some() && cached.list_inline_parses.is_empty() {
+        return false;
+    }
+
+    // 1. Update edited line + shift subsequent lines and fences
+    {
+        let line = &mut cached.doc.lines[line_idx];
+        line.range = old_line_start..new_clean_end;
+        line.raw_end = new_raw_end;
+        line.kind = new_kind;
+        line.prefix_range = new_prefix_range;
+        line.body_start = new_body_start;
+    }
+    if delta != 0 {
+        for line in &mut cached.doc.lines[line_idx + 1..] {
+            shift_range(&mut line.range, delta);
+            line.raw_end = shift_usize(line.raw_end, delta);
+            if let Some(pr) = &mut line.prefix_range {
+                shift_range(pr, delta);
+            }
+            line.body_start = shift_usize(line.body_start, delta);
+        }
+        for fence in &mut cached.doc.fences {
+            if fence.start_line > line_idx {
+                fence.start_byte = shift_usize(fence.start_byte, delta);
+                fence.end_byte = shift_usize(fence.end_byte, delta);
+                fence.body_start_byte = shift_usize(fence.body_start_byte, delta);
+                fence.body_end_byte = shift_usize(fence.body_end_byte, delta);
+            }
+        }
+    }
+
+    // 2. Re-parse inline markdown for ONLY the edited line & splice/shift doc vectors
+    let mut inline_buf = String::new();
+    let new_inline = if matches!(
+        new_kind,
+        LineKind::Normal | LineKind::Heading(_) | LineKind::BlockQuote
+    ) && new_body_start < new_clean_end
+    {
+        parse_inline_slice_with_buf(
+            &new_text[new_body_start..new_clean_end],
+            new_body_start,
+            line_idx,
+            &mut inline_buf,
+        )
+    } else {
+        InlineParseResult::default()
+    };
+
+    let s0 = cached
+        .doc
+        .inline_spans
+        .partition_point(|s| s.range.start < old_line_start);
+    let s1 = cached
+        .doc
+        .inline_spans
+        .partition_point(|s| s.range.start <= old_raw_end);
+    if delta != 0 {
+        for sp in &mut cached.doc.inline_spans[s1..] {
+            shift_range(&mut sp.range, delta);
+        }
+    }
+    cached.doc.inline_spans.splice(s0..s1, new_inline.spans);
+
+    let c0 = cached
+        .doc
+        .conceal_groups
+        .partition_point(|g| g.line_index < line_idx);
+    let c1 = cached
+        .doc
+        .conceal_groups
+        .partition_point(|g| g.line_index <= line_idx);
+    if delta != 0 {
+        for cg in &mut cached.doc.conceal_groups[c1..] {
+            shift_range(&mut cg.reveal_range, delta);
+            for r in &mut cg.conceal_ranges {
+                shift_range(r, delta);
+            }
+        }
+    }
+    cached
+        .doc
+        .conceal_groups
+        .splice(c0..c1, new_inline.conceal_groups);
+
+    let l0 = cached
+        .doc
+        .links
+        .partition_point(|l| l.full_range.start < old_line_start);
+    let l1 = cached
+        .doc
+        .links
+        .partition_point(|l| l.full_range.start <= old_raw_end);
+    let had_doc_link = l0 < l1;
+    let has_new_doc_link = !new_inline.links.is_empty();
+    if delta != 0 {
+        for link in &mut cached.doc.links[l1..] {
+            shift_range(&mut link.full_range, delta);
+            shift_range(&mut link.label_range, delta);
+        }
+    }
+    cached.doc.links.splice(l0..l1, new_inline.links);
+
+    let i0 = cached
+        .doc
+        .images
+        .partition_point(|im| im.line_index < line_idx);
+    let i1 = cached
+        .doc
+        .images
+        .partition_point(|im| im.line_index <= line_idx);
+    if delta != 0 {
+        for im in &mut cached.doc.images[i1..] {
+            shift_range(&mut im.full_range, delta);
+        }
+    }
+    cached.doc.images.splice(i0..i1, new_inline.images);
+
+    let cs0 = cached
+        .doc
+        .inline_code_spans
+        .partition_point(|(o, _)| o.start < old_line_start);
+    let cs1 = cached
+        .doc
+        .inline_code_spans
+        .partition_point(|(o, _)| o.start <= old_raw_end);
+    if delta != 0 {
+        for (outer, inner) in &mut cached.doc.inline_code_spans[cs1..] {
+            shift_range(outer, delta);
+            shift_range(inner, delta);
+        }
+    }
+    cached
+        .doc
+        .inline_code_spans
+        .splice(cs0..cs1, new_inline.code_spans);
+
+    // 3. Update list line + list_inline_parses
+    if line_idx < cached.list_lines.len() {
+        cached.list_lines[line_idx] = new_list_line;
+    }
+    if !cached.list_inline_parses.is_empty() {
+        if delta != 0 {
+            for entry in cached.list_inline_parses[line_idx + 1..].iter_mut().flatten() {
+                shift_inline_parse_result(entry, delta);
+            }
+        }
+        let body_off = if matches!(
+            new_kind,
+            LineKind::CodeBlockBody
+                | LineKind::CodeFence
+                | LineKind::Comment
+                | LineKind::HorizontalRule
+        ) {
+            0
+        } else {
+            list_body_offset_in_line(new_clean_line, &cached.list_lines[line_idx])
+        };
+        cached.list_inline_parses[line_idx] =
+            if body_off > 0 && old_line_start + body_off < new_clean_end {
+                Some(parse_inline_slice_with_buf(
+                    &new_clean_line[body_off..],
+                    old_line_start + body_off,
+                    line_idx,
+                    &mut inline_buf,
+                ))
+            } else {
+                None
+            };
+    }
+
+    // 4. Update links: shift offsets when the edited line touches no links/URLs
+    let link_touched = had_doc_link
+        || has_new_doc_link
+        || old_clean_line.contains("http")
+        || new_clean_line.contains("http")
+        || cached
+            .links
+            .iter()
+            .any(|l| l.range.start >= old_line_start && l.range.end <= old_raw_end);
+    if link_touched {
+        cached.links = Arc::new(detect_links_from_doc(
+            new_text,
+            &cached.doc,
+            !settings.detect_and_highlight_links,
+        ));
+    } else if delta != 0 && !cached.links.is_empty() {
+        let links_mut = Arc::make_mut(&mut cached.links);
+        let first_after = links_mut.partition_point(|l| l.range.start <= old_raw_end);
+        for link in &mut links_mut[first_after..] {
+            shift_range(&mut link.range, delta);
+            shift_range(&mut link.label_range, delta);
+        }
+    }
+
+    // 5. Update keyword evaluation only when affected
+    match cached.header.kind {
+        Some(KeywordKind::Math) => {
+            let line_affects_math = cached
+                .math_eval
+                .as_ref()
+                .is_some_and(|m| m.line_results.contains_key(&line_idx))
+                || old_clean_line.contains(':')
+                || new_clean_line.contains(':')
+                || old_clean_line.trim_end().ends_with('=')
+                || new_clean_line.trim_end().ends_with('=');
+            if line_affects_math {
+                let ctx = MathContext::from_settings(settings, currency_rates);
+                cached.math_eval = Some(evaluate_math_note_with_start(
+                    new_text,
+                    cached.header.body_start_line,
+                    &ctx,
+                ));
+            }
+        }
+        Some(KeywordKind::Sum) => {
+            let ctx = MathContext::from_settings(settings, currency_rates);
+            cached.sum_eval = Some(evaluate_sum_note(
+                new_text,
+                cached.header.body_start_line,
+                &ctx,
+            ));
+        }
+        Some(KeywordKind::Average) => {
+            let ctx = MathContext::from_settings(settings, currency_rates);
+            cached.avg_eval = Some(evaluate_avg_note(
+                new_text,
+                cached.header.body_start_line,
+                &ctx,
+            ));
+        }
+        Some(KeywordKind::Count) => {
+            cached.count_eval = Some(evaluate_count_note(new_text, cached.header.body_start_line));
+        }
+        _ => {}
+    }
+
+    cached.text_len = new_text.len();
+    cached.text_hash = new_text_hash;
+    true
 }
 
 impl NotePaneState {
@@ -171,10 +767,15 @@ impl NotePaneState {
         }
     }
 
-    pub fn ensure_parse_cache(&mut self, note_id: &NoteId, settings: &Settings) {
+    pub fn ensure_parse_cache(
+        &mut self,
+        note_id: &NoteId,
+        settings: &Settings,
+        currency_rates: &BTreeMap<String, f64>,
+    ) {
         let text_len = self.edit.text.len();
         let text_hash = hash_text(&self.edit.text);
-        let fp = settings_parse_fingerprint(settings);
+        let fp = settings_parse_fingerprint(settings, currency_rates);
         let hit = self.cached_parse.as_ref().is_some_and(|c| {
             &c.note_id == note_id
                 && c.text_len == text_len
@@ -182,7 +783,101 @@ impl NotePaneState {
                 && c.settings_fingerprint == fp
         });
         if !hit {
-            self.cached_parse = Some(compute_note_parse(note_id, &self.edit.text, settings));
+            self.cached_parse = Some(compute_note_parse(
+                note_id,
+                &self.edit.text,
+                text_hash,
+                fp,
+                settings,
+                currency_rates,
+            ));
+        }
+    }
+
+    pub fn update_parse_cache_for_edit(
+        &mut self,
+        note_id: &NoteId,
+        old_text: &str,
+        settings: &Settings,
+        currency_rates: &BTreeMap<String, f64>,
+    ) {
+        let text_len = self.edit.text.len();
+        let text_hash = hash_text(&self.edit.text);
+        let fp = settings_parse_fingerprint(settings, currency_rates);
+        if let Some(cached) = self.cached_parse.as_mut() {
+            if &cached.note_id == note_id
+                && cached.text_len == text_len
+                && cached.text_hash == text_hash
+                && cached.settings_fingerprint == fp
+            {
+                return;
+            }
+            if try_update_note_parse_incremental(
+                cached,
+                note_id,
+                old_text,
+                &self.edit.text,
+                text_hash,
+                fp,
+                settings,
+                currency_rates,
+            ) {
+                return;
+            }
+        }
+        self.cached_parse = Some(compute_note_parse(
+            note_id,
+            &self.edit.text,
+            text_hash,
+            fp,
+            settings,
+            currency_rates,
+        ));
+    }
+
+    pub fn update_popovers_from_cache(&mut self, settings: &Settings) {
+        let content = self.edit.text.as_str();
+        let cur_byte = clamp_char_boundary(content, self.last_cursor_byte);
+        let cur_line_idx = line_index_at_byte(content, cur_byte);
+        let (line_start, _line_end) = line_bounds_at_byte(content, cur_byte);
+        let before_cursor = &content[line_start..cur_byte];
+
+        let header_kind = self
+            .cached_parse
+            .as_ref()
+            .map(|c| c.header.kind)
+            .unwrap_or_else(|| parse_header(content, settings).kind);
+
+        let first_line = content.split('\n').next().unwrap_or("");
+        self.slash_menu_open = settings.enable_keywords
+            && cur_line_idx == 0
+            && first_line.trim() == "/"
+            && header_kind.is_none();
+
+        if settings.enable_extensions {
+            let next_ext =
+                parse_extension_trigger(before_cursor).map(|(start, name, _)| (start, name));
+            if next_ext != self.ext_menu_query {
+                self.selected_popup_idx = 0;
+            }
+            self.ext_menu_query = next_ext;
+        } else {
+            self.ext_menu_query = None;
+        }
+
+        if header_kind == Some(KeywordKind::Math) {
+            if let Some(m) = self.cached_parse.as_ref().and_then(|c| c.math_eval.as_ref()) {
+                let next_var = extract_var_prefix(before_cursor)
+                    .filter(|(_, prefix)| !autocomplete_variables(prefix, m).is_empty());
+                if next_var != self.var_autocomplete_prefix {
+                    self.selected_popup_idx = 0;
+                }
+                self.var_autocomplete_prefix = next_var;
+            } else {
+                self.var_autocomplete_prefix = None;
+            }
+        } else {
+            self.var_autocomplete_prefix = None;
         }
     }
 
@@ -193,7 +888,13 @@ impl NotePaneState {
         self.selected_popup_idx = 0;
     }
 
-    pub fn bind_note(&mut self, id: &NoteId, content: &str, settings: &Settings) {
+    pub fn bind_note(
+        &mut self,
+        id: &NoteId,
+        content: &str,
+        settings: &Settings,
+        currency_rates: &BTreeMap<String, f64>,
+    ) {
         let note_changed = self.note_id.as_ref() != Some(id);
         if note_changed {
             self.note_id = Some(id.clone());
@@ -212,7 +913,7 @@ impl NotePaneState {
             apply_cursor_placement(&mut self.edit, placement);
         }
 
-        self.ensure_parse_cache(id, settings);
+        self.ensure_parse_cache(id, settings, currency_rates);
         if let Some(cached) = &self.cached_parse {
             let is_code_note = cached.header.kind == Some(KeywordKind::Code);
             sync_editor_blocks_from_parsed(
@@ -316,7 +1017,8 @@ pub fn compute_blocks_for_text(
     }
     let skip_first_line = parse_header(text, settings).kind.is_some();
     let doc = parse_document(text, skip_first_line, is_code_note);
-    let list_lines = parse_list_lines(text, is_list_note, is_code_note, settings);
+    let list_lines =
+        parse_list_lines_with_fences(text, is_list_note, is_code_note, settings, &doc.fences);
     compute_blocks_for_parsed(is_code_note, &doc, &list_lines)
 }
 
@@ -467,6 +1169,44 @@ fn caret_intersects(sel: (usize, usize), range: &Range<usize>) -> bool {
     }
 }
 
+fn merge_sorted_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.retain(|r| r.start < r.end);
+    if ranges.len() <= 1 {
+        return ranges;
+    }
+    ranges.sort_unstable_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        if let Some(last) = merged.last_mut() {
+            if r.start <= last.end {
+                last.end = last.end.max(r.end);
+                continue;
+            }
+        }
+        merged.push(r);
+    }
+    merged
+}
+
+fn overlaps_merged(merged: &[Range<usize>], target: &Range<usize>) -> bool {
+    if merged.is_empty() || target.start >= target.end {
+        return false;
+    }
+    let idx = merged.partition_point(|r| r.end <= target.start);
+    idx < merged.len() && merged[idx].start < target.end
+}
+
+#[derive(Clone, Copy)]
+struct CodeTokenPalette {
+    keyword: Color,
+    type_name: Color,
+    string_lit: Color,
+    number: Color,
+    function: Color,
+    comment: Color,
+    operator: Color,
+}
+
 /// Compute all visual spans, cursor-aware live preview conceals/replacements,
 /// checkbox glyph replacements, inline math `=` answers, multiline code highlighting,
 /// links, and Find highlights.
@@ -486,7 +1226,49 @@ pub fn build_note_decorations(
     find_matches: &[Range<usize>],
     active_find_match: Option<&Range<usize>>,
 ) -> NoteDecorations {
-    let mut deco = NoteDecorations::default();
+    build_note_decorations_cached(
+        text,
+        settings,
+        theme,
+        header,
+        doc,
+        list_lines,
+        None,
+        None,
+        links,
+        caret_selection,
+        expanded_links,
+        math_eval,
+        sum_line_calcs,
+        find_matches,
+        active_find_match,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_note_decorations_cached(
+    text: &str,
+    settings: &Settings,
+    theme: &ThemePalette,
+    header: &NoteHeader,
+    doc: &ParsedDocument,
+    list_lines: &[ParsedListLine],
+    precomputed_list_inlines: Option<&[Option<InlineParseResult>]>,
+    precomputed_code_tokens: Option<&[Option<Vec<CodeToken>>]>,
+    links: &[DetectedLink],
+    caret_selection: (usize, usize),
+    expanded_links: &HashSet<String>,
+    math_eval: Option<&MathEvaluation>,
+    sum_line_calcs: Option<&BTreeMap<usize, MathLineResult>>,
+    find_matches: &[Range<usize>],
+    active_find_match: Option<&Range<usize>>,
+) -> NoteDecorations {
+    let mut deco = NoteDecorations {
+        spans: Vec::with_capacity(doc.lines.len().saturating_mul(2)),
+        concealed: Vec::with_capacity(doc.conceal_groups.len()),
+        replacements: Vec::with_capacity(doc.lines.len() / 4),
+        ..NoteDecorations::default()
+    };
 
     let base_px = settings.effective_font_px();
     let fg_main = hex_to_color(&theme.type_main);
@@ -503,11 +1285,17 @@ pub fn build_note_decorations(
     let find_bg = hex_to_color_alpha(&theme.accent1_main, 72);
     let active_find_bg = hex_to_color_alpha(&theme.accent5_main, 145);
 
+    let token_palette = CodeTokenPalette {
+        keyword: link_color,
+        type_name: hex_to_color(&theme.accent1_secondary),
+        string_lit: hex_to_color(&theme.accent5_main),
+        number: Color::srgb_u8(225, 148, 66),
+        function: link_color,
+        comment: fg_light,
+        operator: fg_subtle,
+    };
+
     let is_code_note = header.kind == Some(KeywordKind::Code);
-    let code_lang = header
-        .code_language
-        .as_deref()
-        .unwrap_or(&settings.default_code_language);
 
     let answer_map: Option<&BTreeMap<usize, MathLineResult>> = if let Some(m) = math_eval {
         Some(&m.line_results)
@@ -515,56 +1303,18 @@ pub fn build_note_decorations(
         sum_line_calcs
     };
 
-    // Pre-tokenize multiline code blocks (whole-note code mode or fenced blocks) so block
-    // comments, triple-quoted strings, and template strings carry lex state across lines.
-    let mut code_line_tokens: Vec<Option<Vec<CodeToken>>> = if is_code_note || !doc.fences.is_empty()
-    {
-        vec![None; doc.lines.len()]
-    } else {
-        Vec::new()
+    let owned_code_tokens;
+    let code_line_tokens: &[Option<Vec<CodeToken>>] = match precomputed_code_tokens {
+        Some(cached) => cached,
+        None => {
+            owned_code_tokens = compute_code_line_tokens(text, header, doc, settings);
+            &owned_code_tokens
+        }
     };
-
-    if is_code_note {
-        let start_idx = usize::from(header.kind.is_some());
-        if start_idx < doc.lines.len() {
-            let slices: Vec<&str> = doc.lines[start_idx..]
-                .iter()
-                .map(|l| text.get(l.range.clone()).unwrap_or(""))
-                .collect();
-            for (rel, toks) in tokenize_lines(&slices, code_lang).into_iter().enumerate() {
-                code_line_tokens[start_idx + rel] = Some(toks);
-            }
-        }
-    } else if !doc.fences.is_empty() {
-        for fence in &doc.fences {
-            let lang = if fence.language.is_empty() {
-                code_lang
-            } else {
-                fence.language.as_str()
-            };
-            let mut body_indices = Vec::new();
-            let mut body_slices = Vec::new();
-            for line_idx in (fence.start_line + 1)..=fence.end_line {
-                if let Some(l) = doc.lines.get(line_idx) {
-                    if l.kind == LineKind::CodeBlockBody {
-                        body_indices.push(line_idx);
-                        body_slices.push(text.get(l.range.clone()).unwrap_or(""));
-                    }
-                }
-            }
-            if !body_slices.is_empty() {
-                for (idx, toks) in body_indices
-                    .into_iter()
-                    .zip(tokenize_lines(&body_slices, lang))
-                {
-                    code_line_tokens[idx] = Some(toks);
-                }
-            }
-        }
-    }
 
     let mut inline_span_cursor = 0usize;
     let mut conceal_cursor = 0usize;
+    let mut fallback_inline_buf = String::new();
 
     for line in &doc.lines {
         let line_idx = line.line_index;
@@ -604,15 +1354,7 @@ pub fn build_note_decorations(
         // Whole-note code mode or fenced code block body
         if is_code_note || line.kind == LineKind::CodeBlockBody {
             if let Some(Some(tokens)) = code_line_tokens.get(line_idx) {
-                push_tokens_as_spans(
-                    &mut deco.spans,
-                    tokens,
-                    line_start,
-                    theme,
-                    fg_main,
-                    fg_subtle,
-                    fg_light,
-                );
+                push_tokens_as_spans(&mut deco.spans, tokens, line_start, token_palette);
             }
             continue;
         }
@@ -772,15 +1514,23 @@ pub fn build_note_decorations(
         }
 
         if body_abs_start < clean_end {
+            let line_has_caret = caret_intersects(caret_selection, &line.range);
             let list_inline_owned;
             let (line_spans, line_conceal_groups): (&[StyledSpan], &[ConcealGroup]) =
                 if body_offset_in_line > 0 {
-                    list_inline_owned = parse_inline_slice(
-                        &clean_line[body_offset_in_line..],
-                        body_abs_start,
-                        line_idx,
-                    );
-                    (&list_inline_owned.spans, &list_inline_owned.conceal_groups)
+                    if let Some(Some(cached_inline)) =
+                        precomputed_list_inlines.and_then(|v| v.get(line_idx))
+                    {
+                        (&cached_inline.spans, &cached_inline.conceal_groups)
+                    } else {
+                        list_inline_owned = parse_inline_slice_with_buf(
+                            &clean_line[body_offset_in_line..],
+                            body_abs_start,
+                            line_idx,
+                            &mut fallback_inline_buf,
+                        );
+                        (&list_inline_owned.spans, &list_inline_owned.conceal_groups)
+                    }
                 } else {
                     (
                         &doc.inline_spans[doc_span_start..inline_span_cursor],
@@ -788,12 +1538,30 @@ pub fn build_note_decorations(
                     )
                 };
 
+            let concealed_start_idx = deco.concealed.len();
+            for group in line_conceal_groups {
+                if !line_has_caret || !caret_intersects(caret_selection, &group.reveal_range) {
+                    for r in &group.conceal_ranges {
+                        if r.start < r.end && r.end <= text.len() {
+                            deco.concealed.push(r.clone());
+                        }
+                    }
+                }
+            }
+            let line_concealed = &deco.concealed[concealed_start_idx..];
+            let is_fully_concealed = |start: usize, end: usize| -> bool {
+                !line_concealed.is_empty()
+                    && line_concealed
+                        .iter()
+                        .any(|c| c.start <= start && end <= c.end)
+            };
+
             let mut pos = body_abs_start;
             for sp in line_spans {
                 if sp.range.start < body_abs_start || sp.range.end > clean_end {
                     continue;
                 }
-                if sp.range.start > pos {
+                if sp.range.start > pos && !is_fully_concealed(pos, sp.range.start) {
                     // Markdown delimiter syntax (`**`, `*`, `~~`, `__`, `` ` ``, `[`, `](url)`)
                     let mut delim = Span::new(pos, sp.range.start).color(fg_superlight);
                     if let Some(h_px) = heading_px {
@@ -804,57 +1572,57 @@ pub fn build_note_decorations(
 
                 let abs_s = sp.range.start;
                 let abs_e = sp.range.end;
-                let mut span = Span::new(abs_s, abs_e);
-                if let Some(h_px) = heading_px {
-                    span = span.size(h_px).bold();
-                }
-                if sp.style.bold {
-                    span = span.bold();
-                }
-                if sp.style.italic || is_blockquote {
-                    span = span.italic();
-                }
-                if sp.style.inline_code {
-                    span = span.color(fg_subtle_plus).bg(inline_code_bg, 2.0);
-                } else if is_checked_item {
-                    span = span.color(fg_light);
-                } else if heading_px.is_some() {
-                    span = span.color(fg_highlight);
-                } else if is_blockquote {
-                    span = span.color(fg_subtle_plus);
-                } else {
-                    span = span.color(fg_main);
-                }
-                if sp.style.underline {
-                    span = span.underline(if is_blockquote {
-                        fg_subtle_plus
+                let has_custom_style = heading_px.is_some()
+                    || is_blockquote
+                    || is_checked_item
+                    || sp.style.bold
+                    || sp.style.italic
+                    || sp.style.inline_code
+                    || sp.style.underline
+                    || sp.style.strikethrough;
+                if has_custom_style {
+                    let mut span = Span::new(abs_s, abs_e);
+                    if let Some(h_px) = heading_px {
+                        span = span.size(h_px).bold();
+                    }
+                    if sp.style.bold {
+                        span = span.bold();
+                    }
+                    if sp.style.italic || is_blockquote {
+                        span = span.italic();
+                    }
+                    if sp.style.inline_code {
+                        span = span.color(fg_subtle_plus).bg(inline_code_bg, 2.0);
+                    } else if is_checked_item {
+                        span = span.color(fg_light);
+                    } else if heading_px.is_some() {
+                        span = span.color(fg_highlight);
+                    } else if is_blockquote {
+                        span = span.color(fg_subtle_plus);
                     } else {
-                        fg_main
-                    });
+                        span = span.color(fg_main);
+                    }
+                    if sp.style.underline {
+                        span = span.underline(if is_blockquote {
+                            fg_subtle_plus
+                        } else {
+                            fg_main
+                        });
+                    }
+                    if sp.style.strikethrough || is_checked_item {
+                        deco.strikes.push((abs_s, abs_e, Some(fg_light)));
+                        span = span.color(fg_light);
+                    }
+                    deco.spans.push(span);
                 }
-                if sp.style.strikethrough || is_checked_item {
-                    deco.strikes.push((abs_s, abs_e, Some(fg_light)));
-                    span = span.color(fg_light);
-                }
-                deco.spans.push(span);
                 pos = sp.range.end;
             }
-            if pos < clean_end {
+            if pos < clean_end && !is_fully_concealed(pos, clean_end) {
                 let mut tail = Span::new(pos, clean_end).color(fg_superlight);
                 if let Some(h_px) = heading_px {
                     tail = tail.size(h_px);
                 }
                 deco.spans.push(tail);
-            }
-
-            for group in line_conceal_groups {
-                if !caret_intersects(caret_selection, &group.reveal_range) {
-                    for r in &group.conceal_ranges {
-                        if r.start < r.end && r.end <= text.len() {
-                            deco.concealed.push(r.clone());
-                        }
-                    }
-                }
             }
         }
 
@@ -884,19 +1652,28 @@ pub fn build_note_decorations(
         }
     }
 
+    let has_bare_links_to_shorten = settings.shorten_long_links
+        && links.iter().any(|l| !l.is_markdown_link && l.short_display != l.full_url);
+    let need_overlap_index = !doc.images.is_empty() || has_bare_links_to_shorten;
+    let merged_concealed = if need_overlap_index {
+        merge_sorted_ranges(deco.concealed.clone())
+    } else {
+        Vec::new()
+    };
+    let mut merged_replacements = if need_overlap_index {
+        merge_sorted_ranges(deco.replacements.iter().map(|(r, _)| r.clone()).collect())
+    } else {
+        Vec::new()
+    };
+    let mut image_added_replacement = false;
+
     // Markdown image caption preview (cursor-aware: compact label away from caret, raw syntax under caret)
     for img in &doc.images {
         if img.full_range.start >= img.full_range.end || img.full_range.end > text.len() {
             continue;
         }
-        let overlaps_replacement = deco
-            .replacements
-            .iter()
-            .any(|(r, _)| r.start < img.full_range.end && img.full_range.start < r.end);
-        let overlaps_conceal = deco
-            .concealed
-            .iter()
-            .any(|r| r.start < img.full_range.end && img.full_range.start < r.end);
+        let overlaps_replacement = overlaps_merged(&merged_replacements, &img.full_range);
+        let overlaps_conceal = overlaps_merged(&merged_concealed, &img.full_range);
         if overlaps_replacement || overlaps_conceal {
             continue;
         }
@@ -908,6 +1685,7 @@ pub fn build_note_decorations(
                 format!("▸ {label}")
             };
             deco.replacements.push((img.full_range.clone(), caption));
+            image_added_replacement = true;
             deco.spans.push(
                 Span::new(img.full_range.start, img.full_range.end)
                     .size((base_px * 0.85).max(11.0))
@@ -919,6 +1697,11 @@ pub fn build_note_decorations(
                 Span::new(img.full_range.start, img.full_range.end).color(fg_subtle),
             );
         }
+    }
+
+    if image_added_replacement && has_bare_links_to_shorten {
+        merged_replacements =
+            merge_sorted_ranges(deco.replacements.iter().map(|(r, _)| r.clone()).collect());
     }
 
     // Link styling & bare URL shortening (cursor-aware, never overlapping conceal or math)
@@ -940,20 +1723,12 @@ pub fn build_note_decorations(
                     .color(link_color)
                     .underline(link_color),
             );
-            let overlaps_replacement = deco
-                .replacements
-                .iter()
-                .any(|(r, _)| r.start < link.range.end && link.range.start < r.end);
-            let overlaps_conceal = deco
-                .concealed
-                .iter()
-                .any(|r| r.start < link.range.end && link.range.start < r.end);
             if settings.shorten_long_links
-                && !overlaps_replacement
-                && !overlaps_conceal
+                && link.short_display != link.full_url
                 && !caret_intersects(caret_selection, &link.range)
                 && !expanded_links.contains(&link.full_url)
-                && link.short_display != link.full_url
+                && !overlaps_merged(&merged_replacements, &link.range)
+                && !overlaps_merged(&merged_concealed, &link.range)
             {
                 deco.replacements
                     .push((link.range.clone(), link.short_display.clone()));
@@ -975,31 +1750,54 @@ pub fn build_note_decorations(
     deco
 }
 
-#[allow(clippy::too_many_arguments)]
 fn push_tokens_as_spans(
     spans: &mut Vec<Span>,
     tokens: &[CodeToken],
     line_start: usize,
-    theme: &ThemePalette,
-    fg_main: Color,
-    fg_subtle: Color,
-    fg_light: Color,
+    palette: CodeTokenPalette,
 ) {
+    let mut pending: Option<(usize, usize, Color, bool)> = None;
     for tok in tokens {
         if tok.range.is_empty() {
             continue;
         }
+        if tok.kind == TokenKind::Plain {
+            if let Some((ps, pe, color, italic)) = pending.take() {
+                let mut s = Span::new(ps, pe).color(color);
+                if italic {
+                    s = s.italic();
+                }
+                spans.push(s);
+            }
+            continue;
+        }
         let (color, italic) = match tok.kind {
-            TokenKind::Keyword => (hex_to_color(&theme.accent2_main), false),
-            TokenKind::TypeName => (hex_to_color(&theme.accent1_secondary), false),
-            TokenKind::StringLit => (hex_to_color(&theme.accent5_main), false),
-            TokenKind::Number => (Color::srgb_u8(225, 148, 66), false),
-            TokenKind::Function => (hex_to_color(&theme.accent2_main), false),
-            TokenKind::Comment => (fg_light, true),
-            TokenKind::Operator | TokenKind::Punctuation => (fg_subtle, false),
-            TokenKind::Plain => (fg_main, false),
+            TokenKind::Keyword => (palette.keyword, false),
+            TokenKind::TypeName => (palette.type_name, false),
+            TokenKind::StringLit => (palette.string_lit, false),
+            TokenKind::Number => (palette.number, false),
+            TokenKind::Function => (palette.function, false),
+            TokenKind::Comment => (palette.comment, true),
+            TokenKind::Operator | TokenKind::Punctuation => (palette.operator, false),
+            TokenKind::Plain => unreachable!(),
         };
-        let mut s = Span::new(line_start + tok.range.start, line_start + tok.range.end).color(color);
+        let abs_s = line_start + tok.range.start;
+        let abs_e = line_start + tok.range.end;
+        if let Some((ps, pe, pcol, pital)) = pending {
+            if pe == abs_s && pcol == color && pital == italic {
+                pending = Some((ps, abs_e, pcol, pital));
+                continue;
+            }
+            let mut s = Span::new(ps, pe).color(pcol);
+            if pital {
+                s = s.italic();
+            }
+            spans.push(s);
+        }
+        pending = Some((abs_s, abs_e, color, italic));
+    }
+    if let Some((ps, pe, color, italic)) = pending {
+        let mut s = Span::new(ps, pe).color(color);
         if italic {
             s = s.italic();
         }
@@ -1070,6 +1868,7 @@ fn build_link_display_map(
     if concealed.is_empty() && replacements.is_empty() {
         return DisplayMap::identity(text_len);
     }
+    let merged_concealed = merge_sorted_ranges(concealed.to_vec());
     let mut entries: Vec<(Range<usize>, usize)> =
         Vec::with_capacity(concealed.len() + replacements.len());
     for r in concealed {
@@ -1078,10 +1877,7 @@ fn build_link_display_map(
         }
     }
     for (r, rep) in replacements {
-        if r.start < r.end
-            && r.end <= text_len
-            && !concealed.iter().any(|c| c.start < r.end && r.start < c.end)
-        {
+        if r.start < r.end && r.end <= text_len && !overlaps_merged(&merged_concealed, r) {
             entries.push((r.clone(), rep.len()));
         }
     }
@@ -1134,7 +1930,7 @@ pub fn view_note_pane(
     state: &NotePaneState,
     cmd_held: bool,
 ) -> El {
-    let fp = settings_parse_fingerprint(settings);
+    let fp = settings_parse_fingerprint(settings, currency_rates);
     let text_hash = hash_text(content);
     let cache_hit = state.cached_parse.as_ref().filter(|c| {
         &c.note_id == note_id
@@ -1146,7 +1942,8 @@ pub fn view_note_pane(
     let parsed = match cache_hit {
         Some(c) => c,
         None => {
-            fallback_parse = compute_note_parse(note_id, content, settings);
+            fallback_parse =
+                compute_note_parse(note_id, content, text_hash, fp, settings, currency_rates);
             &fallback_parse
         }
     };
@@ -1154,53 +1951,29 @@ pub fn view_note_pane(
     let doc = &parsed.doc;
     let list_lines = &parsed.list_lines;
     let links = &parsed.links;
-
-    let math_ctx = MathContext::from_settings(settings, currency_rates);
-
-    let math_eval = if header.kind == Some(KeywordKind::Math) {
-        Some(evaluate_math_note_with_start(
-            content,
-            header.body_start_line,
-            &math_ctx,
-        ))
-    } else {
-        None
-    };
-
-    let sum_eval = if header.kind == Some(KeywordKind::Sum) {
-        Some(evaluate_sum_note(content, header.body_start_line, &math_ctx))
-    } else {
-        None
-    };
-
-    let avg_eval = if header.kind == Some(KeywordKind::Average) {
-        Some(evaluate_avg_note(content, header.body_start_line, &math_ctx))
-    } else {
-        None
-    };
-
-    let count_eval = if header.kind == Some(KeywordKind::Count) {
-        Some(evaluate_count_note(content, header.body_start_line))
-    } else {
-        None
-    };
+    let math_eval = parsed.math_eval.as_ref();
+    let sum_eval = parsed.sum_eval.as_ref();
+    let avg_eval = parsed.avg_eval.as_ref();
+    let count_eval = parsed.count_eval.as_ref();
 
     let sel_a = clamp_char_boundary(content, state.edit.anchor);
     let sel_b = clamp_char_boundary(content, state.edit.focus);
     let caret_selection = (sel_a.min(sel_b), sel_a.max(sel_b));
 
-    let deco = build_note_decorations(
+    let deco = build_note_decorations_cached(
         content,
         settings,
         theme,
         header,
         doc,
         list_lines,
+        Some(&parsed.list_inline_parses),
+        Some(&parsed.code_line_tokens),
         links,
         caret_selection,
         &state.expanded_links,
-        math_eval.as_ref(),
-        sum_eval.as_ref().map(|s| &s.line_calcs),
+        math_eval,
+        sum_eval.map(|s| &s.line_calcs),
         find_matches,
         active_find_match,
     );
@@ -1225,7 +1998,7 @@ pub fn view_note_pane(
     let text_style = note_text_style(font_px, false, false);
 
     let rich_style = RichStyle {
-        code_fg: Some(fg_subtle_plus),
+        code_fg: Some(fg_main),
         code_bg: inline_code_bg,
         code_block_bg: block_fill,
         link: accent2,
@@ -1234,11 +2007,11 @@ pub fn view_note_pane(
         marker: Some(fg_main),
     };
 
-    let checkbox_hits = deco.checkbox_hits.clone();
-    let math_hits = deco.math_hits.clone();
-    let links_for_press = links.clone();
-    let links_for_menu_build = links.clone();
-    let links_for_menu_pick = links.clone();
+    let checkbox_hits = deco.checkbox_hits;
+    let math_hits = deco.math_hits;
+    let links_for_press = Arc::clone(links);
+    let links_for_menu_build = Arc::clone(links);
+    let links_for_menu_pick = Arc::clone(links);
     let link_display_map = if links.is_empty() || state.edit.preedit().is_some() {
         None
     } else {
@@ -1250,6 +2023,7 @@ pub fn view_note_pane(
     };
     let note_id_key = note_id.as_str().to_owned();
 
+    let editor_w = (pane_width - 68.0).max(1.0);
     let mut editor = text_input(&state.edit, text_style)
         .key(state.editor_key)
         .label(if is_secondary {
@@ -1257,19 +2031,32 @@ pub fn view_note_pane(
         } else {
             "Note editor"
         })
-        .w_full()
+        .w(editor_w)
         .min_h(260.0)
         .return_inserts_newline(true)
         .color(fg_main)
         .caret(accent1, accent2.alpha(0.28))
         .rich_style(rich_style)
-        .code_block_style(CodeBlockStyle::new().padding(10.0, 4.0).spacing(4.0))
-        .spans(deco.spans)
-        .strikes(deco.strikes)
-        .line_fills(deco.line_fills)
-        .text_highlights(deco.highlights)
-        .conceal(deco.concealed)
-        .replace_ranges(deco.replacements)
+        .code_block_style(CodeBlockStyle::new().padding(10.0, 4.0).spacing(4.0));
+    if !deco.concealed.is_empty() {
+        editor = editor.conceal(deco.concealed);
+    }
+    if !deco.replacements.is_empty() {
+        editor = editor.replace_ranges(deco.replacements);
+    }
+    if !deco.strikes.is_empty() {
+        editor = editor.strikes(deco.strikes);
+    }
+    if !deco.line_fills.is_empty() {
+        editor = editor.line_fills(deco.line_fills);
+    }
+    if !deco.highlights.is_empty() {
+        editor = editor.text_highlights(deco.highlights);
+    }
+    if !deco.spans.is_empty() {
+        editor = editor.spans(deco.spans);
+    }
+    editor = editor
         .on_edit(move |s: &mut RustNotesApp| {
             s.active_pane_is_secondary = is_secondary;
             if is_secondary {
@@ -1368,7 +2155,7 @@ pub fn view_note_pane(
             "Ctrl+Click to open"
         };
         let mut attached_any_link = false;
-        for link in links {
+        for link in links.iter() {
             if link.range.start >= link.range.end || link.range.end > content.len() {
                 continue;
             }
@@ -1416,7 +2203,7 @@ pub fn view_note_pane(
 
     let mut content_col = col()
         .key(format!("pane-content-{}-{note_id_key}", state.pane_id))
-        .w_full()
+        .w(pane_width)
         .pt(44.0)
         .pb(64.0)
         .pl(34.0)
@@ -1456,7 +2243,7 @@ pub fn view_note_pane(
     }
 
     // Inline Sum / Average / Count summary block below note body
-    if let Some(sum) = &sum_eval {
+    if let Some(sum) = sum_eval {
         let total = sum.formatted_total.clone();
         let total_copy = total.clone();
         content_col = content_col.child(
@@ -1475,7 +2262,7 @@ pub fn view_note_pane(
                         .color(fg_subtle_plus),
                 ),
         );
-    } else if let Some(avg) = &avg_eval {
+    } else if let Some(avg) = avg_eval {
         let formatted = avg.formatted_average.clone();
         let count = avg.count;
         let avg_copy = formatted.clone();
@@ -1495,7 +2282,7 @@ pub fn view_note_pane(
                         .color(fg_subtle_plus),
                 ),
         );
-    } else if let Some(c) = &count_eval {
+    } else if let Some(c) = count_eval {
         let lines = [
             format!("Items: {}", c.items),
             format!("Words: {}", c.words),
@@ -1557,7 +2344,7 @@ pub fn view_note_pane(
         is_secondary,
         settings,
         theme,
-        math_eval.as_ref(),
+        math_eval,
         extensions,
         state,
     ) {
@@ -2250,23 +3037,39 @@ pub fn handle_pane_input_key(
     ev: &KeyEvent,
     tx: &mut Tx,
 ) -> bool {
+    {
+        let pane = if is_secondary {
+            &mut s.secondary_pane
+        } else {
+            &mut s.primary_pane
+        };
+        pane.sync_cursor_tracking();
+        // Fast path: plain typing with no slash popover open never intercepts keys.
+        if matches!(ev.key, Key::Text(_)) && ev.mods.is_empty() && !pane.slash_menu_open {
+            return false;
+        }
+    }
+
     let content = s.pane_note_content(is_secondary).to_owned();
     let header = parse_header(&content, &s.settings);
     let is_code_note = header.kind == Some(KeywordKind::Code);
     let is_list_note = header.kind == Some(KeywordKind::List);
 
-    let pane = if is_secondary {
-        &mut s.secondary_pane
-    } else {
-        &mut s.primary_pane
+    let (cursor_byte, selection, slash_open, ext_query, var_prefix, popup_idx) = {
+        let pane = if is_secondary {
+            &mut s.secondary_pane
+        } else {
+            &mut s.primary_pane
+        };
+        (
+            pane.last_cursor_byte,
+            pane.last_selection,
+            pane.slash_menu_open,
+            pane.ext_menu_query.clone(),
+            pane.var_autocomplete_prefix.clone(),
+            pane.selected_popup_idx,
+        )
     };
-    pane.sync_cursor_tracking();
-    let cursor_byte = pane.last_cursor_byte;
-    let selection = pane.last_selection;
-    let slash_open = pane.slash_menu_open;
-    let ext_query = pane.ext_menu_query.clone();
-    let var_prefix = pane.var_autocomplete_prefix.clone();
-    let popup_idx = pane.selected_popup_idx;
 
     // 1. Slash keyword menu quick keys 1..6 and Esc
     if slash_open {
@@ -2340,9 +3143,6 @@ pub fn handle_pane_input_key(
 
     // 3. Math variable autocomplete menu keys
     if let Some((rel_start, prefix)) = var_prefix {
-        let math_ctx = MathContext::from_settings(&s.settings, &s.currency_rates);
-        let math_eval = evaluate_math_note_with_start(&content, header.body_start_line, &math_ctx);
-        let matches = autocomplete_variables(&prefix, &math_eval);
         if ev.key == Key::Escape {
             let p = if is_secondary {
                 &mut s.secondary_pane
@@ -2352,34 +3152,55 @@ pub fn handle_pane_input_key(
             p.var_autocomplete_prefix = None;
             return true;
         }
-        if !matches.is_empty() {
-            let cap = matches.len().min(6);
-            match ev.key {
-                Key::Down if ev.mods.is_empty() => {
-                    let p = if is_secondary {
-                        &mut s.secondary_pane
-                    } else {
-                        &mut s.primary_pane
-                    };
-                    p.selected_popup_idx = (popup_idx + 1) % cap;
-                    return true;
+        if matches!(ev.key, Key::Down | Key::Up | Key::Tab | Key::Enter) && ev.mods.is_empty() {
+            let cached_eval = {
+                let p = if is_secondary {
+                    &s.secondary_pane
+                } else {
+                    &s.primary_pane
+                };
+                p.cached_parse.as_ref().and_then(|c| c.math_eval.as_ref())
+            };
+            let owned_eval;
+            let math_eval = match cached_eval {
+                Some(m) => m,
+                None => {
+                    let math_ctx = MathContext::from_settings(&s.settings, &s.currency_rates);
+                    owned_eval =
+                        evaluate_math_note_with_start(&content, header.body_start_line, &math_ctx);
+                    &owned_eval
                 }
-                Key::Up if ev.mods.is_empty() => {
-                    let p = if is_secondary {
-                        &mut s.secondary_pane
-                    } else {
-                        &mut s.primary_pane
-                    };
-                    p.selected_popup_idx = (popup_idx + cap - 1) % cap;
-                    return true;
-                }
-                Key::Tab | Key::Enter if ev.mods.is_empty() => {
-                    if let Some((var_name, _)) = matches.get(popup_idx.min(matches.len() - 1)) {
-                        s.complete_math_var_in_pane(is_secondary, rel_start, var_name, tx);
+            };
+            let matches = autocomplete_variables(&prefix, math_eval);
+            if !matches.is_empty() {
+                let cap = matches.len().min(6);
+                match ev.key {
+                    Key::Down => {
+                        let p = if is_secondary {
+                            &mut s.secondary_pane
+                        } else {
+                            &mut s.primary_pane
+                        };
+                        p.selected_popup_idx = (popup_idx + 1) % cap;
                         return true;
                     }
+                    Key::Up => {
+                        let p = if is_secondary {
+                            &mut s.secondary_pane
+                        } else {
+                            &mut s.primary_pane
+                        };
+                        p.selected_popup_idx = (popup_idx + cap - 1) % cap;
+                        return true;
+                    }
+                    Key::Tab | Key::Enter => {
+                        if let Some((var_name, _)) = matches.get(popup_idx.min(matches.len() - 1)) {
+                            s.complete_math_var_in_pane(is_secondary, rel_start, var_name, tx);
+                            return true;
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
     }
@@ -3137,5 +3958,70 @@ mod tests {
             split_bullet_line_on_enter(text, split_at, false, &settings).unwrap();
         assert_eq!(next, "  - hello\n  -  world");
         assert_eq!(cur, next.find(" world").unwrap());
+    }
+
+    #[test]
+    fn incremental_single_line_edit_matches_full_parse() {
+        let settings = Settings::default();
+        let rates = BTreeMap::new();
+        let note_id = NoteId::new();
+        let initial = concat!(
+            "math: Budget Scratchpad\n",
+            "rate: 100\n",
+            "total: rate * 4 =\n",
+            "Review **bold** with `code` and https://example.com/a\n",
+            "- [ ] Task one with *italic*\n",
+            "```rust\n",
+            "let x = 42;\n",
+            "```\n",
+            "Docs at [Spec](https://example.com/spec)\n",
+        );
+
+        let mut pane = NotePaneState::new("primary");
+        pane.bind_note(&note_id, initial, &settings, &rates);
+
+        let edits = [
+            // 1. Plain prose edit on a markdown + link line
+            initial.replace("Review **bold**", "Review **bold** now"),
+            // 2. Checklist line edit
+            initial.replace("Task one with *italic*", "Task one updated with *italic*"),
+            // 3. Math expression line edit (falls back to full re-eval / keeps math accurate)
+            initial.replace("rate: 100", "rate: 250"),
+            // 4. Adding a bare URL on a prose line
+            initial.replace("Review **bold**", "Review https://rust-lang.org **bold**"),
+            // 5. Editing inside a fenced code block
+            initial.replace("let x = 42;", "let x = 99;"),
+        ];
+
+        for next_text in edits {
+            // Reset to initial cached state before applying each edit
+            pane.cached_parse = None;
+            pane.edit.text = initial.to_owned();
+            pane.ensure_parse_cache(&note_id, &settings, &rates);
+
+            pane.edit.text = next_text.clone();
+            pane.update_parse_cache_for_edit(&note_id, initial, &settings, &rates);
+            let inc = pane.cached_parse.as_ref().expect("incremental cache").clone();
+
+            let full = compute_note_parse(
+                &note_id,
+                &next_text,
+                hash_text(&next_text),
+                settings_parse_fingerprint(&settings, &rates),
+                &settings,
+                &rates,
+            );
+            assert_eq!(inc.header.kind, full.header.kind);
+            assert_eq!(inc.doc.lines, full.doc.lines);
+            assert_eq!(inc.doc.inline_spans, full.doc.inline_spans);
+            assert_eq!(inc.doc.fences, full.doc.fences);
+            assert_eq!(inc.list_lines, full.list_lines);
+            assert_eq!(inc.links.as_ref(), full.links.as_ref());
+            assert_eq!(inc.code_line_tokens, full.code_line_tokens);
+            assert_eq!(
+                inc.math_eval.as_ref().map(|m| &m.line_results),
+                full.math_eval.as_ref().map(|m| &m.line_results),
+            );
+        }
     }
 }

@@ -204,6 +204,35 @@ fn horizontal_rule_range(clean_line: &str) -> Option<Range<usize>> {
     }
 }
 
+pub(crate) fn classify_non_fence_line(
+    clean_line: &str,
+    line_start: usize,
+    clean_end: usize,
+) -> Option<(LineKind, Option<Range<usize>>, usize)> {
+    if parse_fence_opener(clean_line).is_some() {
+        return None;
+    }
+    let trimmed = clean_line.trim_start();
+    let classified = if trimmed.starts_with("//") {
+        (LineKind::Comment, None, line_start)
+    } else if let Some((lvl, pref_len)) = parse_heading_prefix(clean_line) {
+        let p_end = line_start + pref_len;
+        (LineKind::Heading(lvl), Some(line_start..p_end), p_end)
+    } else if let Some(pref_len) = blockquote_prefix_len(clean_line) {
+        let p_end = line_start + pref_len;
+        (LineKind::BlockQuote, Some(line_start..p_end), p_end)
+    } else if let Some(hr_rel) = horizontal_rule_range(clean_line) {
+        (
+            LineKind::HorizontalRule,
+            Some((line_start + hr_rel.start)..(line_start + hr_rel.end)),
+            clean_end,
+        )
+    } else {
+        (LineKind::Normal, None, line_start)
+    };
+    Some(classified)
+}
+
 pub fn classify_line(line: &str) -> LineKind {
     let clean = line.strip_suffix('\r').unwrap_or(line);
     let trimmed = clean.trim_start();
@@ -333,13 +362,54 @@ struct OpenLinkFrame {
     max_child_end: usize,
 }
 
+fn needs_inline_markdown_parse(slice: &str) -> bool {
+    let bytes = slice.as_bytes();
+    let mut non_intraword_underscores = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'*' | b'~' | b'`' | b'[' | b'<' | b'\\' => return true,
+            b'_' => {
+                let prev_alnum = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+                let next_alnum = i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphanumeric();
+                if !(prev_alnum && next_alnum) {
+                    non_intraword_underscores += 1;
+                    if non_intraword_underscores >= 2 {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 pub fn parse_inline_slice(
     slice: &str,
     base_offset: usize,
     line_index: usize,
 ) -> InlineParseResult {
+    let mut buf = String::new();
+    parse_inline_slice_with_buf(slice, base_offset, line_index, &mut buf)
+}
+
+pub(crate) fn parse_inline_slice_with_buf(
+    slice: &str,
+    base_offset: usize,
+    line_index: usize,
+    buf: &mut String,
+) -> InlineParseResult {
     let mut result = InlineParseResult::default();
     if slice.is_empty() {
+        return result;
+    }
+
+    if !needs_inline_markdown_parse(slice) {
+        result.spans.push(StyledSpan {
+            range: base_offset..(base_offset + slice.len()),
+            text: slice.to_string(),
+            style: InlineStyle::default(),
+        });
         return result;
     }
 
@@ -348,7 +418,11 @@ pub fn parse_inline_slice(
     let prefix_len = PREFIX.len();
     let slice_end_in_buf = prefix_len + slice.len();
 
-    let mut buf = String::with_capacity(prefix_len + slice.len() + SUFFIX.len());
+    buf.clear();
+    let needed = prefix_len + slice.len() + SUFFIX.len();
+    if buf.capacity() < needed {
+        buf.reserve(needed - buf.capacity());
+    }
     buf.push_str(PREFIX);
     buf.push_str(slice);
     buf.push_str(SUFFIX);
@@ -385,7 +459,7 @@ pub fn parse_inline_slice(
     };
 
     let options = Options::ENABLE_STRIKETHROUGH;
-    let parser = Parser::new_ext(&buf, options).into_offset_iter();
+    let parser = Parser::new_ext(buf.as_str(), options).into_offset_iter();
 
     for (event, raw_range) in parser {
         match event {
@@ -925,6 +999,7 @@ pub fn parse_document(
     }
 
     // Pass 2: Inline markdown parsing for Normal / Heading / BlockQuote body slices
+    let mut inline_buf = String::with_capacity(256);
     for line in &doc.lines {
         if line.line_index == 0 && skip_first_line {
             continue;
@@ -939,7 +1014,8 @@ pub fn parse_document(
             continue;
         }
         let body_slice = &content[line.body_start..line.range.end];
-        let parsed = parse_inline_slice(body_slice, line.body_start, line.line_index);
+        let parsed =
+            parse_inline_slice_with_buf(body_slice, line.body_start, line.line_index, &mut inline_buf);
         doc.inline_spans.extend(parsed.spans);
         doc.conceal_groups.extend(parsed.conceal_groups);
         doc.links.extend(parsed.links);
@@ -1831,5 +1907,40 @@ mod tests {
             &text[doc.images[1].full_range.clone()],
             "![`code` alt](<images/with spaces.png>)"
         );
+    }
+
+    #[test]
+    fn inline_fast_path_skips_only_truly_plain_slices() {
+        // Plain prose and intraword underscores (e.g. math variables) skip pulldown-cmark
+        for plain in [
+            "Plain prose with numbers 12345 and punctuation.,:;?!",
+            "cost_0: sprint_cost + 25 =",
+            "single_underscore here",
+            "a_b_c_d",
+        ] {
+            assert!(!needs_inline_markdown_parse(plain), "expected fast path for {plain:?}");
+            let res = parse_inline_slice(plain, 0, 0);
+            assert_eq!(res.spans.len(), 1);
+            assert_eq!(res.spans[0].style, InlineStyle::default());
+            assert_eq!(res.spans[0].text, plain);
+            assert!(res.links.is_empty());
+            assert!(res.images.is_empty());
+        }
+
+        // Real markdown emphasis, underline, strike, code, links, escapes must invoke parser
+        for styled in [
+            "**bold**",
+            "*italic*",
+            "_italic_",
+            "__underlined__",
+            "~~strike~~",
+            "`code`",
+            "[link](https://example.com)",
+            "escaped \\*star\\*",
+            "![alt](images/a.png)",
+            "foo _bar_ baz",
+        ] {
+            assert!(needs_inline_markdown_parse(styled), "expected parser for {styled:?}");
+        }
     }
 }

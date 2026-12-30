@@ -67,14 +67,6 @@ fn split_indent(line: &str) -> (usize, &str, &str) {
     (level, &line[..i], &line[i..])
 }
 
-fn is_heading_rest(rest: &str) -> bool {
-    matches!(classify_line(rest), LineKind::Heading(_))
-}
-
-fn is_comment_rest(rest: &str) -> bool {
-    rest.starts_with("//")
-}
-
 fn is_non_list_rest(rest: &str) -> bool {
     rest.trim().is_empty()
         || matches!(
@@ -211,52 +203,162 @@ pub(crate) fn format_numbered_label(number: usize, indent_level: usize) -> Strin
     }
 }
 
+/// Parse a single non-fence, non-code line when neither the old nor new line participates in
+/// numbered list sequencing. Returns `None` if numbered list state might be affected (caller
+/// should fall back to a full `parse_list_lines_with_fences`).
+pub(crate) fn parse_single_non_numbered_list_line(
+    clean_line: &str,
+    line_index: usize,
+    is_list_keyword: bool,
+    settings: &Settings,
+) -> Option<ParsedListLine> {
+    if is_list_keyword && line_index == 0 {
+        return None;
+    }
+    let (indent_level, _indent, rest) = split_indent(clean_line);
+    let rest_kind = classify_line(rest);
+    if rest_kind == LineKind::CodeFence {
+        return None;
+    }
+    let is_comment = rest_kind == LineKind::Comment;
+    let is_heading = matches!(rest_kind, LineKind::Heading(_));
+    if rest.trim().is_empty() || rest_kind != LineKind::Normal {
+        return Some(ParsedListLine {
+            line_index,
+            indent_level,
+            marker: None,
+            text: rest.to_string(),
+            is_comment,
+            is_heading,
+        });
+    }
+
+    if let Some(raw) = parse_raw_marker(rest) {
+        match raw.kind {
+            RawMarkerKind::Checkbox { checked, .. }
+                if settings.auto_checkboxes || is_list_keyword =>
+            {
+                return Some(ParsedListLine {
+                    line_index,
+                    indent_level,
+                    marker: Some(LineMarkerKind::Checkbox { checked }),
+                    text: raw.text.to_string(),
+                    is_comment,
+                    is_heading,
+                });
+            }
+            RawMarkerKind::Bullet if settings.auto_bullets || is_list_keyword => {
+                return Some(ParsedListLine {
+                    line_index,
+                    indent_level,
+                    marker: Some(LineMarkerKind::Bullet),
+                    text: raw.text.to_string(),
+                    is_comment,
+                    is_heading,
+                });
+            }
+            RawMarkerKind::Numbered { .. } if settings.auto_numbered_lists || is_list_keyword => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+
+    if is_list_keyword {
+        let marker = match settings.default_list_style {
+            ListStyle::Checkboxes => LineMarkerKind::Checkbox { checked: false },
+            ListStyle::Bullets => LineMarkerKind::Bullet,
+            ListStyle::Numbered => return None,
+        };
+        Some(ParsedListLine {
+            line_index,
+            indent_level,
+            marker: Some(marker),
+            text: rest.to_string(),
+            is_comment,
+            is_heading,
+        })
+    } else {
+        Some(ParsedListLine {
+            line_index,
+            indent_level,
+            marker: None,
+            text: rest.to_string(),
+            is_comment,
+            is_heading,
+        })
+    }
+}
+
 pub fn parse_list_lines(
     content: &str,
     is_list_keyword: bool,
     is_code_keyword: bool,
     settings: &Settings,
 ) -> Vec<ParsedListLine> {
-    let lines = split_lines(content);
+    if content.is_empty() {
+        return Vec::new();
+    }
     let fences = if is_code_keyword {
         Vec::new()
     } else {
         find_code_fence_blocks_detailed(content)
     };
-    let mut out = Vec::with_capacity(lines.len());
-    let mut implicit_num_stack: Vec<(usize, usize)> = Vec::new();
+    parse_list_lines_with_fences(content, is_list_keyword, is_code_keyword, settings, &fences)
+}
 
-    for (line_index, line) in lines.into_iter().enumerate() {
+pub fn parse_list_lines_with_fences(
+    content: &str,
+    is_list_keyword: bool,
+    is_code_keyword: bool,
+    settings: &Settings,
+    fences: &[CodeFenceBlock],
+) -> Vec<ParsedListLine> {
+    if content.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut implicit_num_stack: Vec<(usize, usize)> = Vec::new();
+    let mut fence_cursor = 0usize;
+
+    for (line_index, raw_line) in content.split('\n').enumerate() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let (indent_level, _indent, rest) = split_indent(line);
-        let is_comment = is_comment_rest(rest);
-        let is_heading = is_heading_rest(rest);
 
         if is_code_keyword {
+            let rest_kind = classify_line(rest);
             out.push(ParsedListLine {
                 line_index,
                 indent_level,
                 marker: None,
                 text: rest.to_string(),
-                is_comment,
-                is_heading,
+                is_comment: rest_kind == LineKind::Comment,
+                is_heading: matches!(rest_kind, LineKind::Heading(_)),
             });
             continue;
         }
 
         if is_list_keyword && line_index == 0 {
             implicit_num_stack.clear();
+            let rest_kind = classify_line(rest);
             out.push(ParsedListLine {
                 line_index,
                 indent_level,
                 marker: None,
                 text: rest.to_string(),
-                is_comment,
-                is_heading,
+                is_comment: rest_kind == LineKind::Comment,
+                is_heading: matches!(rest_kind, LineKind::Heading(_)),
             });
             continue;
         }
 
-        if is_line_in_code_fence(&fences, line_index) {
+        while fence_cursor < fences.len() && fences[fence_cursor].end_line < line_index {
+            fence_cursor += 1;
+        }
+        let in_fence = fence_cursor < fences.len()
+            && line_index >= fences[fence_cursor].start_line
+            && line_index <= fences[fence_cursor].end_line;
+        if in_fence {
             implicit_num_stack.clear();
             out.push(ParsedListLine {
                 line_index,
@@ -269,7 +371,10 @@ pub fn parse_list_lines(
             continue;
         }
 
-        if is_non_list_rest(rest) {
+        let rest_kind = classify_line(rest);
+        let is_comment = rest_kind == LineKind::Comment;
+        let is_heading = matches!(rest_kind, LineKind::Heading(_));
+        if rest.trim().is_empty() || rest_kind != LineKind::Normal {
             implicit_num_stack.clear();
             out.push(ParsedListLine {
                 line_index,

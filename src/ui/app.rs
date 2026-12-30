@@ -21,7 +21,6 @@ use crate::domain::{
 use crate::engine::autopaste::AutoPasteState;
 use crate::engine::find::{replace_all, replace_one};
 use crate::engine::keyword::parse_header;
-use crate::engine::math::{evaluate_math_note_with_start, MathContext};
 use crate::engine::timer::{TimerCommand, TimerState, TimerStatus};
 use crate::extensions::{CommandType, ExtensionRegistry};
 use crate::integrations::{
@@ -39,8 +38,8 @@ use crate::storage::{
 use crate::ui::editor::{
     apply_extension_result, apply_list_check_trigger, apply_slash_keyword_result,
     line_bounds_at_byte, start_timer_from_cmd, sync_editor_blocks,
-    sync_editor_blocks_from_parsed, update_popup_states, view_note_pane, CursorPlacement,
-    NotePaneState, PRIMARY_EDITOR_KEY, SECONDARY_EDITOR_KEY,
+    sync_editor_blocks_from_parsed, view_note_pane, CursorPlacement, NotePaneState,
+    PRIMARY_EDITOR_KEY, SECONDARY_EDITOR_KEY,
 };
 use crate::ui::find_bar::{view_find_bar, FindBarState, FIND_INPUT_KEY};
 use crate::ui::fonts::{
@@ -172,6 +171,8 @@ pub struct AppLaunchConfig {
     pub ipc_rx: Option<Receiver<IpcRequest>>,
 }
 
+const DIRTY_NOTE_DEBOUNCE: Duration = Duration::from_millis(250);
+
 pub struct RustNotesApp {
     pub store: NoteStore,
     pub data_dir: PathBuf,
@@ -186,6 +187,8 @@ pub struct RustNotesApp {
     pub slotted: Vec<Note>,
     pub active_slot: SlotIndex,
     pub viewing_slotted: bool,
+    pub dirty_notes: HashMap<NoteId, Instant>,
+    dirty_wake_at: Option<f64>,
 
     pub primary_pane: NotePaneState,
     pub secondary_pane: NotePaneState,
@@ -327,6 +330,8 @@ impl RustNotesApp {
             slotted,
             active_slot: SlotIndex::ALL[0],
             viewing_slotted,
+            dirty_notes: HashMap::new(),
+            dirty_wake_at: None,
             primary_pane,
             secondary_pane: NotePaneState::new("secondary"),
             active_pane_is_secondary: false,
@@ -381,9 +386,18 @@ impl RustNotesApp {
             let eph_content = self.current_ephemeral().content.clone();
             let slot_id = self.current_slotted().id.clone();
             let slot_content = self.current_slotted().content.clone();
-            self.primary_pane.bind_note(&eph_id, &eph_content, &self.settings);
-            self.secondary_pane
-                .bind_note(&slot_id, &slot_content, &self.settings);
+            self.primary_pane.bind_note(
+                &eph_id,
+                &eph_content,
+                &self.settings,
+                &self.currency_rates,
+            );
+            self.secondary_pane.bind_note(
+                &slot_id,
+                &slot_content,
+                &self.settings,
+                &self.currency_rates,
+            );
         } else {
             let (id, content) = if self.viewing_slotted {
                 let n = self.current_slotted();
@@ -392,7 +406,8 @@ impl RustNotesApp {
                 let n = self.current_ephemeral();
                 (n.id.clone(), n.content.clone())
             };
-            self.primary_pane.bind_note(&id, &content, &self.settings);
+            self.primary_pane
+                .bind_note(&id, &content, &self.settings, &self.currency_rates);
         }
     }
 
@@ -404,14 +419,17 @@ impl RustNotesApp {
         }
         self.sync_panes_to_notes();
         if let Some(id) = self.primary_pane.note_id.clone() {
-            self.primary_pane.ensure_parse_cache(&id, &self.settings);
+            self.primary_pane
+                .ensure_parse_cache(&id, &self.settings, &self.currency_rates);
         }
         if let Some(id) = self.secondary_pane.note_id.clone() {
-            self.secondary_pane.ensure_parse_cache(&id, &self.settings);
+            self.secondary_pane
+                .ensure_parse_cache(&id, &self.settings, &self.currency_rates);
         }
     }
 
     pub fn reload_notes(&mut self) {
+        self.flush_dirty_notes();
         if let Ok(mut eph) = self.store.list_ephemeral() {
             if eph.is_empty() {
                 if let Ok(fresh) = self.store.create_ephemeral("") {
@@ -501,15 +519,56 @@ impl RustNotesApp {
         }
     }
 
-    pub fn persist_note_by_id(&mut self, id: &NoteId, content: &str) {
+    fn update_in_memory_note(&mut self, id: &NoteId, content: &str) {
         if let Some(n) = self.ephemeral.iter_mut().find(|n| &n.id == id) {
-            n.content = content.to_owned();
+            n.content.clear();
+            n.content.push_str(content);
             n.updated_at = Utc::now();
         } else if let Some(n) = self.slotted.iter_mut().find(|n| &n.id == id) {
-            n.content = content.to_owned();
+            n.content.clear();
+            n.content.push_str(content);
             n.updated_at = Utc::now();
         }
-        let _ = self.store.update_note_content(id, content);
+    }
+
+    pub fn persist_note_by_id(&mut self, id: &NoteId, content: &str) {
+        self.update_in_memory_note(id, content);
+        self.dirty_notes.remove(id);
+        if let Err(err) = self.store.update_note_content(id, content) {
+            eprintln!("[rustnotes] failed to save note {}: {err}", id.as_str());
+            self.show_toast(format!("Save failed: {err}"), self.last_clock_secs);
+        }
+    }
+
+    pub fn stage_note_edit(&mut self, id: &NoteId, content: &str) {
+        self.update_in_memory_note(id, content);
+        self.dirty_notes.insert(id.clone(), Instant::now());
+    }
+
+    pub fn flush_dirty_notes(&mut self) {
+        self.dirty_wake_at = None;
+        if self.dirty_notes.is_empty() {
+            return;
+        }
+        let pending: Vec<NoteId> = self.dirty_notes.drain().map(|(id, _)| id).collect();
+        let mut last_err: Option<String> = None;
+        for id in pending {
+            let content = self
+                .ephemeral
+                .iter()
+                .find(|n| n.id == id)
+                .or_else(|| self.slotted.iter().find(|n| n.id == id))
+                .map(|n| n.content.as_str());
+            if let Some(text) = content {
+                if let Err(err) = self.store.update_note_content(&id, text) {
+                    eprintln!("[rustnotes] failed to flush note {}: {err}", id.as_str());
+                    last_err = Some(err.to_string());
+                }
+            }
+        }
+        if let Some(err) = last_err {
+            self.show_toast(format!("Save failed: {err}"), self.last_clock_secs);
+        }
     }
 
     pub fn show_toast(&mut self, msg: impl Into<String>, now_secs: f64) {
@@ -546,7 +605,7 @@ impl RustNotesApp {
         } else {
             pane.edit.set_selection(anchor, focus);
         }
-        pane.ensure_parse_cache(&note_id, &self.settings);
+        pane.ensure_parse_cache(&note_id, &self.settings, &self.currency_rates);
         if let Some(cached) = &pane.cached_parse {
             let is_code_note = cached.header.kind == Some(KeywordKind::Code);
             sync_editor_blocks_from_parsed(
@@ -575,50 +634,87 @@ impl RustNotesApp {
 
     pub fn on_pane_text_changed(&mut self, is_secondary: bool, _tx: &mut Tx) {
         self.active_pane_is_secondary = is_secondary;
-        let (mut text, mut cursor) = {
+        let trigger_update = {
             let pane = if is_secondary {
                 &mut self.secondary_pane
             } else {
                 &mut self.primary_pane
             };
             pane.sync_cursor_tracking();
-            (pane.edit.text.clone(), pane.last_cursor_byte)
+            apply_list_check_trigger(&pane.edit.text, pane.last_cursor_byte, &self.settings)
         };
 
         // Check `/x` trigger in list mode
-        if let Some((updated, next_cur)) = apply_list_check_trigger(&text, cursor, &self.settings) {
-            text = updated;
-            cursor = next_cur;
+        if let Some((updated, next_cur)) = trigger_update {
             let pane = if is_secondary {
                 &mut self.secondary_pane
             } else {
                 &mut self.primary_pane
             };
-            pane.edit.amend_text(&text);
-            pane.edit.set_caret(cursor);
+            pane.edit.amend_text(&updated);
+            pane.edit.set_caret(next_cur);
         }
 
         let note_id = self.pane_note_id(is_secondary);
-        self.persist_note_by_id(&note_id, &text);
-        let pane = if is_secondary {
-            &mut self.secondary_pane
-        } else {
-            &mut self.primary_pane
-        };
-        pane.ensure_parse_cache(&note_id, &self.settings);
-        if let Some(cached) = &pane.cached_parse {
-            let is_code_note = cached.header.kind == Some(KeywordKind::Code);
-            sync_editor_blocks_from_parsed(
-                &mut pane.edit,
-                is_code_note,
-                &cached.doc,
-                &cached.list_lines,
+        {
+            let old_text = if self.settings.split_screen {
+                if is_secondary {
+                    self.slotted[self.active_slot.get() as usize].content.as_str()
+                } else {
+                    self.ephemeral[self.ephemeral_idx.min(self.ephemeral.len() - 1)]
+                        .content
+                        .as_str()
+                }
+            } else if self.viewing_slotted {
+                self.slotted[self.active_slot.get() as usize].content.as_str()
+            } else {
+                self.ephemeral[self.ephemeral_idx.min(self.ephemeral.len() - 1)]
+                    .content
+                    .as_str()
+            };
+            let pane = if is_secondary {
+                &mut self.secondary_pane
+            } else {
+                &mut self.primary_pane
+            };
+            pane.update_parse_cache_for_edit(
+                &note_id,
+                old_text,
+                &self.settings,
+                &self.currency_rates,
             );
-        } else {
-            sync_editor_blocks(&mut pane.edit, &self.settings);
+            if let Some(cached) = &pane.cached_parse {
+                let is_code_note = cached.header.kind == Some(KeywordKind::Code);
+                sync_editor_blocks_from_parsed(
+                    &mut pane.edit,
+                    is_code_note,
+                    &cached.doc,
+                    &cached.list_lines,
+                );
+            } else {
+                sync_editor_blocks(&mut pane.edit, &self.settings);
+            }
+            pane.sync_cursor_tracking();
+            pane.update_popovers_from_cache(&self.settings);
         }
-        pane.sync_cursor_tracking();
-        self.refresh_pane_popovers(is_secondary);
+        // Update in-memory note content in place (reusing String capacity) and mark dirty
+        {
+            let new_text = if is_secondary {
+                self.secondary_pane.edit.text.as_str()
+            } else {
+                self.primary_pane.edit.text.as_str()
+            };
+            if let Some(n) = self.ephemeral.iter_mut().find(|n| n.id == note_id) {
+                n.content.clear();
+                n.content.push_str(new_text);
+                n.updated_at = Utc::now();
+            } else if let Some(n) = self.slotted.iter_mut().find(|n| n.id == note_id) {
+                n.content.clear();
+                n.content.push_str(new_text);
+                n.updated_at = Utc::now();
+            }
+            self.dirty_notes.insert(note_id, Instant::now());
+        }
         if self.find_bar.open {
             self.recompute_find_matches();
         }
@@ -636,24 +732,12 @@ impl RustNotesApp {
     }
 
     fn refresh_pane_popovers(&mut self, is_secondary: bool) {
-        let content = self.pane_note_content(is_secondary).to_owned();
-        let header = parse_header(&content, &self.settings);
-        let math_eval = if header.kind == Some(KeywordKind::Math) {
-            let ctx = MathContext::from_settings(&self.settings, &self.currency_rates);
-            Some(evaluate_math_note_with_start(
-                &content,
-                header.body_start_line,
-                &ctx,
-            ))
-        } else {
-            None
-        };
         let pane = if is_secondary {
             &mut self.secondary_pane
         } else {
             &mut self.primary_pane
         };
-        update_popup_states(&content, &self.settings, &header, math_eval.as_ref(), pane);
+        pane.update_popovers_from_cache(&self.settings);
     }
 
     pub fn toggle_checkbox_in_pane(&mut self, is_secondary: bool, line_idx: usize, _tx: &mut Tx) {
@@ -789,6 +873,7 @@ impl RustNotesApp {
 
     /// Clean up the currently viewed ephemeral note if it is empty before leaving it.
     pub fn cleanup_empty_current_ephemeral(&mut self) {
+        self.flush_dirty_notes();
         if self.ephemeral.len() <= 1 {
             return;
         }
@@ -806,6 +891,7 @@ impl RustNotesApp {
 
     /// Step toward newer notes (`Cmd+[`). Stepping past index 0 creates a fresh note if note 0 has text.
     pub fn step_newer_or_create(&mut self) {
+        self.flush_dirty_notes();
         if self.viewing_slotted && !self.settings.split_screen {
             let cur = self.active_slot.get();
             let prev = if cur == 0 { 8 } else { cur - 1 };
@@ -852,6 +938,7 @@ impl RustNotesApp {
     /// Step toward older notes (`Cmd+]`).
     /// If already on the last page and it has text, starts a fresh blank ephemeral note at the end.
     pub fn step_older_or_create(&mut self) {
+        self.flush_dirty_notes();
         if self.viewing_slotted && !self.settings.split_screen {
             let next = (self.active_slot.get() + 1) % 9;
             self.active_slot = SlotIndex::new(next).unwrap();
@@ -891,6 +978,7 @@ impl RustNotesApp {
     }
 
     pub fn jump_to_front(&mut self) {
+        self.flush_dirty_notes();
         if self.viewing_slotted && !self.settings.split_screen {
             self.active_slot = SlotIndex::ALL[0];
             self.sync_panes_to_notes();
@@ -904,6 +992,7 @@ impl RustNotesApp {
     }
 
     pub fn promote_current_ephemeral(&mut self) -> bool {
+        self.flush_dirty_notes();
         if self.viewing_slotted && !self.settings.split_screen {
             return false;
         }
@@ -918,6 +1007,7 @@ impl RustNotesApp {
     }
 
     pub fn swap_space(&mut self) {
+        self.flush_dirty_notes();
         if !self.viewing_slotted {
             self.cleanup_empty_current_ephemeral();
         }
@@ -926,6 +1016,7 @@ impl RustNotesApp {
     }
 
     pub fn select_slot(&mut self, slot: SlotIndex, tx: &mut Tx) {
+        self.flush_dirty_notes();
         self.active_slot = slot;
         if self.settings.split_screen {
             self.active_pane_is_secondary = true;
@@ -938,12 +1029,14 @@ impl RustNotesApp {
     }
 
     pub fn toggle_split_screen(&mut self) {
+        self.flush_dirty_notes();
         self.settings.split_screen = !self.settings.split_screen;
         self.save_settings();
         self.sync_panes_to_notes();
     }
 
     pub fn create_new_note_or_warn(&mut self, now_secs: f64) {
+        self.flush_dirty_notes();
         if self.viewing_slotted && !self.settings.split_screen {
             self.viewing_slotted = false;
         }
@@ -973,6 +1066,7 @@ impl RustNotesApp {
     }
 
     pub fn open_note_by_id(&mut self, id: &NoteId) {
+        self.flush_dirty_notes();
         if let Some(pos) = self.ephemeral.iter().position(|n| &n.id == id) {
             if !self.viewing_slotted && pos != self.ephemeral_idx {
                 let leaving_id = self.ephemeral[self.ephemeral_idx].id.clone();
@@ -1008,6 +1102,7 @@ impl RustNotesApp {
     }
 
     pub fn delete_ephemeral_note(&mut self, id: &NoteId) {
+        self.flush_dirty_notes();
         if self.store.delete_to_void(id).unwrap_or(false) {
             self.reload_notes();
             if self.find_bar.open {
@@ -1082,6 +1177,7 @@ impl RustNotesApp {
     }
 
     pub fn create_note_from_search(&mut self, content: &str, tx: &mut Tx) {
+        self.flush_dirty_notes();
         if let Ok(fresh) = self.store.create_ephemeral(content) {
             self.ephemeral.insert(0, fresh);
             self.ephemeral_idx = 0;
@@ -1412,6 +1508,7 @@ impl RustNotesApp {
     }
 
     pub fn backup_now(&mut self, now_secs: f64) {
+        self.flush_dirty_notes();
         let db_path = self.data_dir.join("notes.db");
         let backups_dir = self.data_dir.join("backups");
         match create_backup(&db_path, &backups_dir, self.settings.backups_to_keep) {
@@ -1431,6 +1528,7 @@ impl RustNotesApp {
     }
 
     pub fn restore_backup_path(&mut self, backup_path: &Path, now_secs: f64) {
+        self.flush_dirty_notes();
         let db_path = self.data_dir.join("notes.db");
         let backups_dir = self.data_dir.join("backups");
         match restore_backup(
@@ -1475,6 +1573,7 @@ impl RustNotesApp {
 
     /// Evaluate `new_note_after` focus-loss policy when focus returns.
     pub fn check_focus_regained(&mut self, now: DateTime<Utc>) -> bool {
+        self.flush_dirty_notes();
         let Some(lost_at) = self.focus_lost_at.take() else {
             return false;
         };
@@ -1502,6 +1601,7 @@ impl RustNotesApp {
         &mut self,
         action: &UrlAction,
     ) -> Result<(UrlActionOutcome, String), String> {
+        self.flush_dirty_notes();
         let outcome = execute_url_action(action, &mut self.store)?;
         match &outcome {
             UrlActionOutcome::Opened => {
@@ -1555,6 +1655,7 @@ impl RustNotesApp {
     }
 
     pub fn export_current_note(&mut self, dest: ExportDestination, now_secs: f64) {
+        self.flush_dirty_notes();
         let content = self.current_focused_note().content.clone();
         let exports_dir = self.data_dir.join("exports");
         let stamp = Local::now().format("%Y%m%d-%H%M%S");
@@ -1602,6 +1703,7 @@ impl RustNotesApp {
     }
 
     pub fn export_all_zip(&mut self, now_secs: f64) {
+        self.flush_dirty_notes();
         let mut all = self.ephemeral.clone();
         all.extend(self.slotted.clone());
         let path = self.data_dir.join("exports").join(format!(
@@ -1903,10 +2005,34 @@ impl RustNotesApp {
     }
 }
 
+impl Drop for RustNotesApp {
+    fn drop(&mut self) {
+        self.flush_dirty_notes();
+    }
+}
+
 /// Rune frame poll: drives IPC drain, timer ticks, AutoPaste, toast expiry, backups, and focus requests.
 pub fn poll(s: &mut RustNotesApp, now: f64, tx: &mut Tx) -> bool {
     s.last_clock_secs = now;
     let mut dirty = false;
+
+    if !s.dirty_notes.is_empty() {
+        let now_inst = Instant::now();
+        if let Some(oldest) = s.dirty_notes.values().copied().min() {
+            let elapsed = now_inst.saturating_duration_since(oldest);
+            if elapsed >= DIRTY_NOTE_DEBOUNCE {
+                s.flush_dirty_notes();
+            } else {
+                let remaining = DIRTY_NOTE_DEBOUNCE
+                    .saturating_sub(elapsed)
+                    .max(Duration::from_millis(50));
+                if s.dirty_wake_at.is_none_or(|at| now >= at) {
+                    s.dirty_wake_at = Some(now + remaining.as_secs_f64());
+                    tx.wake_after(remaining);
+                }
+            }
+        }
+    }
 
     if s.sync_runtime_fonts(tx) {
         dirty = true;
@@ -2016,6 +2142,7 @@ pub fn poll(s: &mut RustNotesApp, now: f64, tx: &mut Tx) -> bool {
     if now - s.last_backup_check_secs >= 60.0 {
         s.last_backup_check_secs = now;
         if should_auto_backup(s.last_backup_at, s.settings.backup_interval, Utc::now()) {
+            s.flush_dirty_notes();
             let db_path = s.data_dir.join("notes.db");
             let backups_dir = s.data_dir.join("backups");
             if create_backup(&db_path, &backups_dir, s.settings.backups_to_keep).is_ok() {
@@ -2421,6 +2548,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
             if focused {
                 s.check_focus_regained(Utc::now());
             } else {
+                s.flush_dirty_notes();
                 s.export_menu_open = false;
                 s.cmd_held = false;
                 s.primary_pane.dismiss_popovers();
@@ -4938,5 +5066,73 @@ mod tests {
         rt.frame(0.3);
         let _ = std::fs::remove_dir_all(&src_dir);
         let _ = std::fs::remove_dir_all(&rt.state.data_dir);
+    }
+
+    #[test]
+    fn stage_note_edit_defers_sqlite_write_until_flush_or_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustnotes-debounced-flush-{}-{}",
+            std::process::id(),
+            NoteId::new().as_str()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let note_id;
+        {
+            let mut app = RustNotesApp::new(AppLaunchConfig {
+                data_dir: dir.clone(),
+                custom_data_dir: Some(dir.clone()),
+                demo: false,
+                debug: false,
+                auto_update_check: false,
+                exit_after_ms: None,
+                ipc_rx: None,
+            })
+            .expect("launch");
+            note_id = app.ephemeral[0].id.clone();
+
+            app.stage_note_edit(&note_id, "first staged edit");
+            assert_eq!(app.ephemeral[0].content, "first staged edit");
+            assert!(app.dirty_notes.contains_key(&note_id));
+
+            // SQLite has not been written yet before flush
+            let on_disk_before = app
+                .store
+                .list_ephemeral()
+                .unwrap()
+                .into_iter()
+                .find(|n| n.id == note_id)
+                .unwrap()
+                .content;
+            assert_ne!(on_disk_before, "first staged edit");
+
+            // Explicit flush writes to SQLite and clears dirty_notes
+            app.flush_dirty_notes();
+            assert!(app.dirty_notes.is_empty());
+            let on_disk_after = app
+                .store
+                .list_ephemeral()
+                .unwrap()
+                .into_iter()
+                .find(|n| n.id == note_id)
+                .unwrap()
+                .content;
+            assert_eq!(on_disk_after, "first staged edit");
+
+            // Stage another edit and drop without explicitly flushing
+            app.stage_note_edit(&note_id, "flushed on drop");
+            assert!(app.dirty_notes.contains_key(&note_id));
+        }
+
+        // Reopen store and verify Drop flushed the dirty note with zero loss
+        let store = NoteStore::open(&dir.join("notes.db")).expect("reopen");
+        let persisted = store
+            .list_ephemeral()
+            .unwrap()
+            .into_iter()
+            .find(|n| n.id == note_id)
+            .unwrap()
+            .content;
+        assert_eq!(persisted, "flushed on drop");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
