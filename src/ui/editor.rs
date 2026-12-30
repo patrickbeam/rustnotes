@@ -1,5 +1,5 @@
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -341,12 +341,16 @@ fn compute_note_parse(
     }
 }
 
+pub const MAX_SAVED_NOTE_EDITS: usize = 64;
+
 #[derive(Clone, Debug)]
 pub struct NotePaneState {
     pub pane_id: &'static str,
     pub editor_key: &'static str,
     pub note_id: Option<NoteId>,
     pub edit: TextEdit,
+    saved_edits: HashMap<NoteId, (TextEdit, u64)>,
+    saved_edit_tick: u64,
     pub cached_parse: Option<CachedNoteParse>,
     pub scroll_offset_y: f32,
     pub expanded_links: HashSet<String>,
@@ -781,6 +785,8 @@ impl NotePaneState {
             editor_key,
             note_id: None,
             edit: TextEdit::default(),
+            saved_edits: HashMap::new(),
+            saved_edit_tick: 0,
             cached_parse: None,
             scroll_offset_y: 0.0,
             expanded_links: HashSet::new(),
@@ -917,6 +923,40 @@ impl NotePaneState {
         self.selected_popup_idx = 0;
     }
 
+    pub fn forget_saved_edit(&mut self, id: &NoteId) {
+        self.saved_edits.remove(id);
+    }
+
+    pub fn clear_saved_edits(&mut self) {
+        self.saved_edits.clear();
+    }
+
+    pub fn saved_edit_texts(&self) -> impl Iterator<Item = &str> {
+        self.saved_edits.values().map(|(e, _)| e.text.as_str())
+    }
+
+    pub fn saved_edits_len(&self) -> usize {
+        self.saved_edits.len()
+    }
+
+    fn stash_saved_edit(&mut self, id: NoteId, mut edit: TextEdit) {
+        edit.focused = false;
+        edit.cancel_composition();
+        self.saved_edit_tick += 1;
+        let tick = self.saved_edit_tick;
+        if !self.saved_edits.contains_key(&id) && self.saved_edits.len() >= MAX_SAVED_NOTE_EDITS {
+            if let Some(oldest_id) = self
+                .saved_edits
+                .iter()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(k, _)| k.clone())
+            {
+                self.saved_edits.remove(&oldest_id);
+            }
+        }
+        self.saved_edits.insert(id, (edit, tick));
+    }
+
     pub fn bind_note(
         &mut self,
         id: &NoteId,
@@ -926,13 +966,45 @@ impl NotePaneState {
     ) {
         let note_changed = self.note_id.as_ref() != Some(id);
         if note_changed {
+            let was_focused = self.edit.focused;
+            if let Some(old_id) = self.note_id.take() {
+                let stashed = std::mem::take(&mut self.edit);
+                self.stash_saved_edit(old_id, stashed);
+            }
             self.note_id = Some(id.clone());
             self.expanded_links.clear();
             self.dismiss_popovers();
             self.scroll_offset_y = 0.0;
-            self.edit.replace_text(content);
-            let placement = self.pending_cursor_placement.take().unwrap_or(CursorPlacement::End);
-            apply_cursor_placement(&mut self.edit, placement);
+
+            let restored = self
+                .saved_edits
+                .remove(id)
+                .filter(|(cached, _)| cached.text == content);
+            if let Some((mut cached_edit, _)) = restored {
+                cached_edit.focused = was_focused;
+                self.edit = cached_edit;
+                if let Some(placement) = self.pending_cursor_placement.take() {
+                    apply_cursor_placement(&mut self.edit, placement);
+                } else {
+                    let anchor = clamp_char_boundary(&self.edit.text, self.edit.anchor);
+                    let focus = clamp_char_boundary(&self.edit.text, self.edit.focus);
+                    if anchor != self.edit.anchor || focus != self.edit.focus {
+                        if anchor == focus {
+                            self.edit.set_caret(focus);
+                        } else {
+                            self.edit.set_selection(anchor, focus);
+                        }
+                    }
+                }
+            } else {
+                self.edit = TextEdit::new(content);
+                self.edit.focused = was_focused;
+                let placement = self
+                    .pending_cursor_placement
+                    .take()
+                    .unwrap_or(CursorPlacement::End);
+                apply_cursor_placement(&mut self.edit, placement);
+            }
         } else if self.edit.text != content {
             self.edit.replace_text(content);
             if let Some(placement) = self.pending_cursor_placement.take() {

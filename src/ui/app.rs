@@ -1111,6 +1111,11 @@ impl RustNotesApp {
         if self.ephemeral[idx].is_empty() {
             let id = self.ephemeral[idx].id.clone();
             if self.store.delete_ephemeral_if_empty(&id).unwrap_or(false) {
+                self.primary_pane.forget_saved_edit(&id);
+                self.secondary_pane.forget_saved_edit(&id);
+                if self.primary_pane.note_id.as_ref() == Some(&id) {
+                    self.primary_pane.note_id = None;
+                }
                 self.ephemeral.remove(idx);
                 if self.ephemeral_idx >= self.ephemeral.len() {
                     self.ephemeral_idx = self.ephemeral.len().saturating_sub(1);
@@ -1155,6 +1160,11 @@ impl RustNotesApp {
                     .delete_ephemeral_if_empty(&leaving_id)
                     .unwrap_or(false)
                 {
+                    self.primary_pane.forget_saved_edit(&leaving_id);
+                    self.secondary_pane.forget_saved_edit(&leaving_id);
+                    if self.primary_pane.note_id.as_ref() == Some(&leaving_id) {
+                        self.primary_pane.note_id = None;
+                    }
                     if let Some(pos) = self.ephemeral.iter().position(|n| n.id == leaving_id) {
                         self.ephemeral.remove(pos);
                         if pos < self.ephemeral_idx {
@@ -1196,6 +1206,11 @@ impl RustNotesApp {
                     .delete_ephemeral_if_empty(&leaving_id)
                     .unwrap_or(false)
                 {
+                    self.primary_pane.forget_saved_edit(&leaving_id);
+                    self.secondary_pane.forget_saved_edit(&leaving_id);
+                    if self.primary_pane.note_id.as_ref() == Some(&leaving_id) {
+                        self.primary_pane.note_id = None;
+                    }
                     self.ephemeral.retain(|n| n.id != leaving_id);
                 }
             }
@@ -1326,6 +1341,11 @@ impl RustNotesApp {
                         .delete_ephemeral_if_empty(&leaving_id)
                         .unwrap_or(false)
                     {
+                        self.primary_pane.forget_saved_edit(&leaving_id);
+                        self.secondary_pane.forget_saved_edit(&leaving_id);
+                        if self.primary_pane.note_id.as_ref() == Some(&leaving_id) {
+                            self.primary_pane.note_id = None;
+                        }
                         self.ephemeral.retain(|n| n.id != leaving_id);
                     }
                 }
@@ -1443,12 +1463,20 @@ impl RustNotesApp {
         keep.extend(extract_managed_image_filenames(
             &self.secondary_pane.edit.text,
         ));
+        for text in self.primary_pane.saved_edit_texts() {
+            keep.extend(extract_managed_image_filenames(text));
+        }
+        for text in self.secondary_pane.saved_edit_texts() {
+            keep.extend(extract_managed_image_filenames(text));
+        }
         keep.extend(self.protected_undo_images.iter().cloned());
         crate::storage::cleanup_orphan_images(&self.data_dir, &keep)
     }
 
     pub fn destroy_void_note(&mut self, id: &NoteId, now_secs: f64) {
         if self.store.destroy_from_void(id).unwrap_or(false) {
+            self.primary_pane.forget_saved_edit(id);
+            self.secondary_pane.forget_saved_edit(id);
             self.void_notes_cache = self.store.list_void().unwrap_or_default();
             self.void_modal.selected_idx = self
                 .void_modal
@@ -1460,6 +1488,10 @@ impl RustNotesApp {
     }
 
     pub fn empty_void_all(&mut self, now_secs: f64) {
+        for note in &self.void_notes_cache {
+            self.primary_pane.forget_saved_edit(&note.id);
+            self.secondary_pane.forget_saved_edit(&note.id);
+        }
         let count = self.store.empty_void().unwrap_or(0);
         self.void_notes_cache.clear();
         self.void_modal.selected_idx = 0;
@@ -1833,6 +1865,10 @@ impl RustNotesApp {
                 if let Ok(reopened) = NoteStore::open(&db_path) {
                     self.store = reopened;
                 }
+                self.primary_pane.clear_saved_edits();
+                self.secondary_pane.clear_saved_edits();
+                self.primary_pane.note_id = None;
+                self.secondary_pane.note_id = None;
                 self.reload_notes();
                 if let Ok(s) = self.store.load_settings() {
                     self.settings = s;
@@ -6903,5 +6939,176 @@ mod tests {
         assert!(rt.live_only_warnings().is_empty());
         assert!(rt.portal_warnings().is_empty());
         let _ = std::fs::remove_dir_all(&rt.state.data_dir);
+    }
+
+    #[test]
+    fn per_note_undo_and_redo_survive_note_switches_via_cmd_brackets() {
+        let mut app = test_app();
+        let note_a_id = app.ephemeral[0].id.clone();
+        app.persist_note_by_id(&note_a_id, "Alpha");
+        app.sync_panes_to_notes();
+
+        let mut rt = test_runtime(app);
+        rt.enable_key_warnings();
+        rt.click(PRIMARY_EDITOR_KEY);
+        rt.frame(0.1);
+
+        // Type into Note A
+        rt.key(KeyEvent {
+            key: Key::Text(" beta".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.2);
+        assert_eq!(rt.state.current_ephemeral().id, note_a_id);
+        assert_eq!(rt.state.current_ephemeral().content, "Alpha beta");
+        assert!(element_info(&rt, PRIMARY_EDITOR_KEY).focused);
+
+        // Cmd+[ steps to a new Note B
+        rt.key(KeyEvent {
+            key: Key::Command('['),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.3);
+        let note_b_id = rt.state.current_ephemeral().id.clone();
+        assert_ne!(note_b_id, note_a_id);
+        assert!(element_info(&rt, PRIMARY_EDITOR_KEY).focused);
+
+        // Type into Note B
+        rt.key(KeyEvent {
+            key: Key::Text("Note B body".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.4);
+        assert_eq!(rt.state.current_ephemeral().content, "Note B body");
+
+        // Cmd+] switches back to Note A -> focus preserved, undo & redo still work
+        rt.key(KeyEvent {
+            key: Key::Command(']'),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.5);
+        assert_eq!(rt.state.current_ephemeral().id, note_a_id);
+        assert_eq!(rt.state.current_ephemeral().content, "Alpha beta");
+        assert!(element_info(&rt, PRIMARY_EDITOR_KEY).focused);
+
+        // Cmd+Z undoes Note A's edit
+        rt.key(KeyEvent {
+            key: Key::Text("z".into()),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.6);
+        assert_eq!(rt.state.current_ephemeral().id, note_a_id);
+        assert_eq!(rt.state.current_ephemeral().content, "Alpha");
+
+        // Cmd+Shift+Z redoes Note A's edit
+        rt.key(KeyEvent {
+            key: Key::Text("z".into()),
+            mods: Mods {
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.7);
+        assert_eq!(rt.state.current_ephemeral().id, note_a_id);
+        assert_eq!(rt.state.current_ephemeral().content, "Alpha beta");
+
+        // Switching back to Note B via Cmd+[ still preserves Note B's undo stack too
+        rt.key(KeyEvent {
+            key: Key::Command('['),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.8);
+        assert_eq!(rt.state.current_ephemeral().id, note_b_id);
+        rt.key(KeyEvent {
+            key: Key::Text("z".into()),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.9);
+        assert_eq!(rt.state.current_ephemeral().content, "");
+
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+        let _ = std::fs::remove_dir_all(&rt.state.data_dir);
+    }
+
+    #[test]
+    fn saved_edits_lru_cache_is_bounded_to_64_notes() {
+        let mut app = test_app();
+        let total = crate::ui::editor::MAX_SAVED_NOTE_EDITS + 16;
+        let mut ids = Vec::with_capacity(total);
+        ids.push(app.ephemeral[0].id.clone());
+        app.persist_note_by_id(&ids[0], "Note 0");
+        for i in 1..total {
+            let n = app.store.create_ephemeral(&format!("Note {i}")).unwrap();
+            ids.push(n.id);
+        }
+        app.reload_notes();
+
+        // Visit and record an edit on every note in order.
+        for (i, id) in ids.iter().enumerate() {
+            app.open_note_by_id(id);
+            let updated = format!("Note {i} edited");
+            let end = updated.len();
+            app.apply_pane_content_edit(false, updated, end);
+            assert!(
+                app.primary_pane.saved_edits_len() <= crate::ui::editor::MAX_SAVED_NOTE_EDITS,
+                "saved_edits exceeded LRU cap at step {i}"
+            );
+        }
+        assert_eq!(
+            app.primary_pane.saved_edits_len(),
+            crate::ui::editor::MAX_SAVED_NOTE_EDITS
+        );
+
+        // Most recently stashed note (total - 2) still has its undo history.
+        let recent_id = ids[total - 2].clone();
+        app.open_note_by_id(&recent_id);
+        assert_eq!(app.primary_pane.edit.text, format!("Note {} edited", total - 2));
+        app.primary_pane.edit.undo();
+        assert_eq!(app.primary_pane.edit.text, format!("Note {}", total - 2));
+
+        // Oldest note (ids[0]) was evicted -> cleanly reloads fresh text with no stale undo.
+        app.open_note_by_id(&ids[0]);
+        assert_eq!(app.primary_pane.edit.text, "Note 0 edited");
+        app.primary_pane.edit.undo();
+        assert_eq!(app.primary_pane.edit.text, "Note 0 edited");
+
+        let _ = std::fs::remove_dir_all(&app.data_dir);
+    }
+
+    #[test]
+    fn external_db_or_sync_change_invalidates_stale_saved_edit() {
+        let mut app = test_app();
+        let note_a_id = app.ephemeral[0].id.clone();
+        app.persist_note_by_id(&note_a_id, "Start");
+        let note_b = app.store.create_ephemeral("Other note").unwrap();
+        app.reload_notes();
+
+        // Edit Note A locally so it has an undo step, then switch to Note B (stashing Note A).
+        app.open_note_by_id(&note_a_id);
+        app.apply_pane_content_edit(false, "Start local".into(), "Start local".len());
+        app.open_note_by_id(&note_b.id);
+
+        // Simulate an external DB/sync update modifying Note A while Note B is active.
+        app.store
+            .update_note_content(&note_a_id, "Remote sync value")
+            .unwrap();
+        app.reload_notes();
+
+        // Switch back to Note A: external content must win and stale undo must be discarded.
+        app.open_note_by_id(&note_a_id);
+        assert_eq!(app.primary_pane.edit.text, "Remote sync value");
+        app.primary_pane.edit.undo();
+        assert_eq!(app.primary_pane.edit.text, "Remote sync value");
+
+        let _ = std::fs::remove_dir_all(&app.data_dir);
     }
 }
