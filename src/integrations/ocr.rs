@@ -6,11 +6,11 @@ use std::process::Command;
 use thiserror::Error;
 use uuid::Uuid;
 
-const SUPPORTED_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "gif"];
+pub const SUPPORTED_OCR_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "bmp"];
 
 #[derive(Debug, Error)]
 pub enum OcrError {
-    #[error("Unsupported image format: '{0}' (supported: jpg, jpeg, png, gif)")]
+    #[error("Unsupported image format: '{0}' (supported: jpg, jpeg, png, gif, webp, bmp)")]
     UnsupportedFormat(String),
     #[error("Image file not found: {0}")]
     FileNotFound(PathBuf),
@@ -31,7 +31,7 @@ pub fn is_supported_image_path(path: &Path) -> bool {
 
 fn is_supported_extension(ext: &str) -> bool {
     let cleaned = ext.trim().trim_start_matches('.').to_ascii_lowercase();
-    SUPPORTED_EXTENSIONS.contains(&cleaned.as_str())
+    SUPPORTED_OCR_EXTENSIONS.contains(&cleaned.as_str())
 }
 
 pub fn ocr_image_file(path: &Path) -> Result<String, OcrError> {
@@ -105,6 +105,10 @@ mod tests {
         assert!(is_supported_image_path(Path::new("photo.JPEG")));
         assert!(is_supported_image_path(Path::new("/tmp/shot.Png")));
         assert!(is_supported_image_path(Path::new("anim.gif")));
+        assert!(is_supported_image_path(Path::new("shot.webp")));
+        assert!(is_supported_image_path(Path::new("shot.WEBP")));
+        assert!(is_supported_image_path(Path::new("scan.bmp")));
+        assert!(is_supported_image_path(Path::new("scan.BMP")));
         assert!(!is_supported_image_path(Path::new("doc.pdf")));
         assert!(!is_supported_image_path(Path::new("notes.txt")));
         assert!(!is_supported_image_path(Path::new("no_extension")));
@@ -119,7 +123,9 @@ mod tests {
         let err = ocr_image_file(&missing).unwrap_err();
         assert!(matches!(err, OcrError::FileNotFound(_)));
 
-        let err = ocr_image_bytes(b"fake", "bmp").unwrap_err();
+        let err = ocr_image_bytes(b"fake", "txt").unwrap_err();
+        assert!(matches!(err, OcrError::UnsupportedFormat(_)));
+        let err = ocr_image_bytes(b"fake", "pdf").unwrap_err();
         assert!(matches!(err, OcrError::UnsupportedFormat(_)));
     }
 }

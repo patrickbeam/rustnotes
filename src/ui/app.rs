@@ -32,8 +32,9 @@ use crate::integrations::{
 };
 use crate::storage::{
     create_backup, format_image_markdown, import_image_file, insert_image_markdown,
-    is_supported_image_file, list_backups, remove_image_markdown, restore_backup, save_image_bytes,
-    should_auto_backup, NoteStore, SUPPORTED_IMAGE_EXTENSIONS,
+    is_supported_image_extension, is_supported_image_file, list_backups, remove_image_markdown,
+    restore_backup, save_image_bytes, should_auto_backup, NoteStore, MAX_IMAGE_BYTES,
+    SUPPORTED_IMAGE_EXTENSIONS,
 };
 use crate::ui::editor::{
     apply_extension_result, apply_list_check_trigger, apply_slash_keyword_result,
@@ -161,6 +162,41 @@ pub struct IpcRequest {
     pub claimed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
+enum BackgroundWorkResult {
+    Ocr {
+        target_note_id: NoteId,
+        is_secondary: bool,
+        insert_after_byte: Option<usize>,
+        source_label: &'static str,
+        result: Result<String, String>,
+    },
+    ImagesImported {
+        target_note_id: NoteId,
+        is_secondary: bool,
+        cursor_byte: usize,
+        selection: Option<(usize, usize)>,
+        imported: Vec<(String, String)>,
+        errors: Vec<String>,
+    },
+}
+
+#[derive(Clone)]
+struct UiWakeHandle {
+    waker: Option<Waker>,
+    app_handle: Option<AppHandle<RustNotesApp>>,
+}
+
+impl UiWakeHandle {
+    fn wake(&self) {
+        if let Some(w) = &self.waker {
+            w();
+        }
+        if let Some(h) = &self.app_handle {
+            h.update(|_, tx| tx.request_poll());
+        }
+    }
+}
+
 pub struct AppLaunchConfig {
     pub data_dir: PathBuf,
     pub custom_data_dir: Option<PathBuf>,
@@ -212,7 +248,12 @@ pub struct RustNotesApp {
     pub toast: Option<(String, f64)>,
     pub confirm_delete_id: Option<NoteId>,
     pub images: AppImageCache,
+    image_waker: Option<Waker>,
     pub lightbox_image: Option<LightboxImage>,
+    bg_tx: Sender<BackgroundWorkResult>,
+    bg_rx: Receiver<BackgroundWorkResult>,
+    pending_bg_jobs: usize,
+    pending_image_imports: usize,
     pub top_chrome_hovered: bool,
     pub bottom_chrome_hovered: bool,
     pub export_menu_open: bool,
@@ -316,6 +357,7 @@ impl RustNotesApp {
         let mut primary_pane = NotePaneState::new("primary");
         primary_pane.request_focus = true;
         let (update_tx, update_rx) = std::sync::mpsc::channel();
+        let (bg_tx, bg_rx) = std::sync::mpsc::channel();
 
         let mut app = Self {
             store,
@@ -350,7 +392,12 @@ impl RustNotesApp {
             toast: None,
             confirm_delete_id: None,
             images: AppImageCache::new(Arc::new(|| {})),
+            image_waker: None,
             lightbox_image: None,
+            bg_tx,
+            bg_rx,
+            pending_bg_jobs: 0,
+            pending_image_imports: 0,
             top_chrome_hovered: false,
             bottom_chrome_hovered: false,
             export_menu_open: false,
@@ -1728,7 +1775,200 @@ impl RustNotesApp {
     }
 
     pub fn set_image_waker(&mut self, waker: Waker) {
+        self.image_waker = Some(waker.clone());
         self.images = AppImageCache::new(waker);
+    }
+
+    fn ui_wake_handle(&self) -> UiWakeHandle {
+        UiWakeHandle {
+            waker: self.image_waker.clone(),
+            app_handle: self.app_handle.clone(),
+        }
+    }
+
+    fn wake_ui(&self) {
+        self.ui_wake_handle().wake();
+    }
+
+    fn pane_for_note(&self, target_note_id: &NoteId, preferred_secondary: bool) -> Option<bool> {
+        if self.settings.split_screen {
+            if self.pane_note_id(preferred_secondary) == *target_note_id {
+                Some(preferred_secondary)
+            } else if self.pane_note_id(!preferred_secondary) == *target_note_id {
+                Some(!preferred_secondary)
+            } else {
+                None
+            }
+        } else if self.pane_note_id(false) == *target_note_id {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn note_content_by_id(&self, id: &NoteId) -> Option<&str> {
+        self.ephemeral
+            .iter()
+            .find(|n| &n.id == id)
+            .or_else(|| self.slotted.iter().find(|n| &n.id == id))
+            .map(|n| n.content.as_str())
+    }
+
+    fn capture_pane_cursor(&mut self, is_secondary: bool) -> (NoteId, usize, Option<(usize, usize)>) {
+        let target_note_id = self.pane_note_id(is_secondary);
+        let pane = if is_secondary {
+            &mut self.secondary_pane
+        } else {
+            &mut self.primary_pane
+        };
+        pane.sync_cursor_tracking();
+        (target_note_id, pane.last_cursor_byte, pane.last_selection)
+    }
+
+    fn apply_background_result(&mut self, result: BackgroundWorkResult, now_secs: f64) {
+        self.pending_bg_jobs = self.pending_bg_jobs.saturating_sub(1);
+        match result {
+            BackgroundWorkResult::Ocr {
+                target_note_id,
+                is_secondary,
+                insert_after_byte,
+                source_label,
+                result,
+            } => match result {
+                Ok(extracted) if !extracted.is_empty() => {
+                    let format_ocr_edit = |content: &str| -> (String, usize) {
+                        match insert_after_byte {
+                            Some(after_byte) => {
+                                let clamped =
+                                    crate::ui::editor::clamp_char_boundary(content, after_byte);
+                                let line_end = content[clamped..]
+                                    .find('\n')
+                                    .map_or(content.len(), |rel| clamped + rel);
+                                let mut next =
+                                    String::with_capacity(content.len() + extracted.len() + 2);
+                                next.push_str(&content[..line_end]);
+                                next.push('\n');
+                                next.push_str(&extracted);
+                                let cur = next.len();
+                                next.push_str(&content[line_end..]);
+                                (next, cur)
+                            }
+                            None => {
+                                let mut next = content.to_owned();
+                                if !next.is_empty() && !next.ends_with('\n') {
+                                    next.push('\n');
+                                }
+                                next.push_str(&extracted);
+                                let cur = next.len();
+                                (next, cur)
+                            }
+                        }
+                    };
+
+                    if let Some(pane_is_sec) = self.pane_for_note(&target_note_id, is_secondary) {
+                        let content = self.pane_note_content(pane_is_sec).to_owned();
+                        let (next, cur) = format_ocr_edit(&content);
+                        self.apply_pane_content_edit(pane_is_sec, next, cur);
+                    } else if let Some(content) =
+                        self.note_content_by_id(&target_note_id).map(str::to_owned)
+                    {
+                        let (next, _) = format_ocr_edit(&content);
+                        self.persist_note_by_id(&target_note_id, &next);
+                    }
+                    self.show_toast(format!("Inserted OCR text{source_label}"), now_secs);
+                }
+                Ok(_) => self.show_toast(
+                    if source_label.is_empty() {
+                        "OCR found no text in image"
+                    } else {
+                        "OCR found no text in clipboard image"
+                    },
+                    now_secs,
+                ),
+                Err(err) => self.show_toast(err, now_secs),
+            },
+            BackgroundWorkResult::ImagesImported {
+                target_note_id,
+                is_secondary,
+                cursor_byte,
+                selection,
+                imported,
+                errors,
+            } => {
+                self.pending_image_imports = self.pending_image_imports.saturating_sub(1);
+                if imported.is_empty() {
+                    if let Some(err) = errors.last() {
+                        self.show_toast(err.clone(), now_secs);
+                    }
+                    return;
+                }
+                let mut snippets = Vec::with_capacity(imported.len());
+                for (alt, rel_path) in &imported {
+                    snippets.push(format_image_markdown(alt, rel_path));
+                    if let Some(resolved) =
+                        crate::storage::resolve_image_path(&self.data_dir, rel_path)
+                    {
+                        let _ = self.images.get_or_load(&resolved, 1.0);
+                    }
+                }
+                let joined = snippets.join("\n");
+                if let Some(pane_is_sec) = self.pane_for_note(&target_note_id, is_secondary) {
+                    let content = self.pane_note_content(pane_is_sec).to_owned();
+                    let (next, next_cursor) =
+                        insert_image_markdown(&content, cursor_byte, selection, &joined);
+                    self.apply_pane_content_edit(pane_is_sec, next, next_cursor);
+                } else if let Some(content) =
+                    self.note_content_by_id(&target_note_id).map(str::to_owned)
+                {
+                    let (next, _) =
+                        insert_image_markdown(&content, cursor_byte, selection, &joined);
+                    self.persist_note_by_id(&target_note_id, &next);
+                }
+                let count = imported.len();
+                self.show_toast(
+                    if count == 1 {
+                        "Added image".to_owned()
+                    } else {
+                        format!("Added {count} images")
+                    },
+                    now_secs,
+                );
+            }
+        }
+    }
+
+    pub fn drain_background_jobs(&mut self, now_secs: f64) -> bool {
+        let mut results = Vec::new();
+        while let Ok(res) = self.bg_rx.try_recv() {
+            results.push(res);
+        }
+        if results.is_empty() {
+            return false;
+        }
+        for res in results {
+            self.apply_background_result(res, now_secs);
+        }
+        true
+    }
+
+    pub fn drain_background_jobs_blocking(&mut self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let now_secs = self.last_clock_secs;
+        self.drain_background_jobs(now_secs);
+        while self.pending_bg_jobs > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            match self.bg_rx.recv_timeout(remaining) {
+                Ok(res) => {
+                    self.apply_background_result(res, now_secs);
+                    self.drain_background_jobs(now_secs);
+                }
+                Err(_) => break,
+            }
+        }
     }
 
     pub fn open_image_lightbox(&mut self, lb: LightboxImage) {
@@ -1749,96 +1989,134 @@ impl RustNotesApp {
         alt: &str,
         now_secs: f64,
     ) -> bool {
-        match save_image_bytes(&self.data_dir, bytes, extension) {
-            Ok(rel_path) => {
-                let md = format_image_markdown(alt, &rel_path);
-                let content = self.pane_note_content(is_secondary).to_owned();
-                let (cursor, selection) = {
-                    let pane = if is_secondary {
-                        &mut self.secondary_pane
-                    } else {
-                        &mut self.primary_pane
-                    };
-                    pane.sync_cursor_tracking();
-                    (pane.last_cursor_byte, pane.last_selection)
-                };
-                let (next, next_cursor) =
-                    insert_image_markdown(&content, cursor, selection, &md);
-                self.apply_pane_content_edit(is_secondary, next, next_cursor);
-                self.show_toast("Added image", now_secs);
-                true
-            }
-            Err(err) => {
-                self.show_toast(format!("Couldn't add image: {err}"), now_secs);
-                false
-            }
+        let cleaned_ext = extension.trim().trim_start_matches('.').to_ascii_lowercase();
+        if !is_supported_image_extension(&cleaned_ext) {
+            self.show_toast(
+                format!("Couldn't add image: Unsupported image format: '{extension}'"),
+                now_secs,
+            );
+            return false;
         }
+        if bytes.is_empty() {
+            self.show_toast("Couldn't add image: Image data is empty", now_secs);
+            return false;
+        }
+        if bytes.len() > MAX_IMAGE_BYTES {
+            self.show_toast(
+                format!(
+                    "Couldn't add image: Image exceeds 32 MB limit ({} bytes)",
+                    bytes.len()
+                ),
+                now_secs,
+            );
+            return false;
+        }
+
+        let (target_note_id, cursor_byte, selection) = self.capture_pane_cursor(is_secondary);
+        let data_dir = self.data_dir.clone();
+        let bytes_owned = bytes.to_vec();
+        let alt_owned = alt.to_owned();
+        let bg_tx = self.bg_tx.clone();
+        let wake = self.ui_wake_handle();
+        self.pending_bg_jobs += 1;
+        self.pending_image_imports += 1;
+
+        std::thread::spawn(move || {
+            let (imported, errors) = match save_image_bytes(&data_dir, &bytes_owned, &cleaned_ext) {
+                Ok(rel_path) => (vec![(alt_owned, rel_path)], Vec::new()),
+                Err(err) => (Vec::new(), vec![format!("Couldn't add image: {err}")]),
+            };
+            let _ = bg_tx.send(BackgroundWorkResult::ImagesImported {
+                target_note_id,
+                is_secondary,
+                cursor_byte,
+                selection,
+                imported,
+                errors,
+            });
+            wake.wake();
+        });
+        true
     }
 
     pub fn insert_image_files_in_pane(
         &mut self,
         is_secondary: bool,
         paths: &[PathBuf],
-        now_secs: f64,
+        _now_secs: f64,
     ) -> usize {
-        let mut snippets = Vec::new();
-        let mut last_err: Option<String> = None;
-        for path in paths {
-            if !is_supported_image_file(path) {
-                continue;
-            }
-            match import_image_file(&self.data_dir, path) {
-                Ok((alt, rel_path)) => {
-                    snippets.push(format_image_markdown(&alt, &rel_path));
-                }
-                Err(err) => {
-                    last_err = Some(err.to_string());
-                }
-            }
-        }
-        if snippets.is_empty() {
-            if let Some(err) = last_err {
-                self.show_toast(format!("Couldn't add image: {err}"), now_secs);
-            }
+        let supported: Vec<PathBuf> = paths
+            .iter()
+            .filter(|p| is_supported_image_file(p))
+            .cloned()
+            .collect();
+        if supported.is_empty() {
             return 0;
         }
-        let joined = snippets.join("\n");
-        let content = self.pane_note_content(is_secondary).to_owned();
-        let (cursor, selection) = {
-            let pane = if is_secondary {
-                &mut self.secondary_pane
-            } else {
-                &mut self.primary_pane
-            };
-            pane.sync_cursor_tracking();
-            (pane.last_cursor_byte, pane.last_selection)
-        };
-        let (next, next_cursor) = insert_image_markdown(&content, cursor, selection, &joined);
-        self.apply_pane_content_edit(is_secondary, next, next_cursor);
-        let count = snippets.len();
-        self.show_toast(
-            if count == 1 {
-                "Added image".to_owned()
-            } else {
-                format!("Added {count} images")
-            },
-            now_secs,
-        );
+
+        let count = supported.len();
+        let (target_note_id, cursor_byte, selection) = self.capture_pane_cursor(is_secondary);
+        let data_dir = self.data_dir.clone();
+        let bg_tx = self.bg_tx.clone();
+        let wake = self.ui_wake_handle();
+        self.pending_bg_jobs += 1;
+        self.pending_image_imports += 1;
+
+        std::thread::spawn(move || {
+            let mut imported = Vec::with_capacity(supported.len());
+            let mut errors = Vec::new();
+            for path in &supported {
+                match import_image_file(&data_dir, path) {
+                    Ok((alt, rel_path)) => imported.push((alt, rel_path)),
+                    Err(err) => errors.push(format!("Couldn't add image: {err}")),
+                }
+            }
+            let _ = bg_tx.send(BackgroundWorkResult::ImagesImported {
+                target_note_id,
+                is_secondary,
+                cursor_byte,
+                selection,
+                imported,
+                errors,
+            });
+            wake.wake();
+        });
         count
     }
 
-    pub fn paste_image_from_clipboard(&mut self, now_secs: f64) {
-        let Ok(mut cb) = arboard::Clipboard::new() else {
-            self.show_toast("Clipboard unavailable", now_secs);
-            return;
-        };
-        let Ok(img) = cb.get_image() else {
-            self.show_toast("No image found in clipboard", now_secs);
-            return;
-        };
-        let png = encode_rgba_to_png(img.width as u32, img.height as u32, &img.bytes);
-        let is_sec = self.settings.split_screen && self.active_pane_is_secondary;
-        self.insert_image_bytes_in_pane(is_sec, &png, "png", "screenshot", now_secs);
+    pub fn paste_image_from_clipboard(&mut self, _now_secs: f64) {
+        let is_secondary = self.settings.split_screen && self.active_pane_is_secondary;
+        let (target_note_id, cursor_byte, selection) = self.capture_pane_cursor(is_secondary);
+        let data_dir = self.data_dir.clone();
+        let bg_tx = self.bg_tx.clone();
+        let wake = self.ui_wake_handle();
+        self.pending_bg_jobs += 1;
+        self.pending_image_imports += 1;
+
+        std::thread::spawn(move || {
+            let (imported, errors) = match arboard::Clipboard::new() {
+                Err(_) => (Vec::new(), vec!["Clipboard unavailable".to_owned()]),
+                Ok(mut cb) => match cb.get_image() {
+                    Err(_) => (Vec::new(), vec!["No image found in clipboard".to_owned()]),
+                    Ok(img) => {
+                        let png = encode_rgba_to_png(img.width as u32, img.height as u32, &img.bytes);
+                        match save_image_bytes(&data_dir, &png, "png") {
+                            Ok(rel_path) => (vec![("screenshot".to_owned(), rel_path)], Vec::new()),
+                            Err(err) => (Vec::new(), vec![format!("Couldn't add image: {err}")]),
+                        }
+                    }
+                },
+            };
+            let _ = bg_tx.send(BackgroundWorkResult::ImagesImported {
+                target_note_id,
+                is_secondary,
+                cursor_byte,
+                selection,
+                imported,
+                errors,
+            });
+            wake.wake();
+        });
     }
 
     pub fn pick_images_to_insert(&mut self, tx: &mut Tx) {
@@ -1865,25 +2143,25 @@ impl RustNotesApp {
         insert_after_byte: usize,
         now_secs: f64,
     ) {
-        match ocr_image_file(path) {
-            Ok(extracted) if !extracted.is_empty() => {
-                let content = self.pane_note_content(is_secondary).to_owned();
-                let clamped = crate::ui::editor::clamp_char_boundary(&content, insert_after_byte);
-                let line_end = content[clamped..]
-                    .find('\n')
-                    .map_or(content.len(), |rel| clamped + rel);
-                let mut next = String::with_capacity(content.len() + extracted.len() + 2);
-                next.push_str(&content[..line_end]);
-                next.push('\n');
-                next.push_str(&extracted);
-                let cur = next.len();
-                next.push_str(&content[line_end..]);
-                self.apply_pane_content_edit(is_secondary, next, cur);
-                self.show_toast("Inserted OCR text", now_secs);
-            }
-            Ok(_) => self.show_toast("OCR found no text in image", now_secs),
-            Err(err) => self.show_toast(format!("OCR error: {err}"), now_secs),
-        }
+        let target_note_id = self.pane_note_id(is_secondary);
+        let path_owned = path.to_path_buf();
+        let bg_tx = self.bg_tx.clone();
+        let wake = self.ui_wake_handle();
+        self.pending_bg_jobs += 1;
+        self.show_toast("Running OCR…", now_secs);
+        self.wake_ui();
+
+        std::thread::spawn(move || {
+            let result = ocr_image_file(&path_owned).map_err(|err| format!("OCR error: {err}"));
+            let _ = bg_tx.send(BackgroundWorkResult::Ocr {
+                target_note_id,
+                is_secondary,
+                insert_after_byte: Some(insert_after_byte),
+                source_label: "",
+                result,
+            });
+            wake.wake();
+        });
     }
 
     pub fn remove_image_in_pane(
@@ -1902,23 +2180,34 @@ impl RustNotesApp {
     }
 
     pub fn run_ocr_from_clipboard(&mut self, now_secs: f64) {
-        let Ok(mut cb) = arboard::Clipboard::new() else {
-            self.show_toast("Clipboard unavailable", now_secs);
-            return;
-        };
-        let Ok(img) = cb.get_image() else {
-            self.show_toast("No image found in clipboard", now_secs);
-            return;
-        };
-        let png = encode_rgba_to_png(img.width as u32, img.height as u32, &img.bytes);
-        match ocr_image_bytes(&png, "png") {
-            Ok(text) if !text.is_empty() => {
-                self.insert_text_into_active_note(&text, "\n");
-                self.show_toast("Inserted OCR text from clipboard", now_secs);
-            }
-            Ok(_) => self.show_toast("OCR found no text in clipboard image", now_secs),
-            Err(e) => self.show_toast(format!("OCR error: {e}"), now_secs),
-        }
+        let is_secondary = self.settings.split_screen && self.active_pane_is_secondary;
+        let target_note_id = self.pane_note_id(is_secondary);
+        let bg_tx = self.bg_tx.clone();
+        let wake = self.ui_wake_handle();
+        self.pending_bg_jobs += 1;
+        self.show_toast("Running OCR…", now_secs);
+        self.wake_ui();
+
+        std::thread::spawn(move || {
+            let result = match arboard::Clipboard::new() {
+                Err(_) => Err("Clipboard unavailable".to_owned()),
+                Ok(mut cb) => match cb.get_image() {
+                    Err(_) => Err("No image found in clipboard".to_owned()),
+                    Ok(img) => {
+                        let png = encode_rgba_to_png(img.width as u32, img.height as u32, &img.bytes);
+                        ocr_image_bytes(&png, "png").map_err(|e| format!("OCR error: {e}"))
+                    }
+                },
+            };
+            let _ = bg_tx.send(BackgroundWorkResult::Ocr {
+                target_note_id,
+                is_secondary,
+                insert_after_byte: None,
+                source_label: " from clipboard",
+                result,
+            });
+            wake.wake();
+        });
     }
 
     pub fn handle_dropped_files(&mut self, paths: &[PathBuf], now_secs: f64) {
@@ -2007,6 +2296,24 @@ impl RustNotesApp {
 
 impl Drop for RustNotesApp {
     fn drop(&mut self) {
+        let now_secs = self.last_clock_secs;
+        self.drain_background_jobs(now_secs);
+        if self.pending_image_imports > 0 {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.pending_image_imports > 0 {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                match self.bg_rx.recv_timeout(deadline.saturating_duration_since(now)) {
+                    Ok(res) => {
+                        self.apply_background_result(res, now_secs);
+                        self.drain_background_jobs(now_secs);
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
         self.flush_dirty_notes();
     }
 }
@@ -2059,6 +2366,13 @@ pub fn poll(s: &mut RustNotesApp, now: f64, tx: &mut Tx) -> bool {
 
     if s.drain_ipc(now) {
         dirty = true;
+    }
+
+    if s.drain_background_jobs(now) {
+        dirty = true;
+    }
+    if s.pending_bg_jobs > 0 {
+        tx.wake_after(Duration::from_millis(20));
     }
 
     let (images_ready, images_pending) = s.images.poll_pending();
@@ -3576,23 +3890,34 @@ pub fn seed_demo_notes_if_fresh(store: &NoteStore) {
     }
 }
 
-/// Minimal valid RGBA PNG encoder (used for clipboard OCR images).
+/// Valid deflate-compressed RGBA PNG encoder (used for clipboard images and OCR).
 pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
-    let stride = (width as usize) * 4;
-    let mut raw = Vec::with_capacity((stride + 1) * (height as usize));
+    use std::io::Write as _;
+
+    let stride = (width as usize).saturating_mul(4);
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut filtered_row = vec![0u8; stride + 1];
+    filtered_row[0] = 1; // PNG Sub filter (horizontal pixel delta)
+
     for y in 0..(height as usize) {
-        raw.push(0);
         let start = y * stride;
         let end = (start + stride).min(rgba.len());
-        if start < end {
-            raw.extend_from_slice(&rgba[start..end]);
+        let avail = end.saturating_sub(start);
+        let src = if avail > 0 { &rgba[start..end] } else { &[] };
+
+        for x in 0..stride {
+            let cur = if x < avail { src[x] } else { 0 };
+            let left = if x >= 4 && x - 4 < avail {
+                src[x - 4]
+            } else {
+                0
+            };
+            filtered_row[x + 1] = cur.wrapping_sub(left);
         }
-        if end - start < stride {
-            raw.resize(raw.len() + (stride - (end - start)), 0);
-        }
+        let _ = encoder.write_all(&filtered_row);
     }
 
-    let zlib_data = zlib_store(&raw);
+    let zlib_data = encoder.finish().unwrap_or_default();
     let mut out = Vec::with_capacity(zlib_data.len() + 64);
     out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
 
@@ -3610,62 +3935,14 @@ pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     out
 }
 
-fn zlib_store(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() + 16);
-    out.push(0x78);
-    out.push(0x01);
-    let mut offset = 0;
-    while offset < data.len() || offset == 0 {
-        let end = (offset + 65535).min(data.len());
-        let is_final = end >= data.len();
-        let len = (end - offset) as u16;
-        out.push(if is_final { 1 } else { 0 });
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&(!len).to_le_bytes());
-        out.extend_from_slice(&data[offset..end]);
-        offset = end;
-        if is_final {
-            break;
-        }
-    }
-    let adler = adler32(data);
-    out.extend_from_slice(&adler.to_be_bytes());
-    out
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    let mut s1: u32 = 1;
-    let mut s2: u32 = 0;
-    for &b in data {
-        s1 = (s1 + b as u32) % 65521;
-        s2 = (s2 + s1) % 65521;
-    }
-    (s2 << 16) | s1
-}
-
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            if crc & 1 != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    !crc
-}
-
 fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     out.extend_from_slice(chunk_type);
     out.extend_from_slice(data);
-    let mut crc_buf = Vec::with_capacity(4 + data.len());
-    crc_buf.extend_from_slice(chunk_type);
-    crc_buf.extend_from_slice(data);
-    out.extend_from_slice(&crc32(&crc_buf).to_be_bytes());
+    let mut crc = flate2::Crc::new();
+    crc.update(chunk_type);
+    crc.update(data);
+    out.extend_from_slice(&crc.sum().to_be_bytes());
 }
 
 #[cfg(test)]
@@ -4820,6 +5097,8 @@ mod tests {
         let clip_img = rune::ClipboardImage::from_png(png).expect("valid PNG");
         rt.paste_content(rune::ClipboardContent::new("").with_image(clip_img));
         rt.frame(0.3);
+        rt.update(|s, _| s.drain_background_jobs_blocking(Duration::from_secs(5)));
+        rt.frame(0.35);
 
         let content = rt.state.ephemeral[0].content.clone();
         assert!(
@@ -4835,6 +5114,7 @@ mod tests {
         assert!(resolved.exists());
         let decoded = rt.state.images.get_or_load(&resolved, 1.0);
         assert_eq!(decoded.wait().unwrap(), [64, 32]);
+        rt.update(|_, _| {});
         rt.frame(0.4);
 
         // Inline line_widget card and surface must be mounted with positive height
@@ -4881,6 +5161,7 @@ mod tests {
         std::fs::write(&src_img, &png).unwrap();
 
         app.handle_dropped_files(&[src_img.clone()], 1.0);
+        app.drain_background_jobs_blocking(Duration::from_secs(5));
         let content = app.ephemeral[0].content.clone();
         assert!(
             content.contains("![Architecture Diagram](images/img-"),
@@ -5133,6 +5414,143 @@ mod tests {
             .unwrap()
             .content;
         assert_eq!(persisted, "flushed on drop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encode_rgba_to_png_compresses_4k_and_decodes_cleanly() {
+        let w = 3840u32;
+        let h = 2160u32;
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..h {
+            let row_base = (y as usize) * (w as usize) * 4;
+            for x in 0..w {
+                let idx = row_base + (x as usize) * 4;
+                rgba[idx] = ((x / 16) % 256) as u8;
+                rgba[idx + 1] = ((y / 16) % 256) as u8;
+                rgba[idx + 2] = if (x / 128 + y / 128) % 2 == 0 { 48 } else { 72 };
+                rgba[idx + 3] = 255;
+            }
+        }
+        let png = encode_rgba_to_png(w, h, &rgba);
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert!(
+            png.len() < 4 * 1024 * 1024,
+            "expected 4K PNG < 4 MB, got {} bytes",
+            png.len()
+        );
+        let clip = rune::ClipboardImage::from_png(png.clone()).expect("4K PNG must decode in Rune");
+        assert_eq!(clip.png(), png.as_slice());
+    }
+
+    #[test]
+    fn background_ocr_triggers_immediately_and_drains_cleanly() {
+        let mut app = test_app();
+        let src_dir =
+            std::env::temp_dir().join(format!("rustnotes-ocr-bg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let img_path = src_dir.join("sample.png");
+        let png = encode_rgba_to_png(64, 32, &vec![255u8; 64 * 32 * 4]);
+        std::fs::write(&img_path, &png).unwrap();
+
+        let started = Instant::now();
+        app.ocr_image_at_path(&img_path, false, 0, 1.0);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "ocr_image_at_path blocked UI thread for {elapsed:?}"
+        );
+        assert_eq!(app.pending_bg_jobs, 1);
+        assert_eq!(
+            app.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Running OCR…")
+        );
+
+        app.drain_background_jobs_blocking(Duration::from_secs(10));
+        assert_eq!(app.pending_bg_jobs, 0);
+        assert_ne!(
+            app.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Running OCR…")
+        );
+
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&app.data_dir);
+    }
+
+    #[test]
+    fn background_image_drop_persists_on_immediate_drop_and_supports_undo() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustnotes-bg-drop-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let src_dir = std::env::temp_dir().join(format!(
+            "rustnotes-bg-drop-src-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let src_img = src_dir.join("diagram.png");
+        std::fs::write(&src_img, encode_rgba_to_png(16, 16, &vec![90u8; 16 * 16 * 4])).unwrap();
+
+        // 1. Verify Cmd+Z undoes background image paste in a single step
+        {
+            let mut rt = test_runtime(test_app());
+            let id = rt.state.ephemeral[0].id.clone();
+            rt.state.persist_note_by_id(&id, "Intro");
+            rt.state.sync_panes_to_notes();
+            rt.click(PRIMARY_EDITOR_KEY);
+            rt.frame(0.1);
+
+            let png = encode_rgba_to_png(16, 16, &vec![180u8; 16 * 16 * 4]);
+            assert!(rt
+                .state
+                .insert_image_bytes_in_pane(false, &png, "png", "shot", 0.2));
+            rt.state.drain_background_jobs_blocking(Duration::from_secs(5));
+            rt.frame(0.3);
+            assert!(rt.state.ephemeral[0].content.contains("![shot](images/img-"));
+
+            rt.key(KeyEvent {
+                key: Key::Text("z".into()),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            });
+            rt.frame(0.4);
+            assert_eq!(rt.state.ephemeral[0].content, "Intro");
+            let _ = std::fs::remove_dir_all(&rt.state.data_dir);
+        }
+
+        // 2. Verify immediate Drop after handle_dropped_files waits and persists to SQLite
+        let note_id;
+        {
+            let mut app = RustNotesApp::new(AppLaunchConfig {
+                data_dir: dir.clone(),
+                custom_data_dir: Some(dir.clone()),
+                demo: false,
+                debug: false,
+                auto_update_check: false,
+                exit_after_ms: None,
+                ipc_rx: None,
+            })
+            .expect("launch");
+            note_id = app.ephemeral[0].id.clone();
+            app.handle_dropped_files(std::slice::from_ref(&src_img), 1.0);
+        }
+        let store = NoteStore::open(&dir.join("notes.db")).expect("reopen");
+        let persisted = store
+            .list_ephemeral()
+            .unwrap()
+            .into_iter()
+            .find(|n| n.id == note_id)
+            .unwrap()
+            .content;
+        assert!(
+            persisted.contains("![diagram](images/img-"),
+            "expected Drop to drain and persist dropped image, got: {persisted:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&src_dir);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

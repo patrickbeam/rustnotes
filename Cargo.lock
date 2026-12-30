@@ -3849,6 +3849,7 @@ dependencies = [
  "boa_engine",
  "chrono",
  "dirs",
+ "flate2",
  "pulldown-cmark",
  "regex",
  "rune",

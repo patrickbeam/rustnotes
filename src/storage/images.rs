@@ -69,6 +69,24 @@ fn generate_image_filename(cleaned_ext: &str) -> String {
     format!("img-{stamp}-{}.{cleaned_ext}", &id[..8])
 }
 
+fn write_file_atomic(
+    images_dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, std::io::Error> {
+    let dest = images_dir.join(filename);
+    let tmp = images_dir.join(format!(".{filename}.{}.tmp", Uuid::new_v4().simple()));
+    if let Err(err) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, &dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(dest)
+}
+
 pub fn save_image_bytes(
     data_dir: &Path,
     bytes: &[u8],
@@ -89,8 +107,7 @@ pub fn save_image_bytes(
     fs::create_dir_all(&images_dir)?;
 
     let filename = generate_image_filename(&cleaned_ext);
-    let dest = images_dir.join(&filename);
-    fs::write(&dest, bytes)?;
+    write_file_atomic(&images_dir, &filename, bytes)?;
 
     Ok(format!("{IMAGES_DIR_NAME}/{filename}"))
 }
@@ -124,7 +141,15 @@ pub fn import_image_file(
 
     let filename = generate_image_filename(&ext);
     let dest = images_dir.join(&filename);
-    fs::copy(source, &dest)?;
+    let tmp = images_dir.join(format!(".{filename}.{}.tmp", Uuid::new_v4().simple()));
+    if let Err(err) = fs::copy(source, &tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = fs::rename(&tmp, &dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
 
     let alt = source
         .file_stem()
@@ -206,6 +231,70 @@ pub fn resolve_image_path(data_dir: &Path, target: &str) -> Option<PathBuf> {
     None
 }
 
+pub fn validate_managed_image_filename(filename: &str) -> bool {
+    if filename.is_empty() || filename.contains('/') || filename.contains('\\') {
+        return false;
+    }
+    let p = Path::new(filename);
+    let mut comps = p.components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Normal(_)), None)
+    ) && is_supported_image_file(p)
+}
+
+/// Extract unique managed image filenames (`img-...png`) referenced via Markdown `![alt](images/...)`.
+pub fn extract_managed_image_filenames(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = content.as_bytes();
+    let mut i = 0;
+    while i + 4 < bytes.len() {
+        if bytes[i] == b'!' && bytes[i + 1] == b'[' {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j] != b']' && bytes[j] != b'\n' {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            if j + 1 < bytes.len() && bytes[j] == b']' && bytes[j + 1] == b'(' {
+                let target_start = j + 2;
+                let mut k = target_start;
+                let mut in_angle = false;
+                if k < bytes.len() && bytes[k] == b'<' {
+                    in_angle = true;
+                }
+                while k < bytes.len() && bytes[k] != b'\n' {
+                    if in_angle {
+                        if bytes[k] == b'>' && k + 1 < bytes.len() && bytes[k + 1] == b')' {
+                            k += 1;
+                            break;
+                        }
+                    } else if bytes[k] == b')' {
+                        break;
+                    }
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b')' {
+                    if let Some(target) = content.get(target_start..k) {
+                        if let Some(rel) = managed_image_rel_path(target) {
+                            if let Some(fname) = rel.strip_prefix("images/") {
+                                if !out.iter().any(|existing: &String| existing == fname) {
+                                    out.push(fname.to_owned());
+                                }
+                            }
+                        }
+                    }
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
 /// Extract a safe managed relative path (`images/<filename>`) if `target` points into `images/`.
 pub fn managed_image_rel_path(target: &str) -> Option<String> {
     let trimmed = target.trim();
