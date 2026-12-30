@@ -7,6 +7,7 @@ use crate::domain::{Note, NoteId, NoteSpace, Settings};
 use crate::engine::keyword::parse_header;
 use crate::ui::app::RustNotesApp;
 use crate::ui::fonts::ui_text_style;
+use crate::ui::scrollbar::{scrollbar_colors_for_theme, with_vertical_scrollbar};
 use crate::ui::theme::{contrast_ink, hex_to_color, ThemePalette};
 
 pub const SEARCH_INPUT_KEY: &str = "search-pane-query";
@@ -733,13 +734,20 @@ pub fn view_search_pane(
         }
     }
 
-    let scroll = col()
-        .key("search-scroll")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .child(results_container);
+    let (sb_thumb, sb_track) = scrollbar_colors_for_theme(theme);
+    let scroll = with_vertical_scrollbar(
+        "search-scroll",
+        col()
+            .key("search-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(results_container),
+        sb_thumb,
+        sb_track,
+        14.0,
+    );
 
     modal_children.push(scroll);
 
