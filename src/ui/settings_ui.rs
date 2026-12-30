@@ -17,6 +17,7 @@ use crate::ui::fonts::{
 };
 use crate::ui::scrollbar::with_vertical_scrollbar;
 use crate::ui::theme::{contrast_ink, hex_to_color, ThemePalette, ThemeRegistry};
+use crate::ui::MOD_LABEL;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SettingsTab {
@@ -373,9 +374,9 @@ pub fn view_settings_modal(
         .child(scroll);
 
     let scrim = if c.is_dark {
-        Color::srgba_u8(0, 0, 0, 155)
+        Color::srgba_u8(0, 0, 0, 205)
     } else {
-        Color::srgba_u8(24, 20, 16, 105)
+        Color::srgba_u8(20, 18, 16, 155)
     };
 
     Some(
@@ -388,6 +389,7 @@ pub fn view_settings_modal(
             .padding(pad)
             .center()
             .fill(scrim)
+            .backdrop_blur(4.0)
             .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
                 s.settings_ui.open = false;
                 s.focus_active_editor(tx);
@@ -805,7 +807,7 @@ fn view_tab_general(settings: &Settings, update_state: &UpdateState, c: Settings
                 ),
                 toggle_row(
                     "set-slot-shortcuts",
-                    "Enable Cmd+1..9 slotted shortcuts",
+                    &format!("Enable {MOD_LABEL}+1..9 slotted shortcuts"),
                     None,
                     settings.enable_slot_number_shortcuts,
                     c,
@@ -1824,18 +1826,46 @@ fn view_tab_keywords(settings: &Settings, state: &SettingsUiState, c: SettingsCo
 }
 
 fn view_tab_shortcuts(c: SettingsColors) -> El {
+    let m = MOD_LABEL;
     let pairs = [
-        ("Cmd+[ / Cmd+]", "Previous / next note (creates new note at end when page has text)"),
-        ("Cmd+N", "Create fresh ephemeral note"),
-        ("Cmd+1 / Cmd+Shift+1", "Jump to front / promote note to front"),
-        ("Cmd+T / Cmd+Shift+T", "Swap Ephemeral & Slotted / toggle split screen"),
-        ("Cmd+F / Cmd+Shift+F", "Search notes / Find & Replace"),
-        ("Cmd+D", "Move current ephemeral note to The Void"),
-        ("Cmd+B / I / U / Shift+X", "Bold / Italic / Underline / Strikethrough"),
-        ("Cmd+Shift+H / Cmd+/", "Cycle heading / toggle comment"),
-        ("Cmd+Shift+K / Cmd+Shift+M", "Toggle checkbox / cycle list marker"),
-        ("Alt+Up / Alt+Down", "Move line or code block up / down"),
-        ("Cmd+P / Cmd+, / Cmd+S", "Pin window / Settings / Quick Export"),
+        (
+            format!("{m}+[ / {m}+]"),
+            "Previous / next note (creates new note at end when page has text)",
+        ),
+        (format!("{m}+N"), "Create fresh ephemeral note"),
+        (
+            format!("{m}+1 / {m}+Shift+1"),
+            "Jump to front / promote note to front",
+        ),
+        (
+            format!("{m}+T / {m}+Shift+T"),
+            "Swap Ephemeral & Slotted / toggle split screen",
+        ),
+        (
+            format!("{m}+F / {m}+Shift+F"),
+            "Search notes / Find & Replace",
+        ),
+        (format!("{m}+D"), "Move current ephemeral note to The Void"),
+        (
+            format!("{m}+B / I / U / Shift+X"),
+            "Bold / Italic / Underline / Strikethrough",
+        ),
+        (
+            format!("{m}+Shift+H / {m}+/"),
+            "Cycle heading / toggle comment",
+        ),
+        (
+            format!("{m}+Shift+K / {m}+Shift+M"),
+            "Toggle checkbox / cycle list marker",
+        ),
+        (
+            "Alt+Up / Alt+Down".to_owned(),
+            "Move line or code block up / down",
+        ),
+        (
+            format!("{m}+P / {m}+, / {m}+S"),
+            "Pin window / Settings / Quick Export",
+        ),
     ];
     let rows = pairs
         .into_iter()

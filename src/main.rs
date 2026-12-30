@@ -474,10 +474,13 @@ fn main() {
     let mut app = App::new(spec)
         .with_state(state)
         .args(args.rune_args)
-        .titlebar(Titlebar::new(36.0))
         .transparent(translucent)
         .on_key_capture(on_key_capture)
         .on_modifiers(on_modifiers);
+
+    if cfg!(target_os = "macos") {
+        app = app.titlebar(Titlebar::new(36.0));
+    }
 
     if cfg!(target_os = "macos") || is_headless_tooling {
         app = native_menu_items().into_iter().fold(app, App::menu_item);

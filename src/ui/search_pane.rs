@@ -9,6 +9,7 @@ use crate::ui::app::RustNotesApp;
 use crate::ui::fonts::ui_text_style;
 use crate::ui::scrollbar::{scrollbar_colors_for_theme, with_vertical_scrollbar};
 use crate::ui::theme::{contrast_ink, hex_to_color, ThemePalette};
+use crate::ui::{MOD_GLYPH, SHIFT_GLYPH};
 
 pub const SEARCH_INPUT_KEY: &str = "search-pane-query";
 
@@ -350,9 +351,9 @@ pub fn view_search_pane(
     let now = Utc::now();
 
     let scrim = if theme.is_dark_theme {
-        Color::srgba_u8(0, 0, 0, 155)
+        Color::srgba_u8(0, 0, 0, 205)
     } else {
-        Color::srgba_u8(24, 20, 16, 105)
+        Color::srgba_u8(20, 18, 16, 155)
     };
 
     let pill_btn = |key: &str, label: &str, active: bool| {
@@ -752,9 +753,11 @@ pub fn view_search_pane(
     modal_children.push(scroll);
 
     let hint_text = if win_w < 520.0 {
-        "↵ Open · ⌘D Del · Esc"
+        format!("↵ Open · {MOD_GLYPH}D Del · Esc")
     } else {
-        "↑/↓ move · ↵ open · ⇧↵ promote · ⌘D delete · ⌘T swap · Esc"
+        format!(
+            "↑/↓ move · ↵ open · {SHIFT_GLYPH}↵ promote · {MOD_GLYPH}D delete · {MOD_GLYPH}T swap · Esc"
+        )
     };
     let footer = row()
         .key("search-footer")
@@ -801,6 +804,7 @@ pub fn view_search_pane(
             .padding(pad)
             .center()
             .fill(scrim)
+            .backdrop_blur(4.0)
             .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
                 s.search_pane.close();
                 s.focus_active_editor(tx);
