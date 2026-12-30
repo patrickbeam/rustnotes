@@ -1390,8 +1390,19 @@ fn build_note_decorations_cached(
 
     const TABLE_DIVIDER_POOL: &str = "────────────────────────────────────────────────";
 
-    let find_bg = hex_to_color_alpha(&theme.accent1_main, 72);
-    let active_find_bg = hex_to_color_alpha(&theme.accent5_main, 145);
+    let (find_bg, active_find_bg, active_find_fg) = if theme.is_dark_theme {
+        (
+            Color::srgba_u8(56, 130, 168, 105),
+            Color::srgb_u8(245, 176, 42),
+            Color::srgb_u8(20, 22, 24),
+        )
+    } else {
+        (
+            Color::srgba_u8(140, 198, 232, 115),
+            Color::srgb_u8(245, 184, 54),
+            Color::srgb_u8(20, 22, 24),
+        )
+    };
 
     let token_palette = CodeTokenPalette {
         keyword: link_color,
@@ -2040,6 +2051,10 @@ fn build_note_decorations_cached(
                 r.clone(),
                 if is_active { active_find_bg } else { find_bg },
             ));
+            if is_active {
+                deco.spans
+                    .push(Span::new(r.start, r.end).bold().color(active_find_fg));
+            }
         }
     }
 
@@ -2221,6 +2236,7 @@ pub fn view_note_pane(
     images: &AppImageCache,
     pane_width: f32,
     scale: f32,
+    bottom_pad: f32,
     find_matches: &[Range<usize>],
     active_find_match: Option<&Range<usize>>,
     state: &NotePaneState,
@@ -2500,7 +2516,7 @@ pub fn view_note_pane(
         .key(format!("pane-content-{}-{note_id_key}", state.pane_id))
         .w(pane_width)
         .pt(44.0)
-        .pb(64.0)
+        .pb(bottom_pad.max(48.0))
         .pl(34.0)
         .pr(34.0)
         .gap(12.0)

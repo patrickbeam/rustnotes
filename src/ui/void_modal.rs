@@ -12,14 +12,24 @@ pub struct VoidModalState {
 }
 
 /// Centered cosmic nebula modal matching AntiNote's "THE VOID" recovery view.
-pub fn view_void_modal(void_notes: &[VoidNote], state: &VoidModalState) -> Option<El> {
+pub fn view_void_modal(
+    void_notes: &[VoidNote],
+    state: &VoidModalState,
+    win_w: f32,
+    win_h: f32,
+) -> Option<El> {
     if !state.open {
         return None;
     }
 
+    let compact = win_w < 520.0 || win_h < 360.0;
+    let pad = if compact { 10.0 } else { 16.0 };
+    let panel_w = (win_w - pad * 2.0).clamp(280.0, 470.0);
+    let panel_h = (win_h - pad * 2.0).clamp(220.0, 400.0);
+
     let fg_bright = Color::srgb_u8(232, 224, 240);
     let fg_mid = Color::srgb_u8(168, 152, 184);
-    let fg_dim = Color::srgb_u8(116, 102, 134);
+    let fg_dim = Color::srgb_u8(130, 116, 148);
     let hairline = Color::srgba_u8(170, 120, 200, 44);
     let card_bg = Color::srgba_u8(26, 18, 36, 195);
     let card_border = Color::srgba_u8(180, 130, 215, 36);
@@ -28,6 +38,7 @@ pub fn view_void_modal(void_notes: &[VoidNote], state: &VoidModalState) -> Optio
     let nebula_bg = canvas_with(move |[w, h], _scale| {
         let cx = w * 0.5;
         let cy = h * 0.5;
+        let radius_scale = (w.min(h) / 300.0).clamp(0.55, 1.0);
         let lobes: [([f32; 2], f32, Color); 5] = [
             ([-55.0, -25.0], 145.0, Color::srgba_u8(92, 22, 118, 42)),
             ([62.0, -15.0], 135.0, Color::srgba_u8(84, 18, 110, 36)),
@@ -37,9 +48,10 @@ pub fn view_void_modal(void_notes: &[VoidNote], state: &VoidModalState) -> Optio
         ];
         let mut sh = Shape::new();
         for ([ox, oy], r, c) in lobes {
-            let x = cx + ox - r;
-            let y = cy + oy - r;
-            sh = sh.rounded_rect([x, y, r * 2.0, r * 2.0], r, c);
+            let sr = r * radius_scale;
+            let x = cx + ox * radius_scale - sr;
+            let y = cy + oy * radius_scale - sr;
+            sh = sh.rounded_rect([x, y, sr * 2.0, sr * 2.0], sr, c);
         }
         sh
     })
@@ -52,14 +64,15 @@ pub fn view_void_modal(void_notes: &[VoidNote], state: &VoidModalState) -> Optio
         format!("{} lost souls", void_notes.len())
     };
 
+    let bar_h = if compact { 38.0 } else { 44.0 };
     let header = row()
         .key("void-header")
         .w_full()
-        .h(44.0)
-        .px(18.0)
+        .h(bar_h)
+        .px(if compact { 14.0 } else { 18.0 })
         .items_center()
         .justify_between()
-        .border(1.0, hairline)
+        .border_sides([0.0, 0.0, 1.0, 0.0], hairline)
         .child(
             text("T H E   V O I D")
                 .font(ui_text_style(13.0, true).mono())
@@ -71,14 +84,33 @@ pub fn view_void_modal(void_notes: &[VoidNote], state: &VoidModalState) -> Optio
                 .color(fg_dim),
         );
 
-    let mut list_col = col().key("void-list").w_full().padding(14.0).gap(8.0);
-    if void_notes.is_empty() {
-        list_col = list_col.items_center().pt(96.0).child(
-            text("The Void is quiet.")
-                .font(ui_text_style(13.0, false).mono())
-                .color(fg_mid),
-        );
+    let body = if void_notes.is_empty() {
+        col()
+            .key("void-empty-state")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .px(20.0)
+            .gap(6.0)
+            .justify_center()
+            .items_center()
+            .child(
+                text("The Void is quiet.")
+                    .font(ui_text_style(13.5, true).mono())
+                    .color(fg_bright),
+            )
+            .child(
+                text("Deleted notes rest here until restored or expired.")
+                    .font(ui_text_style(11.0, false))
+                    .color(fg_mid)
+                    .wrap(),
+            )
     } else {
+        let mut list_col = col()
+            .key("void-list")
+            .w_full()
+            .padding(if compact { 10.0 } else { 14.0 })
+            .gap(8.0);
         let selected_idx = state.selected_idx.min(void_notes.len().saturating_sub(1));
         for (idx, vn) in void_notes.iter().enumerate() {
             let is_selected = idx == selected_idx;
@@ -180,15 +212,24 @@ pub fn view_void_modal(void_notes: &[VoidNote], state: &VoidModalState) -> Optio
                 );
             list_col = list_col.child(item);
         }
-    }
 
-    let body = col()
-        .key("void-scroll")
+        col()
+            .key("void-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(list_col)
+    };
+
+    let body_wrap = col()
+        .key("void-body-wrap")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .child(list_col);
+        .clip_soft(0.0)
+        .child(nebula_bg)
+        .child(body);
 
     let mut footer_left = row().gap(8.0).items_center();
     if !void_notes.is_empty() {
@@ -256,11 +297,11 @@ pub fn view_void_modal(void_notes: &[VoidNote], state: &VoidModalState) -> Optio
     let footer = row()
         .key("void-footer")
         .w_full()
-        .h(44.0)
-        .px(16.0)
+        .h(bar_h)
+        .px(if compact { 12.0 } else { 16.0 })
         .items_center()
         .justify_between()
-        .border(1.0, hairline)
+        .border_sides([1.0, 0.0, 0.0, 0.0], hairline)
         .child(footer_left)
         .child(
             el()
@@ -283,30 +324,29 @@ pub fn view_void_modal(void_notes: &[VoidNote], state: &VoidModalState) -> Optio
 
     let panel = col()
         .key("void-modal-panel")
-        .w(470.0)
-        .h(400.0)
+        .w(panel_w)
+        .h(panel_h)
         .max_w_frac(1.0)
         .max_h_frac(1.0)
         .radius(14.0)
         .fill(Color::srgb_u8(6, 4, 10))
-        .border(1.0, Color::srgba_u8(255, 255, 255, 28))
-        .shadow(10.0, 28.0, Color::srgba_u8(0, 0, 0, 140))
+        .border(1.0, Color::srgba_u8(255, 255, 255, 30))
+        .shadow(10.0, 28.0, Color::srgba_u8(0, 0, 0, 150))
         .clip_rounded(14.0)
         .on_press(|_: &mut RustNotesApp| {})
-        .child(nebula_bg)
         .child(header)
-        .child(body)
+        .child(body_wrap)
         .child(footer);
 
     Some(
         el()
             .key("void-modal-backdrop")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .pt(40.0)
-            .pb(16.0)
-            .px(16.0)
+            .w_full()
+            .h_full()
+            .padding(pad)
             .center()
-            .fill(Color::srgba_u8(0, 0, 0, 145))
+            .fill(Color::srgba_u8(0, 0, 0, 165))
             .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
                 s.void_modal.open = false;
                 s.void_modal.confirm_empty = false;

@@ -3102,10 +3102,19 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
         hex_to_color(&active_theme.type_hyper_light)
     };
     let active_find = s.find_bar.active_match();
+    let editor_bottom_pad = if s.find_bar.open {
+        if s.find_bar.show_replace {
+            130.0
+        } else {
+            96.0
+        }
+    } else {
+        56.0
+    };
 
     // Main editor canvas (single or split screen)
     let split_pane_w = if s.settings.split_screen && s.settings.split_horizontally {
-        ((win_w - 1.0) * 0.5).max(180.0)
+        ((win_w - 1.5) * 0.5).max(180.0)
     } else {
         win_w.max(240.0)
     };
@@ -3129,6 +3138,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
             &s.images,
             split_pane_w,
             scale,
+            editor_bottom_pad,
             if !s.active_pane_is_secondary {
                 &s.find_bar.matches
             } else {
@@ -3156,6 +3166,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
             &s.images,
             split_pane_w,
             scale,
+            editor_bottom_pad,
             if s.active_pane_is_secondary {
                 &s.find_bar.matches
             } else {
@@ -3171,12 +3182,12 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
         );
 
         let eph_accent = hex_to_color(&eph_theme.accent2_main);
-        let slot_accent = hex_to_color(&slot_theme.accent1_main);
+        let slot_accent = hex_to_color(&slot_theme.accent5_main);
         let active_indicator = |accent: Color| {
             el()
                 .key("pane-active-indicator")
                 .pin(Some(0.0), Some(0.0), Some(0.0), None)
-                .h(2.5)
+                .h(3.0)
                 .fill(accent)
         };
 
@@ -3186,9 +3197,9 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
             .min_w(0.0)
             .min_h(0.0)
             .border(
-                1.0,
+                1.5,
                 if !s.active_pane_is_secondary {
-                    eph_accent.alpha(0.32)
+                    eph_accent.alpha(0.45)
                 } else {
                     Color::TRANSPARENT
                 },
@@ -3204,24 +3215,23 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
             .min_w(0.0)
             .min_h(0.0)
             .border(
-                1.0,
+                1.5,
                 if s.active_pane_is_secondary {
-                    slot_accent.alpha(0.38)
+                    slot_accent.alpha(0.45)
                 } else {
                     Color::TRANSPARENT
                 },
             )
-            .child(slot_pane)
-            .child(
-                el()
-                    .key("split-slot-stripe")
-                    .pin(None, Some(0.0), Some(0.0), Some(0.0))
-                    .w(3.0)
-                    .fill(slot_accent.alpha(0.6)),
-            );
+            .child(slot_pane);
         if s.active_pane_is_secondary {
             slot_wrapped = slot_wrapped.child(active_indicator(slot_accent));
         }
+
+        let split_divider = if active_theme.is_dark_theme {
+            Color::srgba_u8(255, 255, 255, 36)
+        } else {
+            hex_to_color(&active_theme.type_superlight)
+        };
 
         if s.settings.split_horizontally {
             row()
@@ -3230,7 +3240,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .child(eph_wrapped)
-                .child(el().w(1.0).h_full().fill(hairline))
+                .child(el().w(1.5).h_full().fill(split_divider))
                 .child(slot_wrapped)
         } else {
             col()
@@ -3239,7 +3249,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .child(eph_wrapped.w_full())
-                .child(el().w_full().h(1.0).fill(hairline))
+                .child(el().w_full().h(1.5).fill(split_divider))
                 .child(slot_wrapped.w_full())
         }
     } else {
@@ -3271,6 +3281,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
                 &s.images,
                 win_w.max(240.0),
                 scale,
+                editor_bottom_pad,
                 &s.find_bar.matches,
                 active_find.as_ref(),
                 &s.primary_pane,
@@ -3282,7 +3293,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
                     .key("slotted-edge-stripe")
                     .pin(None, Some(0.0), Some(0.0), Some(0.0))
                     .w(3.0)
-                    .fill(hex_to_color(&active_theme.accent1_main).alpha(0.6)),
+                    .fill(hex_to_color(&active_theme.accent5_main).alpha(0.7)),
             );
         }
         pane_wrap
@@ -3339,34 +3350,41 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
         .child(workspace);
 
     // Bottom Find & Replace bar (docked below workspace)
-    if let Some(find_el) = view_find_bar(&s.find_bar, &active_theme) {
+    if let Some(find_el) = view_find_bar(&s.find_bar, &active_theme, win_w) {
         main_stack = main_stack.child(find_el);
     }
 
-    // Floating top chrome bar (hover-revealed + always accessible)
-    main_stack = main_stack.child(view_top_chrome(
-        s,
-        &active_theme,
-        chrome_insets,
-        titlebar_leading,
-    ));
+    let has_modal_open = s.confirm_delete_id.is_some()
+        || s.search_pane.open
+        || s.void_modal.open
+        || s.settings_ui.open
+        || s.lightbox_image.is_some();
 
-    // Floating bottom chrome bar (when Find bar is closed)
-    if !s.find_bar.open {
-        main_stack = main_stack.child(view_bottom_chrome(s, &active_theme));
-    }
-
-    // Floating planet slot bar (when Slotted or split screen)
-    if (s.viewing_slotted || s.settings.split_screen) && !s.find_bar.open {
-        if let Some(sb) = view_slot_bar(
-            s.active_slot,
-            &s.slotted,
-            &s.settings,
+    // Floating top/bottom chrome and slot bar stay hidden while a full-window modal is open
+    // so controls never peek through rounded modal corners on compact windows.
+    if !has_modal_open {
+        main_stack = main_stack.child(view_top_chrome(
+            s,
             &active_theme,
-            &s.slot_bar,
-            s.last_clock_secs,
-        ) {
-            main_stack = main_stack.child(sb);
+            chrome_insets,
+            titlebar_leading,
+        ));
+
+        if !s.find_bar.open {
+            main_stack = main_stack.child(view_bottom_chrome(s, &active_theme));
+        }
+
+        if (s.viewing_slotted || s.settings.split_screen) && !s.find_bar.open {
+            if let Some(sb) = view_slot_bar(
+                s.active_slot,
+                &s.slotted,
+                &s.settings,
+                &active_theme,
+                &s.slot_bar,
+                s.last_clock_secs,
+            ) {
+                main_stack = main_stack.child(sb);
+            }
         }
     }
 
@@ -3377,7 +3395,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
 
     // Delete confirmation modal
     if s.confirm_delete_id.is_some() {
-        main_stack = main_stack.child(view_delete_confirm_modal(&active_theme));
+        main_stack = main_stack.child(view_delete_confirm_modal(&active_theme, win_w));
     }
 
     // Search modal
@@ -3387,12 +3405,14 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
         &s.settings,
         &active_theme,
         &s.search_pane,
+        win_w,
+        win_h,
     ) {
         main_stack = main_stack.child(sp);
     }
 
     // Void recovery modal
-    if let Some(vm) = view_void_modal(&s.void_notes_cache, &s.void_modal) {
+    if let Some(vm) = view_void_modal(&s.void_notes_cache, &s.void_modal, win_w, win_h) {
         main_stack = main_stack.child(vm);
     }
 
@@ -3406,6 +3426,8 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
         &active_theme,
         &s.settings_ui,
         &s.update_state,
+        win_w,
+        win_h,
     ) {
         main_stack = main_stack.child(sm);
     }
@@ -3463,14 +3485,14 @@ fn view_top_chrome(
 ) -> El {
     let fg = hex_to_color(&theme.type_main);
     let subtle = hex_to_color(&theme.type_subtle);
-    let accent = hex_to_color(&theme.accent1_main);
+    let accent = hex_to_color(&theme.accent2_main);
     let pill_bg = if theme.is_dark_theme {
-        Color::srgba_u8(46, 50, 52, 200)
+        Color::srgba_u8(46, 50, 52, 224)
     } else {
-        hex_to_color(&theme.background_fade).alpha(0.92)
+        hex_to_color(&theme.background_fade).alpha(0.95)
     };
     let border = if theme.is_dark_theme {
-        Color::srgba_u8(255, 255, 255, 24)
+        Color::srgba_u8(255, 255, 255, 34)
     } else {
         hex_to_color(&theme.type_hyper_light)
     };
@@ -3481,7 +3503,7 @@ fn view_top_chrome(
     {
         1.0
     } else {
-        0.55
+        0.88
     };
 
     let space_label = if s.settings.split_screen {
@@ -3599,22 +3621,21 @@ fn view_top_chrome(
 
 fn view_bottom_chrome(s: &RustNotesApp, theme: &ThemePalette) -> El {
     let fg = hex_to_color(&theme.type_main);
-    let subtle = hex_to_color(&theme.type_subtle);
-    let accent = hex_to_color(&theme.accent1_main);
+    let accent = hex_to_color(&theme.accent2_main);
     let pill_bg = if theme.is_dark_theme {
-        Color::srgba_u8(46, 50, 52, 210)
+        Color::srgba_u8(46, 50, 52, 224)
     } else {
-        hex_to_color(&theme.background_fade).alpha(0.92)
+        hex_to_color(&theme.background_fade).alpha(0.95)
     };
     let border = if theme.is_dark_theme {
-        Color::srgba_u8(255, 255, 255, 24)
+        Color::srgba_u8(255, 255, 255, 34)
     } else {
         hex_to_color(&theme.type_hyper_light)
     };
     let alpha = if s.bottom_chrome_hovered || s.export_menu_open || s.autopaste.active {
         1.0
     } else {
-        0.62
+        0.88
     };
 
     let counter_text = if s.viewing_slotted && !s.settings.split_screen {
@@ -3628,9 +3649,19 @@ fn view_bottom_chrome(s: &RustNotesApp, theme: &ThemePalette) -> El {
     let mut left = row().gap(8.0).items_center();
     if !counter_text.is_empty() {
         left = left.child(
-            text(counter_text)
-                .font(ui_text_style(11.0, false).mono())
-                .color(subtle),
+            el()
+                .key("bot-note-counter")
+                .h(24.0)
+                .px(8.0)
+                .center()
+                .radius(12.0)
+                .fill(pill_bg)
+                .border(1.0, border)
+                .child(
+                    text(counter_text)
+                        .font(ui_text_style(11.0, false).mono())
+                        .color(fg),
+                ),
         );
     }
     if s.autopaste.active {
@@ -3760,19 +3791,53 @@ fn view_bottom_chrome(s: &RustNotesApp, theme: &ThemePalette) -> El {
                 s.focus_active_editor(tx);
             }),
         )
-        .child(
-            circle_btn(
-                "bot-btn-split",
-                "||",
-                "Toggle Split Screen (Cmd+Shift+T)",
-                s.settings.split_screen,
-            )
-            .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
-                s.toggle_split_screen();
-                s.slot_bar.touch(tx.t());
-                s.focus_active_editor(tx);
-            }),
-        );
+        .child({
+            let split_active = s.settings.split_screen;
+            let pane_stroke = if split_active { accent } else { fg };
+            let pane_fill = if split_active {
+                accent.alpha(0.32)
+            } else {
+                Color::TRANSPARENT
+            };
+            let split_icon = row()
+                .gap(2.0)
+                .items_center()
+                .child(
+                    el()
+                        .size(4.5, 10.0)
+                        .radius(1.5)
+                        .border(1.2, pane_stroke)
+                        .fill(pane_fill),
+                )
+                .child(
+                    el()
+                        .size(4.5, 10.0)
+                        .radius(1.5)
+                        .border(1.2, pane_stroke)
+                        .fill(pane_fill),
+                );
+            el()
+                .key("bot-btn-split")
+                .role("button")
+                .label("Toggle Split Screen (Cmd+Shift+T)")
+                .size(26.0, 26.0)
+                .radius(13.0)
+                .center()
+                .fill(if split_active {
+                    accent.alpha(0.24)
+                } else {
+                    pill_bg
+                })
+                .border(1.0, if split_active { accent } else { border })
+                .hover(accent.alpha(0.18))
+                .cursor(Cursor::Pointer)
+                .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+                    s.toggle_split_screen();
+                    s.slot_bar.touch(tx.t());
+                    s.focus_active_editor(tx);
+                })
+                .child(split_icon)
+        });
 
     if s.deletable_current_note_id().is_some() {
         let icon_color = fg;
@@ -3964,7 +4029,7 @@ fn view_export_popup(s: &RustNotesApp, theme: &ThemePalette, hairline: Color) ->
         .child(menu)
 }
 
-fn view_delete_confirm_modal(theme: &ThemePalette) -> El {
+fn view_delete_confirm_modal(theme: &ThemePalette, win_w: f32) -> El {
     let bg = hex_to_color(&theme.background);
     let border = hex_to_color(&theme.type_hyper_light);
     let fg = hex_to_color(&theme.type_main);
@@ -3973,7 +4038,7 @@ fn view_delete_confirm_modal(theme: &ThemePalette) -> El {
 
     let panel = col()
         .key("delete-confirm-panel")
-        .w(320.0)
+        .w((win_w - 24.0).clamp(260.0, 320.0))
         .padding(16.0)
         .gap(12.0)
         .radius(12.0)
@@ -4032,8 +4097,11 @@ fn view_delete_confirm_modal(theme: &ThemePalette) -> El {
     el()
         .key("delete-confirm-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .w_full()
+        .h_full()
+        .padding(12.0)
         .center()
-        .fill(Color::srgba_u8(0, 0, 0, 125))
+        .fill(Color::srgba_u8(0, 0, 0, 150))
         .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
             s.cancel_pending_delete(tx);
         })
@@ -4084,8 +4152,10 @@ fn view_image_lightbox(
         .unwrap_or("image")
         .to_owned();
 
-    let panel_w = (win_w - 56.0).clamp(280.0, 960.0);
-    let panel_h = (win_h - 64.0).clamp(220.0, 720.0);
+    let pad_x = if win_w < 520.0 { 12.0 } else { 28.0 };
+    let pad_y = if win_h < 360.0 { 12.0 } else { 32.0 };
+    let panel_w = (win_w - pad_x * 2.0).clamp(280.0, 960.0);
+    let panel_h = (win_h - pad_y * 2.0).clamp(220.0, 720.0);
     let img_area_h = (panel_h - 52.0).max(140.0);
 
     let dim_suffix = if is_ready {
@@ -4391,6 +4461,8 @@ fn view_image_lightbox(
     el()
         .key("image-lightbox-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .w_full()
+        .h_full()
         .center()
         .fill(Color::srgba_u8(0, 0, 0, 165))
         .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
@@ -4401,8 +4473,9 @@ fn view_image_lightbox(
 
 /// Apply named Rune headless snapshot scenes (`--scene bullets`, `--scene math`, etc.).
 pub fn scene_bullets(s: &mut RustNotesApp) {
-    s.settings.color_mode = ColorMode::Dark;
+    s.settings.color_mode = ColorMode::System;
     s.settings.dark_theme = "Shadow Moss".into();
+    s.settings.light_theme = "Paper Cream".into();
     let sample = "Lesly\n- I would consider her one of the strongest engineers on the team\n- A little power play during design review\n- She is really strong on security and curiosity. I would hire her again in a heartbeat.";
     let id = s.ephemeral[0].id.clone();
     s.persist_note_by_id(&id, sample);
@@ -4410,7 +4483,9 @@ pub fn scene_bullets(s: &mut RustNotesApp) {
 }
 
 pub fn scene_math(s: &mut RustNotesApp) {
-    s.settings.color_mode = ColorMode::Dark;
+    s.settings.color_mode = ColorMode::System;
+    s.settings.dark_theme = "Shadow Moss".into();
+    s.settings.light_theme = "Paper Cream".into();
     let sample = "math: Trip Budget\nflights: $420\nhotel: $185 * 3 =\nflights + hotel =\n100 + 15% =\n10 miles in km =";
     let id = s.ephemeral[0].id.clone();
     s.persist_note_by_id(&id, sample);
@@ -4444,8 +4519,9 @@ pub fn native_menu_items() -> Vec<MenuItem<RustNotesApp>> {
 }
 
 pub fn scene_image(s: &mut RustNotesApp) {
-    s.settings.color_mode = ColorMode::Dark;
+    s.settings.color_mode = ColorMode::System;
     s.settings.dark_theme = "Shadow Moss".into();
+    s.settings.light_theme = "Paper Cream".into();
     // Create a crisp synthetic screenshot fixture image inside data_dir/images/
     let w = 360u32;
     let h = 200u32;
@@ -7262,5 +7338,126 @@ mod tests {
         assert!(has_eph && has_slot && has_void && has_img && has_manifest);
 
         let _ = std::fs::remove_dir_all(&app.data_dir);
+    }
+
+    #[test]
+    fn builtin_scenes_respect_system_dark_and_light_modes() {
+        for scene_fn in [scene_bullets, scene_math, scene_image, scene_settings, scene_search, scene_void] {
+            let mut app = test_app();
+            scene_fn(&mut app);
+            assert_eq!(app.settings.color_mode, ColorMode::System);
+            assert_eq!(app.active_theme(true).name, "Shadow Moss");
+            assert!(app.active_theme(true).is_dark_theme);
+            assert_eq!(app.active_theme(false).name, "Paper Cream");
+            assert!(!app.active_theme(false).is_dark_theme);
+        }
+    }
+
+    #[test]
+    fn modals_hide_chrome_and_fit_inside_compact_420x280_window() {
+        let make_rt = |app: RustNotesApp| {
+            let spec = AppSpec {
+                fonts: crate::ui::fonts::APP_FONTS,
+                families: crate::ui::fonts::APP_FAMILIES,
+                poll: Some(poll),
+                ..AppSpec::without_init("RustNotes", (420.0, 280.0), view)
+            };
+            let mut rt = App::new(spec)
+                .with_state(app)
+                .on_key_capture(on_key_capture)
+                .on_modifiers(on_modifiers)
+                .headless_runtime((420.0, 280.0), Env { system_dark: true, scale: 2.0 });
+            rt.frame(0.0);
+            rt
+        };
+
+        // Settings modal at 420x280: chrome hidden, single-row tab strip <= 32px, panel inside window
+        let mut settings_app = test_app();
+        scene_settings(&mut settings_app);
+        let rt = make_rt(settings_app);
+        assert!(rt.find("top-chrome-bar").is_none());
+        assert!(rt.find("bottom-chrome-bar").is_none());
+        let panel = element_info(&rt, "settings-modal-panel");
+        assert!(panel.rect[0] >= 8.0 && panel.rect[0] + panel.rect[2] <= 420.0);
+        assert!(panel.rect[1] >= 8.0 && panel.rect[1] + panel.rect[3] <= 280.0);
+        let tabs_strip = element_info(&rt, "settings-tabs-strip");
+        assert!(
+            tabs_strip.rect[3] <= 32.0,
+            "settings tab strip height {} must remain single-row (<= 32px)",
+            tabs_strip.rect[3]
+        );
+
+        // Search modal at 420x280: chrome hidden, panel inside window
+        let mut search_app = test_app();
+        scene_search(&mut search_app);
+        let rt = make_rt(search_app);
+        assert!(rt.find("top-chrome-bar").is_none());
+        assert!(rt.find("bottom-chrome-bar").is_none());
+        let sp = element_info(&rt, "search-pane-modal");
+        assert!(sp.rect[0] >= 8.0 && sp.rect[0] + sp.rect[2] <= 420.0);
+        assert!(sp.rect[1] >= 8.0 && sp.rect[1] + sp.rect[3] <= 280.0);
+
+        // Void modal at 420x280: chrome hidden, empty state mounted & panel inside window
+        let mut void_app = test_app();
+        scene_void(&mut void_app);
+        let rt = make_rt(void_app);
+        assert!(rt.find("top-chrome-bar").is_none());
+        assert!(rt.find("bottom-chrome-bar").is_none());
+        assert!(rt.find("void-empty-state").is_some());
+        let vp = element_info(&rt, "void-modal-panel");
+        assert!(vp.rect[0] >= 8.0 && vp.rect[0] + vp.rect[2] <= 420.0);
+        assert!(vp.rect[1] >= 8.0 && vp.rect[1] + vp.rect[3] <= 280.0);
+    }
+
+    #[test]
+    fn find_bar_and_replace_row_fit_cleanly_inside_420x280_window() {
+        let mut app = test_app();
+        scene_bullets(&mut app);
+        app.find_bar.open_bar(Some("her".into()));
+        app.find_bar.show_replace = true;
+        app.recompute_find_matches();
+
+        let spec = AppSpec {
+            fonts: crate::ui::fonts::APP_FONTS,
+            families: crate::ui::fonts::APP_FAMILIES,
+            poll: Some(poll),
+            ..AppSpec::without_init("RustNotes", (420.0, 280.0), view)
+        };
+        let mut rt = App::new(spec)
+            .with_state(app)
+            .on_key_capture(on_key_capture)
+            .on_modifiers(on_modifiers)
+            .headless_runtime((420.0, 280.0), Env { system_dark: true, scale: 2.0 });
+        rt.frame(0.0);
+
+        let bar = element_info(&rt, "find-bar-root");
+        assert!(bar.rect[0] >= 0.0 && bar.rect[0] + bar.rect[2] <= 420.5);
+        assert!(bar.rect[1] + bar.rect[3] <= 280.5);
+
+        let row1_keys = [
+            "find-toggle-replace",
+            FIND_INPUT_KEY,
+            "find-case",
+            "find-mode",
+            "find-prev",
+            "find-next",
+            "find-done",
+        ];
+        let rects: Vec<[f32; 4]> = row1_keys.iter().map(|k| element_info(&rt, k).rect).collect();
+        for (k, r) in row1_keys.iter().zip(&rects) {
+            assert!(
+                r[0] >= 0.0 && r[0] + r[2] <= 420.5,
+                "{k} rect {:?} overflows 420px window",
+                r
+            );
+        }
+        for pair in rects.windows(2) {
+            assert!(
+                pair[0][0] + pair[0][2] <= pair[1][0] + 0.5,
+                "find bar row 1 controls must not overlap: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
     }
 }

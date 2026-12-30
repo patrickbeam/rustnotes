@@ -71,14 +71,23 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, St
             "--update" => args.apply_update = true,
             // Forward Rune's built-in headless tooling flags (`--snap`, `--tree`, `--scene`, etc.)
             "--snap" | "--tree" | "--scene" | "--size" | "--scale" | "--at" | "--script"
-            | "--frames" | "--every" | "--strip" | "--video" | "--trace" | "--window" => {
+            | "--frames" | "--every" | "--strip" | "--video" | "--trace" | "--window"
+            | "--theme" => {
                 args.rune_args.push(arg);
                 if let Some(val) = it.next() {
                     args.rune_args.push(val);
                 }
             }
+            "--light" => {
+                args.rune_args.push("--theme".to_owned());
+                args.rune_args.push("light".to_owned());
+            }
+            "--dark" => {
+                args.rune_args.push("--theme".to_owned());
+                args.rune_args.push("dark".to_owned());
+            }
             "--settle" | "--list-scenes" | "--list-windows" | "--keys" | "--pointer"
-            | "--realtime" | "--dark" | "--light" | "--chrome" => {
+            | "--realtime" | "--chrome" => {
                 args.rune_args.push(arg);
             }
             other if other.starts_with("antinote://") => {
@@ -586,5 +595,21 @@ mod tests {
         assert!(search_resp.contains("Offline Milestone"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn translates_light_and_dark_flags_to_rune_theme_args() {
+        let light = parse_cli_args(["rustnotes", "--light", "--scene", "bullets"].map(String::from))
+            .unwrap();
+        assert_eq!(
+            light.rune_args,
+            vec!["rustnotes", "--theme", "light", "--scene", "bullets"]
+        );
+
+        let dark = parse_cli_args(["rustnotes", "--dark"].map(String::from)).unwrap();
+        assert_eq!(dark.rune_args, vec!["rustnotes", "--theme", "dark"]);
+
+        let explicit = parse_cli_args(["rustnotes", "--theme", "light"].map(String::from)).unwrap();
+        assert_eq!(explicit.rune_args, vec!["rustnotes", "--theme", "light"]);
     }
 }

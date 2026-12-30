@@ -15,14 +15,7 @@ use crate::ui::app::RustNotesApp;
 use crate::ui::fonts::{
     font_display_name, note_text_style, ui_text_style, FontFilter, FontRegistry, FontSourceKind,
 };
-use crate::ui::theme::{hex_to_color, ThemePalette, ThemeRegistry};
-
-const MAC_BLUE: Color = Color {
-    r: 10.0 / 255.0,
-    g: 132.0 / 255.0,
-    b: 1.0,
-    a: 1.0,
-};
+use crate::ui::theme::{contrast_ink, hex_to_color, ThemePalette, ThemeRegistry};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SettingsTab {
@@ -122,11 +115,15 @@ struct SettingsColors {
     fg: Color,
     subtle: Color,
     ctrl_bg: Color,
+    accent: Color,
+    accent_ink: Color,
+    is_dark: bool,
 }
 
 impl SettingsColors {
     fn from_theme(theme: &ThemePalette) -> Self {
         if theme.is_dark_theme {
+            let accent = Color::srgb_u8(56, 190, 255);
             Self {
                 win_bg: Color::srgb_u8(30, 31, 32),
                 toolbar_bg: Color::srgb_u8(38, 39, 41),
@@ -136,17 +133,24 @@ impl SettingsColors {
                 fg: Color::srgb_u8(240, 242, 244),
                 subtle: Color::srgb_u8(154, 158, 162),
                 ctrl_bg: Color::srgb_u8(56, 58, 60),
+                accent,
+                accent_ink: contrast_ink(accent),
+                is_dark: true,
             }
         } else {
+            let accent = Color::srgb_u8(0, 98, 204);
             Self {
                 win_bg: Color::srgb_u8(242, 242, 245),
                 toolbar_bg: Color::srgb_u8(234, 234, 238),
                 card_bg: Color::srgb_u8(255, 255, 255),
-                card_border: Color::srgb_u8(220, 220, 226),
-                divider: Color::srgb_u8(232, 232, 236),
+                card_border: Color::srgb_u8(216, 216, 224),
+                divider: Color::srgb_u8(228, 228, 234),
                 fg: Color::srgb_u8(28, 28, 32),
-                subtle: Color::srgb_u8(112, 112, 118),
+                subtle: Color::srgb_u8(102, 102, 110),
                 ctrl_bg: Color::srgb_u8(232, 232, 238),
+                accent,
+                accent_ink: contrast_ink(accent),
+                is_dark: false,
             }
         }
     }
@@ -162,21 +166,21 @@ pub fn view_settings_modal(
     active_theme: &ThemePalette,
     state: &SettingsUiState,
     update_state: &UpdateState,
+    win_w: f32,
+    win_h: f32,
 ) -> Option<El> {
     if !state.open {
         return None;
     }
 
     let c = SettingsColors::from_theme(active_theme);
+    let compact = win_w < 520.0 || win_h < 360.0;
+    let pad = if compact { 10.0 } else { 16.0 };
+    let panel_w = (win_w - pad * 2.0).clamp(280.0, 760.0);
+    let panel_h = (win_h - pad * 2.0).clamp(220.0, 560.0);
 
-    // Top tab toolbar
-    let mut tabs_row = row()
-        .key("settings-tabs")
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(4.0)
-        .items_center()
-        .flex_wrap();
+    // Compact single-row tab strip (horizontally scrollable on narrow windows, never wrapping)
+    let mut tabs_row = row().key("settings-tabs").gap(3.0).items_center();
     for tab in SettingsTab::ALL {
         let active = tab == state.tab;
         tabs_row = tabs_row.child(
@@ -184,15 +188,16 @@ pub fn view_settings_modal(
                 .key(format!("settings-tab-{}", tab.label()))
                 .role("tab")
                 .label(tab.label())
-                .px(9.0)
-                .py(5.0)
+                .shrink_by(0.0)
+                .px(if compact { 7.0 } else { 8.0 })
+                .py(4.0)
                 .radius(6.0)
-                .fill(if active {
-                    MAC_BLUE.alpha(0.18)
+                .fill(if active { c.accent } else { Color::TRANSPARENT })
+                .hover(if active {
+                    c.accent.brightness(1.06)
                 } else {
-                    Color::TRANSPARENT
+                    c.ctrl_bg.alpha(0.65)
                 })
-                .hover(c.ctrl_bg.alpha(0.6))
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut RustNotesApp| {
                     s.settings_ui.tab = tab;
@@ -202,39 +207,50 @@ pub fn view_settings_modal(
                 })
                 .child(
                     text(tab.label())
-                        .font(ui_text_style(11.5, active))
-                        .color(if active { MAC_BLUE } else { c.fg }),
+                        .font(ui_text_style(11.0, active))
+                        .color(if active { c.accent_ink } else { c.fg }),
                 ),
         );
     }
 
+    let tabs_strip = el()
+        .key("settings-tabs-strip")
+        .grow(1.0)
+        .min_w(0.0)
+        .h(26.0)
+        .scroll_x()
+        .scroll_x_wheel(true)
+        .scroll_edge_fade(10.0)
+        .child(tabs_row);
+
     let toolbar = row()
         .key("settings-toolbar")
         .w_full()
-        .px(14.0)
-        .py(10.0)
-        .gap(10.0)
+        .px(if compact { 8.0 } else { 12.0 })
+        .py(5.0)
+        .gap(8.0)
         .items_center()
         .justify_between()
         .fill(c.toolbar_bg)
-        .border(1.0, c.divider)
-        .child(tabs_row)
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.divider)
+        .child(tabs_strip)
         .child(
             el()
                 .key("settings-close")
                 .role("button")
                 .label("Close Settings")
+                .shrink_by(0.0)
                 .px(10.0)
-                .py(5.0)
+                .py(4.0)
                 .radius(6.0)
                 .fill(c.ctrl_bg)
-                .hover(MAC_BLUE.alpha(0.2))
+                .hover(c.accent.alpha(0.22))
                 .cursor(Cursor::Pointer)
                 .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
                     s.settings_ui.open = false;
                     s.focus_active_editor(tx);
                 })
-                .child(text("Done").font(ui_text_style(11.5, true)).color(c.fg)),
+                .child(text("Done").font(ui_text_style(11.0, true)).color(c.fg)),
         );
 
     let tab_body = match state.tab {
@@ -256,33 +272,46 @@ pub fn view_settings_modal(
         .w_full()
         .grow(1.0)
         .min_h(0.0)
+        .clip_soft(0.0)
         .scroll(ScrollSpec { stick_bottom: false })
-        .child(col().w_full().padding(16.0).gap(12.0).child(tab_body));
+        .child(
+            col()
+                .w_full()
+                .padding(if compact { 10.0 } else { 14.0 })
+                .gap(if compact { 10.0 } else { 12.0 })
+                .child(tab_body),
+        );
 
     let panel = col()
         .key("settings-modal-panel")
-        .w(720.0)
-        .h(520.0)
+        .w(panel_w)
+        .h(panel_h)
         .max_w_frac(1.0)
         .max_h_frac(1.0)
         .radius(12.0)
         .fill(c.win_bg)
         .border(1.0, c.card_border)
-        .shadow(12.0, 32.0, Color::srgba_u8(0, 0, 0, 120))
+        .shadow(12.0, 32.0, Color::srgba_u8(0, 0, 0, 130))
         .clip_rounded(12.0)
         .on_press(|_: &mut RustNotesApp| {})
         .child(toolbar)
         .child(scroll);
 
+    let scrim = if c.is_dark {
+        Color::srgba_u8(0, 0, 0, 155)
+    } else {
+        Color::srgba_u8(24, 20, 16, 105)
+    };
+
     Some(
         el()
             .key("settings-modal-backdrop")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .pt(40.0)
-            .pb(16.0)
-            .px(12.0)
+            .w_full()
+            .h_full()
+            .padding(pad)
             .center()
-            .fill(Color::srgba_u8(0, 0, 0, 115))
+            .fill(scrim)
             .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
                 s.settings_ui.open = false;
                 s.focus_active_editor(tx);
@@ -343,7 +372,7 @@ fn toggle_row(
         .key(format!("{key}-knob"))
         .size(16.0, 16.0)
         .radius(8.0)
-        .fill(Color::WHITE)
+        .fill(if on { c.accent_ink } else { Color::WHITE })
         .absolute(if on { 18.0 } else { 2.0 }, 2.0)
         .motion(motion::SNAPPY);
 
@@ -354,7 +383,7 @@ fn toggle_row(
         .checked(on)
         .size(36.0, 20.0)
         .radius(10.0)
-        .fill(if on { MAC_BLUE } else { c.ctrl_bg })
+        .fill(if on { c.accent } else { c.ctrl_bg })
         .cursor(Cursor::Pointer)
         .motion(motion::SNAPPY)
         .on_press(on_toggle)
@@ -390,13 +419,13 @@ fn choice_row<T: Copy + PartialEq + 'static>(
                 .px(8.0)
                 .py(4.0)
                 .radius(6.0)
-                .fill(if active { MAC_BLUE } else { c.ctrl_bg })
+                .fill(if active { c.accent } else { c.ctrl_bg })
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| on_pick(s, val, tx))
                 .child(
                     text(opt_label)
                         .font(ui_text_style(11.0, active))
-                        .color(if active { Color::WHITE } else { c.fg }),
+                        .color(if active { c.accent_ink } else { c.fg }),
                 ),
         );
     }
@@ -427,9 +456,9 @@ fn action_btn(
         .px(10.0)
         .py(5.0)
         .radius(6.0)
-        .fill(if primary { MAC_BLUE } else { c.ctrl_bg })
+        .fill(if primary { c.accent } else { c.ctrl_bg })
         .hover(if primary {
-            MAC_BLUE.brightness(1.08)
+            c.accent.brightness(1.08)
         } else {
             c.ctrl_bg.mix(c.fg, 0.1)
         })
@@ -438,7 +467,7 @@ fn action_btn(
         .child(
             text(label)
                 .font(ui_text_style(11.5, primary))
-                .color(if primary { Color::WHITE } else { c.fg }),
+                .color(if primary { c.accent_ink } else { c.fg }),
         )
 }
 
@@ -555,11 +584,11 @@ fn view_updates_card(settings: &Settings, update_state: &UpdateState, c: Setting
                     .px(10.0)
                     .py(5.0)
                     .radius(6.0)
-                    .fill(MAC_BLUE.alpha(0.16))
+                    .fill(c.accent.alpha(0.16))
                     .child(
                         text("Restart required")
                             .font(ui_text_style(11.5, true))
-                            .color(MAC_BLUE),
+                            .color(c.accent),
                     ),
             );
         }
@@ -959,7 +988,7 @@ fn view_font_card(
                 .px(8.0)
                 .py(4.0)
                 .radius(6.0)
-                .fill(if active { MAC_BLUE } else { c.ctrl_bg })
+                .fill(if active { c.accent } else { c.ctrl_bg })
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut RustNotesApp| {
                     s.settings_ui.font_filter = kind;
@@ -968,7 +997,7 @@ fn view_font_card(
                 .child(
                     text(label)
                         .font(ui_text_style(11.0, active))
-                        .color(if active { Color::WHITE } else { c.fg }),
+                        .color(if active { c.accent_ink } else { c.fg }),
                 ),
         );
     }
@@ -1025,12 +1054,12 @@ fn view_font_card(
                 .items_center()
                 .justify_between()
                 .fill(if active {
-                    MAC_BLUE.alpha(0.16)
+                    c.accent.alpha(0.16)
                 } else {
                     Color::TRANSPARENT
                 })
                 .hover(if active {
-                    MAC_BLUE.alpha(0.22)
+                    c.accent.alpha(0.22)
                 } else {
                     c.ctrl_bg.alpha(0.6)
                 })
@@ -1047,13 +1076,13 @@ fn view_font_card(
                         .child(
                             text(if active { "✓" } else { " " })
                                 .font(ui_text_style(11.5, true))
-                                .color(MAC_BLUE)
+                                .color(c.accent)
                                 .w(12.0),
                         )
                         .child(
                             text(opt.display_name.clone())
                                 .font(ui_text_style(12.0, active))
-                                .color(if active { MAC_BLUE } else { c.fg })
+                                .color(if active { c.accent } else { c.fg })
                                 .truncate(),
                         ),
                 )
@@ -1158,7 +1187,7 @@ fn view_tab_appearance(
                 .py(5.0)
                 .radius(7.0)
                 .fill(bg_sw)
-                .border(if active { 2.0 } else { 1.0 }, if active { MAC_BLUE } else { c.card_border })
+                .border(if active { 2.0 } else { 1.0 }, if active { c.accent } else { c.card_border })
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut RustNotesApp| {
                     s.settings.light_theme = name.clone();
@@ -1183,7 +1212,7 @@ fn view_tab_appearance(
                 .py(5.0)
                 .radius(7.0)
                 .fill(bg_sw)
-                .border(if active { 2.0 } else { 1.0 }, if active { MAC_BLUE } else { c.card_border })
+                .border(if active { 2.0 } else { 1.0 }, if active { c.accent } else { c.card_border })
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut RustNotesApp| {
                     s.settings.dark_theme = name.clone();

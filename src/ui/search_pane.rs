@@ -265,6 +265,23 @@ fn format_preview_line(line: &str) -> String {
     }
 }
 
+fn truncate_at_word_boundary(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_owned();
+    }
+    let byte_limit = s
+        .char_indices()
+        .nth(max_chars)
+        .map_or(s.len(), |(idx, _)| idx);
+    let slice = &s[..byte_limit];
+    let cut = slice
+        .rfind(char::is_whitespace)
+        .filter(|&ws| ws >= byte_limit / 2)
+        .unwrap_or(byte_limit);
+    let trimmed = slice[..cut].trim_end_matches(|c: char| c.is_whitespace() || c == '·' || c == ',');
+    format!("{trimmed}…")
+}
+
 fn note_title_and_preview(note: &Note) -> (String, String) {
     let mut lines = note.content.lines().map(str::trim).filter(|l| !l.is_empty());
     let first = lines.next().unwrap_or("");
@@ -274,16 +291,25 @@ fn note_title_and_preview(note: &Note) -> (String, String) {
             NoteSpace::Slotted(slot) => slot.default_title().to_owned(),
         }
     } else {
-        format_preview_line(first).chars().take(54).collect()
+        truncate_at_word_boundary(&format_preview_line(first), 100)
     };
-    let preview: String = lines
-        .take(2)
-        .map(format_preview_line)
+    let joined = lines
+        .take(3)
+        .enumerate()
+        .map(|(i, line)| {
+            let formatted = format_preview_line(line);
+            if i > 0 {
+                formatted
+                    .strip_prefix("• ")
+                    .map(str::to_owned)
+                    .unwrap_or(formatted)
+            } else {
+                formatted
+            }
+        })
         .collect::<Vec<_>>()
-        .join(" · ")
-        .chars()
-        .take(48)
-        .collect();
+        .join(" · ");
+    let preview = truncate_at_word_boundary(&joined, 140);
     (title, preview)
 }
 
@@ -293,10 +319,17 @@ pub fn view_search_pane(
     settings: &Settings,
     theme: &ThemePalette,
     state: &SearchPaneState,
+    win_w: f32,
+    win_h: f32,
 ) -> Option<El> {
     if !state.open {
         return None;
     }
+
+    let compact = win_w < 520.0 || win_h < 360.0;
+    let pad = if compact { 10.0 } else { 16.0 };
+    let panel_w = (win_w - pad * 2.0).clamp(280.0, 560.0);
+    let panel_h = (win_h - pad * 2.0).clamp(220.0, 480.0);
 
     let filtered = state.filtered_notes(ephemeral, slotted);
     let selected_idx = if filtered.is_empty() {
@@ -315,9 +348,9 @@ pub fn view_search_pane(
     let now = Utc::now();
 
     let scrim = if theme.is_dark_theme {
-        Color::srgba_u8(0, 0, 0, 130)
+        Color::srgba_u8(0, 0, 0, 155)
     } else {
-        Color::srgba_u8(24, 20, 16, 75)
+        Color::srgba_u8(24, 20, 16, 105)
     };
 
     let pill_btn = |key: &str, label: &str, active: bool| {
@@ -325,7 +358,8 @@ pub fn view_search_pane(
             .key(key)
             .role("button")
             .label(label)
-            .px(9.0)
+            .shrink_by(0.0)
+            .px(if compact { 7.0 } else { 9.0 })
             .h(26.0)
             .center()
             .radius(6.0)
@@ -335,7 +369,7 @@ pub fn view_search_pane(
             .cursor(Cursor::Pointer)
             .child(
                 text(label)
-                    .font(ui_text_style(11.5, active))
+                    .font(ui_text_style(if compact { 11.0 } else { 11.5 }, active))
                     .color(if active { accent } else { fg }),
             )
     };
@@ -348,9 +382,9 @@ pub fn view_search_pane(
         .color(fg)
         .caret(accent, accent.alpha(0.28))
         .grow(1.0)
-        .min_w(120.0)
+        .min_w(if compact { 80.0 } else { 120.0 })
         .h(28.0)
-        .px(10.0)
+        .px(if compact { 8.0 } else { 10.0 })
         .py(4.0)
         .radius(6.0)
         .fill(fade)
@@ -670,6 +704,11 @@ pub fn view_search_pane(
 
     modal_children.push(scroll);
 
+    let hint_text = if win_w < 520.0 {
+        "↵ Open · ⌘D Del · Esc"
+    } else {
+        "↑/↓ move · ↵ open · ⇧↵ promote · ⌘D delete · ⌘T swap · Esc"
+    };
     let footer = row()
         .key("search-footer")
         .w_full()
@@ -677,7 +716,7 @@ pub fn view_search_pane(
         .items_center()
         .pt(4.0)
         .child(
-            text("↑/↓ move · Enter open · Shift+Enter promote · Cmd+D delete · Cmd+T swap · Esc")
+            text(hint_text)
                 .font(ui_text_style(10.5, false))
                 .color(light)
                 .truncate(),
@@ -686,16 +725,17 @@ pub fn view_search_pane(
 
     let mut panel = col()
         .key("search-pane-modal")
-        .w(540.0)
-        .h(460.0)
+        .w(panel_w)
+        .h(panel_h)
         .max_w_frac(1.0)
         .max_h_frac(1.0)
-        .padding(14.0)
-        .gap(10.0)
+        .padding(if compact { 10.0 } else { 14.0 })
+        .gap(if compact { 8.0 } else { 10.0 })
         .radius(12.0)
         .fill(bg)
         .border(1.0, border)
-        .shadow(10.0, 26.0, Color::srgba_u8(0, 0, 0, 100))
+        .shadow(10.0, 26.0, Color::srgba_u8(0, 0, 0, 115))
+        .clip_rounded(12.0)
         .on_press(|_: &mut RustNotesApp| {});
 
     for child in modal_children {
@@ -706,9 +746,9 @@ pub fn view_search_pane(
         el()
             .key("search-pane-backdrop")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .pt(40.0)
-            .pb(16.0)
-            .px(16.0)
+            .w_full()
+            .h_full()
+            .padding(pad)
             .center()
             .fill(scrim)
             .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
@@ -900,5 +940,28 @@ mod tests {
         let hits = pane.filtered_notes(&ephemeral, &slotted);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id.as_str(), "slot-0");
+    }
+
+    #[test]
+    fn note_title_and_preview_truncates_at_word_boundary_with_ellipsis() {
+        let bullet_note = make_note(
+            "b1",
+            "Lesly\n- I would consider her one of the strongest engineers on the team\n- A little power play during design review",
+            NoteSpace::Ephemeral,
+        );
+        let (title, preview) = note_title_and_preview(&bullet_note);
+        assert_eq!(title, "Lesly");
+        assert!(preview.contains("strongest engineers on the team"));
+        assert!(!preview.contains("· •"));
+
+        let very_long = make_note(
+            "b2",
+            "Title\nwordone wordtwo wordthree wordfour wordfive wordsix wordseven wordeight wordnine wordten wordeleven wordtwelve wordthirteen wordfourteen wordfifteen wordsixteen wordseventeen",
+            NoteSpace::Ephemeral,
+        );
+        let (_, long_preview) = note_title_and_preview(&very_long);
+        assert!(long_preview.ends_with('…'));
+        assert!(long_preview.chars().count() <= 141);
+        assert!(!long_preview.ends_with(" …"));
     }
 }

@@ -117,6 +117,24 @@ pub fn hex_to_color_alpha(hex: &str, alpha: u8) -> Color {
     Color::srgba_u8(r, g, b, alpha)
 }
 
+/// WCAG relative luminance of a Rune linear-sRGB [`Color`].
+pub fn relative_luminance(c: Color) -> f32 {
+    0.2126 * c.r.clamp(0.0, 1.0)
+        + 0.7152 * c.g.clamp(0.0, 1.0)
+        + 0.0722 * c.b.clamp(0.0, 1.0)
+}
+
+/// Pick high-contrast foreground ink (`#0c1821` or `#ffffff`) for any background fill.
+/// Uses the WCAG crossover luminance (`0.20`) so bright fills receive deep dark ink
+/// (yielding >= 7:1 contrast on fills with luminance > 0.35) and dark fills receive crisp white.
+pub fn contrast_ink(bg: Color) -> Color {
+    if relative_luminance(bg) > 0.20 {
+        Color::srgb_u8(12, 24, 33)
+    } else {
+        Color::WHITE
+    }
+}
+
 pub fn builtin_themes() -> Vec<ThemePalette> {
     vec![
         ThemePalette {
@@ -709,5 +727,29 @@ mod tests {
         assert_eq!(reg.resolve_for_space(&settings, true, false).name, "My Midnight");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn contrast_ink_achieves_wcag_aa_on_accent_and_neutral_fills() {
+        let ratio = |a: Color, b: Color| -> f32 {
+            let la = relative_luminance(a);
+            let lb = relative_luminance(b);
+            let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+            (hi + 0.05) / (lo + 0.05)
+        };
+
+        let sky = Color::srgb_u8(56, 190, 255);
+        let sky_ink = contrast_ink(sky);
+        assert_eq!(sky_ink, Color::srgb_u8(12, 24, 33));
+        assert!(ratio(sky, sky_ink) >= 7.0);
+
+        let deep_blue = Color::srgb_u8(0, 98, 204);
+        let blue_ink = contrast_ink(deep_blue);
+        assert_eq!(blue_ink, Color::WHITE);
+        assert!(ratio(deep_blue, blue_ink) >= 5.5);
+
+        let amber = Color::srgb_u8(245, 176, 42);
+        let amber_ink = contrast_ink(amber);
+        assert!(ratio(amber, amber_ink) >= 7.0);
     }
 }
