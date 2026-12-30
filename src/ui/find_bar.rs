@@ -172,6 +172,7 @@ pub fn view_find_bar(state: &FindBarState, theme: &ThemePalette, win_w: f32) -> 
             .role("button")
             .label(a11y_label)
             .shrink_by(0.0)
+            .min_w(24.0)
             .px(btn_px)
             .h(24.0)
             .center()

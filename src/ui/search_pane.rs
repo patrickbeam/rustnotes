@@ -7,7 +7,7 @@ use crate::domain::{Note, NoteId, NoteSpace, Settings};
 use crate::engine::keyword::parse_header;
 use crate::ui::app::RustNotesApp;
 use crate::ui::fonts::ui_text_style;
-use crate::ui::theme::{hex_to_color, ThemePalette};
+use crate::ui::theme::{contrast_ink, hex_to_color, ThemePalette};
 
 pub const SEARCH_INPUT_KEY: &str = "search-pane-query";
 
@@ -345,6 +345,7 @@ pub fn view_search_pane(
     let subtle = hex_to_color(&theme.type_subtle);
     let meta_fg = hex_to_color(&theme.type_subtle_plus);
     let accent = hex_to_color(&theme.accent2_main);
+    let accent_ink = contrast_ink(accent);
     let now = Utc::now();
 
     let scrim = if theme.is_dark_theme {
@@ -363,14 +364,18 @@ pub fn view_search_pane(
             .h(26.0)
             .center()
             .radius(6.0)
-            .fill(if active { accent.alpha(0.22) } else { fade })
+            .fill(if active { accent } else { fade })
             .border(1.0, if active { accent } else { border })
-            .hover(accent.alpha(0.14))
+            .hover(if active {
+                accent.brightness(1.06)
+            } else {
+                accent.alpha(0.14)
+            })
             .cursor(Cursor::Pointer)
             .child(
                 text(label)
                     .font(ui_text_style(if compact { 11.0 } else { 11.5 }, active))
-                    .color(if active { accent } else { fg }),
+                    .color(if active { accent_ink } else { fg }),
             )
     };
 
@@ -406,14 +411,14 @@ pub fn view_search_pane(
             .center()
             .radius(4.0)
             .fill(if is_active {
-                accent.alpha(0.24)
+                accent
             } else {
                 Color::TRANSPARENT
             })
             .child(
                 text(label)
                     .font(ui_text_style(if compact { 10.5 } else { 11.0 }, is_active))
-                    .color(if is_active { accent } else { meta_fg }),
+                    .color(if is_active { accent_ink } else { meta_fg }),
             )
     };
     let view_toggle_btn = row()
@@ -644,7 +649,7 @@ pub fn view_search_pane(
                 item_el = item_el.w_full();
             }
 
-            let top_gap = if settings.search_card_view { 4.0 } else { 6.0 };
+            let top_gap = if settings.search_card_view { 4.0 } else { 8.0 };
             let mut top_line = row()
                 .w_full()
                 .gap(top_gap)
@@ -684,15 +689,16 @@ pub fn view_search_pane(
                         .key(format!("search-del-{}", note.id.as_str()))
                         .role("button")
                         .label("Delete note")
-                        .px(if settings.search_card_view { 4.0 } else { 5.0 })
-                        .py(1.0)
-                        .radius(4.0)
+                        .size(24.0, 24.0)
+                        .shrink_by(0.0)
+                        .center()
+                        .radius(5.0)
                         .hover(Color::srgba_u8(210, 70, 70, 50))
                         .cursor(Cursor::Pointer)
                         .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
                             delete_ephemeral_in_search(s, &id_del, tx.t());
                         })
-                        .child(text("×").font(ui_text_style(12.0, true)).color(meta_fg)),
+                        .child(text("×").font(ui_text_style(13.0, true)).color(meta_fg)),
                 );
             }
 

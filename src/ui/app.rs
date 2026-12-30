@@ -53,7 +53,7 @@ use crate::ui::search_pane::{
 };
 use crate::ui::settings_ui::{view_settings_modal, SettingsTab, SettingsUiState};
 use crate::ui::slot_bar::{view_slot_bar, SlotBarState};
-use crate::ui::theme::{hex_to_color, hex_to_color_alpha, ThemePalette, ThemeRegistry};
+use crate::ui::theme::{contrast_ink, hex_to_color, hex_to_color_alpha, ThemePalette, ThemeRegistry};
 use crate::ui::timer_view::{
     fire_timer_alert, view_fullscreen_timer, view_timer_pill, TimerUiState,
 };
@@ -3722,6 +3722,7 @@ fn view_top_chrome(
         "Notes"
     };
 
+    let accent_ink = contrast_ink(accent);
     let top_btn = |key: &str, label: &str, active: bool| {
         el()
             .key(key)
@@ -3731,14 +3732,18 @@ fn view_top_chrome(
             .px(8.0)
             .center()
             .radius(12.0)
-            .fill(if active { accent.alpha(0.22) } else { pill_bg })
+            .fill(if active { accent } else { pill_bg })
             .border(1.0, if active { accent } else { border })
-            .hover(accent.alpha(0.16))
+            .hover(if active {
+                accent.brightness(1.06)
+            } else {
+                accent.alpha(0.16)
+            })
             .cursor(Cursor::Pointer)
             .child(
                 text(label)
                     .font(ui_text_style(11.0, active))
-                    .color(if active { accent } else { fg }),
+                    .color(if active { accent_ink } else { fg }),
             )
     };
 
@@ -8048,5 +8053,63 @@ mod tests {
         assert!(rt2.find("void-modal-panel").is_some());
         assert!(rt2.find("void-close-btn").is_some());
         let _ = std::fs::remove_dir_all(&rt2.state.data_dir);
+    }
+
+    #[test]
+    fn a11y_hit_targets_at_420x280_meet_24pt_minimum() {
+        let mut app = test_app();
+        app.store.create_ephemeral("Alpha search test").unwrap();
+        app.reload_notes();
+        app.find_bar.open_bar(Some("alpha".into()));
+        let spec = AppSpec {
+            fonts: crate::ui::fonts::APP_FONTS,
+            families: crate::ui::fonts::APP_FAMILIES,
+            poll: Some(poll),
+            ..AppSpec::without_init("RustNotes", (420.0, 280.0), view)
+        };
+        let mut rt = App::new(spec)
+            .with_state(app)
+            .on_key_capture(on_key_capture)
+            .on_modifiers(on_modifiers)
+            .headless_runtime((420.0, 280.0), Env { system_dark: true, scale: 2.0 });
+        rt.frame(0.05);
+
+        let elems = rt.elements();
+        for key in ["find-toggle-replace", "find-prev", "find-next", "find-case"] {
+            let el = elems
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{key} must be mounted"));
+            assert!(
+                el.rect[2] >= 23.9 && el.rect[3] >= 23.9,
+                "{key} hit target {}x{} < 24x24 pt",
+                el.rect[2],
+                el.rect[3]
+            );
+            assert!(
+                el.rect[0] + el.rect[2] <= 420.5,
+                "{key} right edge {} overflows 420pt window",
+                el.rect[0] + el.rect[2]
+            );
+        }
+
+        // Open Search pane and verify row delete `×` hit target is >= 24x24 pt
+        rt.update(|s, _| {
+            s.find_bar.close();
+            s.search_pane.open_pane(false);
+        });
+        rt.frame(0.1);
+        let search_elems = rt.elements();
+        let del_btn = search_elems
+            .iter()
+            .find(|e| e.key.as_deref().is_some_and(|k| k.starts_with("search-del-")))
+            .expect("search row delete button mounted");
+        assert!(
+            del_btn.rect[2] >= 23.9 && del_btn.rect[3] >= 23.9,
+            "search delete button {}x{} < 24x24 pt",
+            del_btn.rect[2],
+            del_btn.rect[3]
+        );
+        let _ = std::fs::remove_dir_all(&rt.state.data_dir);
     }
 }

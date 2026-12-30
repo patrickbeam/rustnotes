@@ -3155,7 +3155,7 @@ fn build_inline_image_widget(
     let danger = if theme.is_dark_theme {
         Color::srgb_u8(255, 158, 153)
     } else {
-        Color::srgb_u8(185, 28, 28)
+        Color::srgb_u8(153, 20, 20)
     };
 
     let max_img_w = content_w.min(540.0);
@@ -3476,8 +3476,8 @@ fn build_inline_image_widget(
             .role("button")
             .label(a11y.to_owned())
             .shrink_by(0.0)
-            .h(if compact_btn { 20.0 } else { 22.0 })
-            .min_w(min_w)
+            .h(24.0)
+            .min_w(min_w.max(24.0))
             .px(px_pad)
             .center()
             .radius(5.0)
