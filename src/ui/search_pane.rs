@@ -44,16 +44,190 @@ impl SearchPaneState {
 
     pub fn filtered_notes<'a>(&self, ephemeral: &'a [Note], slotted: &'a [Note]) -> Vec<&'a Note> {
         let source: &[Note] = if self.show_slotted { slotted } else { ephemeral };
-        let needle = self.query_edit.text.trim().to_lowercase();
-        if needle.is_empty() {
-            source.iter().collect()
-        } else {
-            source
+        let trimmed = self.query_edit.text.trim();
+        if trimmed.is_empty() {
+            return source.iter().collect();
+        }
+
+        let mut matchers: Vec<QueryTokenMatcher> = trimmed
+            .split_whitespace()
+            .map(QueryTokenMatcher::new)
+            .collect();
+        // Check longest tokens first so non-matching notes are rejected fastest.
+        matchers.sort_unstable_by_key(|a| std::cmp::Reverse(a.needle_len()));
+
+        let mut title_all = Vec::new();
+        let mut title_any = Vec::new();
+        let mut body_only = Vec::new();
+
+        for note in source {
+            if !matchers.iter().all(|m| m.matches(&note.content)) {
+                continue;
+            }
+            let title = first_non_empty_line(&note.content);
+            let title_hits = matchers.iter().filter(|m| m.matches(title)).count();
+            if title_hits == matchers.len() {
+                title_all.push(note);
+            } else if title_hits > 0 {
+                title_any.push(note);
+            } else {
+                body_only.push(note);
+            }
+        }
+
+        title_all.extend(title_any);
+        title_all.extend(body_only);
+        title_all
+    }
+}
+
+enum QueryTokenMatcher {
+    AsciiSwar {
+        needle_lower: Vec<u8>,
+        idx0: usize,
+        idx1: usize,
+        b0: u8,
+        b1: u8,
+        or_mask0: u64,
+        or_mask1: u64,
+        splat0: u64,
+        splat1: u64,
+    },
+    Unicode(String),
+}
+
+fn byte_rarity_rank(b: u8) -> u8 {
+    match b {
+        b'a'..=b'z' => match b {
+            b'q' | b'z' | b'x' | b'j' => 10,
+            b'k' | b'v' | b'b' | b'p' => 20,
+            b'y' | b'g' | b'f' | b'w' => 30,
+            b'm' | b'u' | b'c' | b'l' => 40,
+            b'd' | b'r' | b'h' | b's' => 50,
+            _ => 60,
+        },
+        b' ' => 70,
+        _ => 5,
+    }
+}
+
+impl QueryTokenMatcher {
+    fn new(token: &str) -> Self {
+        if token.is_ascii() {
+            let needle_lower: Vec<u8> = token.bytes().map(|b| b.to_ascii_lowercase()).collect();
+            let mut ranked: Vec<(usize, u8)> = needle_lower.iter().copied().enumerate().collect();
+            ranked.sort_by_key(|&(_, b)| byte_rarity_rank(b));
+            let (idx0, b0) = ranked.first().copied().unwrap_or((0, 0));
+            let (idx1, b1) = ranked
                 .iter()
-                .filter(|n| n.content.to_lowercase().contains(&needle))
-                .collect()
+                .copied()
+                .find(|&(idx, _)| idx != idx0)
+                .unwrap_or((idx0, b0));
+            let or_mask0 = if b0.is_ascii_lowercase() {
+                0x2020_2020_2020_2020
+            } else {
+                0
+            };
+            let or_mask1 = if b1.is_ascii_lowercase() {
+                0x2020_2020_2020_2020
+            } else {
+                0
+            };
+            let splat0 = u64::from(b0) * 0x0101_0101_0101_0101;
+            let splat1 = u64::from(b1) * 0x0101_0101_0101_0101;
+            Self::AsciiSwar {
+                needle_lower,
+                idx0,
+                idx1,
+                b0,
+                b1,
+                or_mask0,
+                or_mask1,
+                splat0,
+                splat1,
+            }
+        } else {
+            Self::Unicode(token.to_lowercase())
         }
     }
+
+    fn needle_len(&self) -> usize {
+        match self {
+            Self::AsciiSwar { needle_lower, .. } => needle_lower.len(),
+            Self::Unicode(s) => s.len(),
+        }
+    }
+
+    #[inline]
+    fn matches(&self, haystack: &str) -> bool {
+        match self {
+            Self::AsciiSwar {
+                needle_lower,
+                idx0,
+                idx1,
+                b0,
+                b1,
+                or_mask0,
+                or_mask1,
+                splat0,
+                splat1,
+            } => {
+                let hb = haystack.as_bytes();
+                let m = needle_lower.len();
+                if m == 0 {
+                    return true;
+                }
+                if m > hb.len() {
+                    return false;
+                }
+                let search_len = hb.len() - m + 1;
+                let s0 = &hb[*idx0..*idx0 + search_len];
+                let s1 = &hb[*idx1..*idx1 + search_len];
+                let mut offset = 0usize;
+
+                while offset + 8 <= search_len {
+                    let c0 = u64::from_le_bytes(s0[offset..offset + 8].try_into().unwrap());
+                    let c1 = u64::from_le_bytes(s1[offset..offset + 8].try_into().unwrap());
+                    let x0 = (c0 | *or_mask0) ^ *splat0;
+                    let x1 = (c1 | *or_mask1) ^ *splat1;
+                    let m0 = x0.wrapping_sub(0x0101_0101_0101_0101) & !x0 & 0x8080_8080_8080_8080;
+                    let m1 = x1.wrapping_sub(0x0101_0101_0101_0101) & !x1 & 0x8080_8080_8080_8080;
+                    let mut mask = m0 & m1;
+                    while mask != 0 {
+                        let byte_pos = (mask.trailing_zeros() / 8) as usize;
+                        let start = offset + byte_pos;
+                        if hb[start..start + m].eq_ignore_ascii_case(needle_lower) {
+                            return true;
+                        }
+                        mask &= mask - 1;
+                    }
+                    offset += 8;
+                }
+
+                let m0_byte = (*or_mask0 & 0xFF) as u8;
+                let m1_byte = (*or_mask1 & 0xFF) as u8;
+                while offset < search_len {
+                    if (s0[offset] | m0_byte) == *b0
+                        && (s1[offset] | m1_byte) == *b1
+                        && hb[offset..offset + m].eq_ignore_ascii_case(needle_lower)
+                    {
+                        return true;
+                    }
+                    offset += 1;
+                }
+                false
+            }
+            Self::Unicode(needle_lower) => haystack.to_lowercase().contains(needle_lower),
+        }
+    }
+}
+
+fn first_non_empty_line(content: &str) -> &str {
+    content
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
 }
 
 fn format_relative_time(ts: DateTime<Utc>, now: DateTime<Utc>) -> String {
@@ -641,5 +815,90 @@ pub fn handle_search_pane_key(
             true
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::SlotIndex;
+
+    fn make_note(id: &str, content: &str, space: NoteSpace) -> Note {
+        let now = Utc::now();
+        Note {
+            id: NoteId(id.to_owned()),
+            space,
+            content: content.to_owned(),
+            stack_order: 1,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn filtered_notes_ranks_title_above_body_and_supports_multi_word() {
+        let ephemeral = vec![
+            make_note(
+                "body-only",
+                "Weekly Sync\nDiscussed quantum compiler latency in detail",
+                NoteSpace::Ephemeral,
+            ),
+            make_note(
+                "title-one",
+                "Quantum Roadmap\nTracking compiler latency improvements",
+                NoteSpace::Ephemeral,
+            ),
+            make_note(
+                "title-both",
+                "\n\nQuantum Compiler Architecture\nZero-copy arenas and latency",
+                NoteSpace::Ephemeral,
+            ),
+            make_note(
+                "unicode",
+                "Café Menu\nEspresso and croissants",
+                NoteSpace::Ephemeral,
+            ),
+        ];
+        let slotted = vec![make_note(
+            "slot-0",
+            "Zeus\nAlpha-420 launchpad",
+            NoteSpace::Slotted(SlotIndex::ALL[0]),
+        )];
+
+        let mut pane = SearchPaneState::default();
+
+        // Empty query returns all notes in original order
+        let all = pane.filtered_notes(&ephemeral, &slotted);
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[0].id.as_str(), "body-only");
+
+        // Multi-word query ranks: all-in-title > any-in-title > body-only
+        pane.query_edit.replace_text("QUANTUM compil");
+        let hits = pane.filtered_notes(&ephemeral, &slotted);
+        let ids: Vec<&str> = hits.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, vec!["title-both", "title-one", "body-only"]);
+
+        // Multi-word non-contiguous query
+        pane.query_edit.replace_text("quantum latency");
+        let hits = pane.filtered_notes(&ephemeral, &slotted);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].id.as_str(), "title-one");
+
+        // Single-char ASCII query
+        pane.query_edit.replace_text("q");
+        assert_eq!(pane.filtered_notes(&ephemeral, &slotted).len(), 3);
+
+        // Non-ASCII case-insensitive query
+        pane.query_edit.replace_text("CAFÉ");
+        let hits = pane.filtered_notes(&ephemeral, &slotted);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id.as_str(), "unicode");
+
+        // Slotted space search
+        pane.show_slotted = true;
+        pane.query_edit.replace_text("alpha-420");
+        let hits = pane.filtered_notes(&ephemeral, &slotted);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id.as_str(), "slot-0");
     }
 }

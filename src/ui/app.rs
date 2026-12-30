@@ -1450,15 +1450,28 @@ impl RustNotesApp {
         if self.pending_image_imports > 0 {
             return 0;
         }
+        let images_dir = self.data_dir.join(IMAGES_DIR_NAME);
+        let has_any_image_files = std::fs::read_dir(&images_dir)
+            .ok()
+            .is_some_and(|mut rd| rd.any(|e| e.ok().is_some()));
+        if !has_any_image_files {
+            return 0;
+        }
         let mut keep = HashSet::new();
         for note in &self.ephemeral {
-            keep.extend(extract_managed_image_filenames(&note.content));
+            if note.content.contains("![") {
+                keep.extend(extract_managed_image_filenames(&note.content));
+            }
         }
         for note in &self.slotted {
-            keep.extend(extract_managed_image_filenames(&note.content));
+            if note.content.contains("![") {
+                keep.extend(extract_managed_image_filenames(&note.content));
+            }
         }
         for note in &self.void_notes_cache {
-            keep.extend(extract_managed_image_filenames(&note.content));
+            if note.content.contains("![") {
+                keep.extend(extract_managed_image_filenames(&note.content));
+            }
         }
         keep.extend(extract_managed_image_filenames(&self.primary_pane.edit.text));
         keep.extend(extract_managed_image_filenames(
