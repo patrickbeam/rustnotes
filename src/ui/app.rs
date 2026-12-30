@@ -311,6 +311,14 @@ fn collect_removed_managed_images(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LightboxZoom {
+    Fit,
+    Scale(f32),
+}
+
+const LIGHTBOX_ZOOM_STEPS: &[f32] = &[0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
+
 #[derive(Clone, Debug)]
 pub struct LightboxImage {
     pub path: PathBuf,
@@ -413,6 +421,7 @@ pub struct RustNotesApp {
     pub images: AppImageCache,
     image_waker: Option<Waker>,
     pub lightbox_image: Option<LightboxImage>,
+    pub lightbox_zoom: LightboxZoom,
     bg_tx: Sender<BackgroundWorkResult>,
     bg_rx: Receiver<BackgroundWorkResult>,
     pending_bg_jobs: usize,
@@ -558,6 +567,7 @@ impl RustNotesApp {
             images: AppImageCache::new(Arc::new(|| {})),
             image_waker: None,
             lightbox_image: None,
+            lightbox_zoom: LightboxZoom::Fit,
             bg_tx,
             bg_rx,
             pending_bg_jobs: 0,
@@ -2301,12 +2311,140 @@ impl RustNotesApp {
 
     pub fn open_image_lightbox(&mut self, lb: LightboxImage) {
         self.export_menu_open = false;
+        self.lightbox_zoom = LightboxZoom::Fit;
         self.lightbox_image = Some(lb);
     }
 
     pub fn close_image_lightbox(&mut self, tx: &mut Tx) {
         self.lightbox_image = None;
+        self.lightbox_zoom = LightboxZoom::Fit;
         self.focus_active_editor(tx);
+    }
+
+    pub fn active_note_image_count(&self) -> usize {
+        let is_sec = self.settings.split_screen && self.active_pane_is_secondary;
+        let pane = if is_sec {
+            &self.secondary_pane
+        } else {
+            &self.primary_pane
+        };
+        let note_id = self.pane_note_id(is_sec);
+        let content = self.pane_note_content(is_sec);
+        if let Some(cached) = &pane.cached_parse {
+            if cached.note_id == note_id && cached.text_len == content.len() {
+                return cached.doc.images.len();
+            }
+        }
+        if !content.contains("![") {
+            return 0;
+        }
+        crate::engine::markdown::parse_document(content, false, false)
+            .images
+            .len()
+    }
+
+    fn pane_lightbox_entries(&self, is_secondary: bool) -> Vec<LightboxImage> {
+        let content = self.pane_note_content(is_secondary);
+        if !content.contains("![") {
+            return Vec::new();
+        }
+        let pane = if is_secondary {
+            &self.secondary_pane
+        } else {
+            &self.primary_pane
+        };
+        let note_id = self.pane_note_id(is_secondary);
+        let fallback_doc;
+        let images = if let Some(cached) = pane
+            .cached_parse
+            .as_ref()
+            .filter(|c| c.note_id == note_id && c.text_len == content.len())
+        {
+            &cached.doc.images
+        } else {
+            fallback_doc = crate::engine::markdown::parse_document(content, false, false);
+            &fallback_doc.images
+        };
+
+        let mut out = Vec::with_capacity(images.len());
+        for img in images {
+            if let Some(path) = crate::storage::resolve_image_path(&self.data_dir, &img.url) {
+                let alt = if img.alt.trim().is_empty() {
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("image")
+                        .to_owned()
+                } else {
+                    img.alt.trim().to_owned()
+                };
+                out.push(LightboxImage {
+                    path,
+                    alt,
+                    is_secondary,
+                    markdown_range: img.full_range.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn lightbox_position(&self) -> Option<(usize, usize)> {
+        let lb = self.lightbox_image.as_ref()?;
+        let entries = self.pane_lightbox_entries(lb.is_secondary);
+        if entries.is_empty() {
+            return None;
+        }
+        let idx = entries
+            .iter()
+            .position(|e| e.markdown_range == lb.markdown_range)
+            .or_else(|| entries.iter().position(|e| e.path == lb.path))
+            .unwrap_or(0);
+        Some((idx, entries.len()))
+    }
+
+    pub fn step_lightbox_image(&mut self, delta: isize) {
+        let Some(lb) = self.lightbox_image.as_ref() else {
+            return;
+        };
+        let entries = self.pane_lightbox_entries(lb.is_secondary);
+        if entries.len() <= 1 {
+            return;
+        }
+        let current = entries
+            .iter()
+            .position(|e| e.markdown_range == lb.markdown_range)
+            .or_else(|| entries.iter().position(|e| e.path == lb.path))
+            .unwrap_or(0);
+        let len = entries.len() as isize;
+        let next = ((current as isize + delta).rem_euclid(len)) as usize;
+        self.lightbox_image = Some(entries[next].clone());
+        self.lightbox_zoom = LightboxZoom::Fit;
+    }
+
+    pub fn lightbox_zoom_in(&mut self, current_effective: f32) {
+        let next = LIGHTBOX_ZOOM_STEPS
+            .iter()
+            .copied()
+            .find(|&s| s > current_effective + 0.02)
+            .unwrap_or(*LIGHTBOX_ZOOM_STEPS.last().unwrap_or(&3.0));
+        self.lightbox_zoom = LightboxZoom::Scale(next);
+    }
+
+    pub fn lightbox_zoom_out(&mut self, current_effective: f32) {
+        let prev = LIGHTBOX_ZOOM_STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&s| s < current_effective - 0.02)
+            .unwrap_or(LIGHTBOX_ZOOM_STEPS[0]);
+        self.lightbox_zoom = LightboxZoom::Scale(prev);
+    }
+
+    pub fn lightbox_toggle_fit_or_actual(&mut self) {
+        self.lightbox_zoom = match self.lightbox_zoom {
+            LightboxZoom::Fit => LightboxZoom::Scale(1.0),
+            LightboxZoom::Scale(_) => LightboxZoom::Fit,
+        };
     }
 
     pub fn insert_image_bytes_in_pane(
@@ -2848,8 +2986,41 @@ pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool 
         return false;
     }
 
-    // While a lightbox or fullscreen timer is open, block global note shortcuts
-    if s.lightbox_image.is_some() || s.timer_ui.fullscreen {
+    // While a lightbox is open, support Left/Right navigation & zoom keys, and block global note shortcuts
+    if s.lightbox_image.is_some() {
+        match &ev.key {
+            Key::Left if ev.mods.is_empty() => {
+                s.step_lightbox_image(-1);
+                return true;
+            }
+            Key::Right if ev.mods.is_empty() => {
+                s.step_lightbox_image(1);
+                return true;
+            }
+            Key::Text(t) if ev.mods.is_empty() && (t == "+" || t == "=") => {
+                let cur = match s.lightbox_zoom {
+                    LightboxZoom::Fit => 1.0,
+                    LightboxZoom::Scale(z) => z,
+                };
+                s.lightbox_zoom_in(cur);
+                return true;
+            }
+            Key::Text(t) if ev.mods.is_empty() && t == "-" => {
+                let cur = match s.lightbox_zoom {
+                    LightboxZoom::Fit => 1.0,
+                    LightboxZoom::Scale(z) => z,
+                };
+                s.lightbox_zoom_out(cur);
+                return true;
+            }
+            Key::Text(t) if ev.mods.is_empty() && t == "0" => {
+                s.lightbox_zoom = LightboxZoom::Fit;
+                return true;
+            }
+            _ => return false,
+        }
+    }
+    if s.timer_ui.fullscreen {
         return false;
     }
     if s.settings_ui.open {
@@ -3102,21 +3273,52 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
         hex_to_color(&active_theme.type_hyper_light)
     };
     let active_find = s.find_bar.active_match();
-    let editor_bottom_pad = if s.find_bar.open {
+    let has_modal_open = s.confirm_delete_id.is_some()
+        || s.search_pane.open
+        || s.void_modal.open
+        || s.settings_ui.open
+        || s.lightbox_image.is_some();
+
+    let top_chrome_h = chrome_insets.height.max(36.0) + chrome_insets.top;
+    let slot_bar_el = if !has_modal_open
+        && (s.viewing_slotted || s.settings.split_screen)
+        && !s.find_bar.open
+    {
+        view_slot_bar(
+            s.active_slot,
+            &s.slotted,
+            &s.settings,
+            &active_theme,
+            &s.slot_bar,
+            s.last_clock_secs,
+        )
+    } else {
+        None
+    };
+    let slot_bar_h = if slot_bar_el.is_some() { 34.0 } else { 0.0 };
+    let bottom_chrome_h = if s.find_bar.open {
         if s.find_bar.show_replace {
-            130.0
+            70.0
         } else {
-            96.0
+            38.0
         }
     } else {
-        56.0
+        38.0
     };
+    let bottom_reserved_h = bottom_chrome_h + slot_bar_h;
+    let workspace_h = (win_h - top_chrome_h - bottom_reserved_h).max(120.0);
+    let editor_bottom_pad = 16.0;
 
     // Main editor canvas (single or split screen)
     let split_pane_w = if s.settings.split_screen && s.settings.split_horizontally {
         ((win_w - 1.5) * 0.5).max(180.0)
     } else {
         win_w.max(240.0)
+    };
+    let split_pane_h = if s.settings.split_screen && !s.settings.split_horizontally {
+        ((workspace_h - 1.5) * 0.5).max(100.0)
+    } else {
+        workspace_h
     };
     let workspace = if s.settings.split_screen {
         let eph_theme = s.themes.resolve_for_space(&s.settings, false, system_dark);
@@ -3137,6 +3339,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
             &s.data_dir,
             &s.images,
             split_pane_w,
+            split_pane_h,
             scale,
             editor_bottom_pad,
             if !s.active_pane_is_secondary {
@@ -3165,6 +3368,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
             &s.data_dir,
             &s.images,
             split_pane_w,
+            split_pane_h,
             scale,
             editor_bottom_pad,
             if s.active_pane_is_secondary {
@@ -3237,7 +3441,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
             row()
                 .key("split-horiz")
                 .w_full()
-                .grow(1.0)
+                .h_full()
                 .min_h(0.0)
                 .child(eph_wrapped)
                 .child(el().w(1.5).h_full().fill(split_divider))
@@ -3246,7 +3450,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
             col()
                 .key("split-vert")
                 .w_full()
-                .grow(1.0)
+                .h_full()
                 .min_h(0.0)
                 .child(eph_wrapped.w_full())
                 .child(el().w_full().h(1.5).fill(split_divider))
@@ -3266,7 +3470,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
         let mut pane_wrap = el()
             .key("single-pane-wrap")
             .w_full()
-            .grow(1.0)
+            .h_full()
             .min_h(0.0)
             .child(view_note_pane(
                 false,
@@ -3280,6 +3484,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
                 &s.data_dir,
                 &s.images,
                 win_w.max(240.0),
+                workspace_h,
                 scale,
                 editor_bottom_pad,
                 &s.find_bar.matches,
@@ -3299,11 +3504,10 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
         pane_wrap
     };
 
-    let mut main_stack = col()
+    let mut main_stack = el()
         .key("main-stack")
         .w_full()
         .h_full()
-        .min_h(0.0)
         .fill(root_bg)
         .on_window_focus(|s: &mut RustNotesApp, focused, _| {
             if focused {
@@ -3346,46 +3550,46 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
             }
             s.swipe_accum_x *= 0.8;
             false
-        }))
-        .child(workspace);
+        }));
 
-    // Bottom Find & Replace bar (docked below workspace)
-    if let Some(find_el) = view_find_bar(&s.find_bar, &active_theme, win_w) {
-        main_stack = main_stack.child(find_el);
+    // Non-overlapping vertical chrome layout using pinned rects (left, top, right, bottom)
+    // so Taffy never runs flex intrinsic probes on 1,500-line editors, and modals never shift
+    // background editor text vertically when opened.
+    main_stack = main_stack.child(
+        el()
+            .key("workspace-viewport")
+            .pin(Some(0.0), Some(top_chrome_h), Some(0.0), Some(bottom_reserved_h))
+            .clip_rounded(0.0)
+            .child(workspace),
+    );
+
+    if !has_modal_open {
+        main_stack = main_stack.child(
+            view_top_chrome(
+                s,
+                &active_theme,
+                hairline,
+                chrome_insets,
+                titlebar_leading,
+            )
+            .pin(Some(0.0), Some(0.0), Some(0.0), None),
+        );
     }
 
-    let has_modal_open = s.confirm_delete_id.is_some()
-        || s.search_pane.open
-        || s.void_modal.open
-        || s.settings_ui.open
-        || s.lightbox_image.is_some();
+    if let Some(sb) = slot_bar_el {
+        main_stack = main_stack.child(sb.pin(Some(0.0), None, Some(0.0), Some(bottom_chrome_h)));
+    }
 
-    // Floating top/bottom chrome and slot bar stay hidden while a full-window modal is open
-    // so controls never peek through rounded modal corners on compact windows.
-    if !has_modal_open {
-        main_stack = main_stack.child(view_top_chrome(
-            s,
-            &active_theme,
-            chrome_insets,
-            titlebar_leading,
-        ));
+    // Bottom Find & Replace bar (docked cleanly below workspace)
+    if let Some(find_el) = view_find_bar(&s.find_bar, &active_theme, win_w) {
+        main_stack = main_stack.child(find_el.pin(Some(0.0), None, Some(0.0), Some(0.0)));
+    }
 
-        if !s.find_bar.open {
-            main_stack = main_stack.child(view_bottom_chrome(s, &active_theme));
-        }
-
-        if (s.viewing_slotted || s.settings.split_screen) && !s.find_bar.open {
-            if let Some(sb) = view_slot_bar(
-                s.active_slot,
-                &s.slotted,
-                &s.settings,
-                &active_theme,
-                &s.slot_bar,
-                s.last_clock_secs,
-            ) {
-                main_stack = main_stack.child(sb);
-            }
-        }
+    if !has_modal_open && !s.find_bar.open {
+        main_stack = main_stack.child(
+            view_bottom_chrome(s, &active_theme, hairline, win_w)
+                .pin(Some(0.0), None, Some(0.0), Some(0.0)),
+        );
     }
 
     // Export popup menu
@@ -3434,8 +3638,11 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
 
     // Image lightbox modal
     if let Some(lb) = &s.lightbox_image {
+        let pos = s.lightbox_position();
         main_stack = main_stack.child(view_image_lightbox(
             lb,
+            s.lightbox_zoom,
+            pos,
             &s.images,
             &active_theme,
             win_w,
@@ -3480,30 +3687,26 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
 fn view_top_chrome(
     s: &RustNotesApp,
     theme: &ThemePalette,
+    hairline: Color,
     insets: rune::ChromeInsets,
     titlebar_leading: f32,
 ) -> El {
     let fg = hex_to_color(&theme.type_main);
-    let subtle = hex_to_color(&theme.type_subtle);
     let accent = hex_to_color(&theme.accent2_main);
-    let pill_bg = if theme.is_dark_theme {
-        Color::srgba_u8(46, 50, 52, 224)
+    let bar_bg = if theme.is_dark_theme {
+        hex_to_color(&theme.background).mix(Color::WHITE, 0.03)
     } else {
-        hex_to_color(&theme.background_fade).alpha(0.95)
+        hex_to_color(&theme.background_fade).mix(hex_to_color(&theme.background), 0.35)
+    };
+    let pill_bg = if theme.is_dark_theme {
+        Color::srgba_u8(46, 50, 52, 235)
+    } else {
+        hex_to_color(&theme.background)
     };
     let border = if theme.is_dark_theme {
-        Color::srgba_u8(255, 255, 255, 34)
+        Color::srgba_u8(255, 255, 255, 38)
     } else {
         hex_to_color(&theme.type_hyper_light)
-    };
-    let active_alpha = if s.top_chrome_hovered
-        || s.settings.pinned
-        || s.timer.status() != TimerStatus::Idle
-        || matches!(s.update_state, UpdateState::Available(_))
-    {
-        1.0
-    } else {
-        0.88
     };
 
     let space_label = if s.settings.split_screen {
@@ -3585,9 +3788,7 @@ fn view_top_chrome(
             }),
         );
 
-    let _ = subtle;
-
-    let bar_h = insets.height.max(36.0);
+    let bar_h = insets.height.max(36.0) + insets.top;
     let pad_left = if titlebar_leading > 0.0 {
         titlebar_leading + 10.0
     } else {
@@ -3601,15 +3802,18 @@ fn view_top_chrome(
 
     row()
         .key("top-chrome-bar")
-        .pin(Some(0.0), Some(insets.top), Some(0.0), None)
+        .w_full()
         .h(bar_h)
+        .shrink_by(0.0)
+        .pt(insets.top)
         .pl(pad_left)
         .pr(pad_right)
         .gap(6.0)
         .items_center()
         .justify_between()
+        .fill(bar_bg)
+        .border_sides([0.0, 0.0, 1.0, 0.0], hairline)
         .window_drag()
-        .opacity(active_alpha)
         .motion(motion::SNAPPY)
         .on_hover_change(|s: &mut RustNotesApp, h, _| {
             s.top_chrome_hovered = h;
@@ -3619,31 +3823,51 @@ fn view_top_chrome(
         .child(right)
 }
 
-fn view_bottom_chrome(s: &RustNotesApp, theme: &ThemePalette) -> El {
+fn view_bottom_chrome(
+    s: &RustNotesApp,
+    theme: &ThemePalette,
+    hairline: Color,
+    win_w: f32,
+) -> El {
     let fg = hex_to_color(&theme.type_main);
     let accent = hex_to_color(&theme.accent2_main);
-    let pill_bg = if theme.is_dark_theme {
-        Color::srgba_u8(46, 50, 52, 224)
+    let bar_bg = if theme.is_dark_theme {
+        hex_to_color(&theme.background).mix(Color::WHITE, 0.03)
     } else {
-        hex_to_color(&theme.background_fade).alpha(0.95)
+        hex_to_color(&theme.background_fade).mix(hex_to_color(&theme.background), 0.35)
+    };
+    let pill_bg = if theme.is_dark_theme {
+        Color::srgba_u8(46, 50, 52, 235)
+    } else {
+        hex_to_color(&theme.background)
     };
     let border = if theme.is_dark_theme {
-        Color::srgba_u8(255, 255, 255, 34)
+        Color::srgba_u8(255, 255, 255, 38)
     } else {
         hex_to_color(&theme.type_hyper_light)
     };
-    let alpha = if s.bottom_chrome_hovered || s.export_menu_open || s.autopaste.active {
-        1.0
-    } else {
-        0.88
-    };
 
-    let counter_text = if s.viewing_slotted && !s.settings.split_screen {
+    let base_counter = if s.viewing_slotted && !s.settings.split_screen {
         format!("Slot {} / 9 · {}", s.active_slot.get() + 1, s.active_slot.planet_name())
     } else if s.settings.show_note_count {
         format!("{} / {}", s.ephemeral_idx + 1, s.ephemeral.len())
     } else {
         String::new()
+    };
+    let img_count = s.active_note_image_count();
+    let counter_text = if img_count >= 2 {
+        let img_badge = if win_w >= 540.0 {
+            format!("{img_count} images")
+        } else {
+            format!("{img_count} imgs")
+        };
+        if base_counter.is_empty() {
+            img_badge
+        } else {
+            format!("{base_counter} · {img_badge}")
+        }
+    } else {
+        base_counter
     };
 
     let mut left = row().gap(8.0).items_center();
@@ -3902,12 +4126,14 @@ fn view_bottom_chrome(s: &RustNotesApp, theme: &ThemePalette) -> El {
 
     row()
         .key("bottom-chrome-bar")
-        .pin(Some(0.0), None, Some(0.0), Some(0.0))
+        .w_full()
         .h(38.0)
+        .shrink_by(0.0)
         .px(14.0)
         .items_center()
         .justify_between()
-        .opacity(alpha)
+        .fill(bar_bg)
+        .border_sides([1.0, 0.0, 0.0, 0.0], hairline)
         .motion(motion::SNAPPY)
         .on_hover_change(|s: &mut RustNotesApp, h, _| {
             s.bottom_chrome_hovered = h;
@@ -4108,8 +4334,11 @@ fn view_delete_confirm_modal(theme: &ThemePalette, win_w: f32) -> El {
         .child(panel)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn view_image_lightbox(
     lb: &LightboxImage,
+    zoom: LightboxZoom,
+    position: Option<(usize, usize)>,
     images: &AppImageCache,
     theme: &ThemePalette,
     win_w: f32,
@@ -4127,15 +4356,41 @@ fn view_image_lightbox(
         hex_to_color(&theme.background_fade)
     };
     let border = if theme.is_dark_theme {
-        Color::srgba_u8(255, 255, 255, 28)
+        Color::srgba_u8(255, 255, 255, 36)
     } else {
         hex_to_color(&theme.type_hyper_light)
     };
+    let pill_bg = if theme.is_dark_theme {
+        Color::srgb_u8(46, 50, 54)
+    } else {
+        hex_to_color(&theme.background_fade)
+    };
+    let pill_border = if theme.is_dark_theme {
+        Color::srgba_u8(255, 255, 255, 48)
+    } else {
+        Color::srgba_u8(0, 0, 0, 42)
+    };
     let fg = hex_to_color(&theme.type_main);
-    let subtle = hex_to_color(&theme.type_subtle);
-    let accent = hex_to_color(&theme.accent2_main);
-    let warn = Color::srgb_u8(217, 152, 48);
-    let danger = Color::srgb_u8(215, 68, 76);
+    let secondary_fg = if theme.is_dark_theme {
+        Color::srgb_u8(180, 190, 194)
+    } else {
+        hex_to_color(&theme.type_subtle_plus)
+    };
+    let accent = if theme.is_dark_theme {
+        Color::srgb_u8(122, 208, 255)
+    } else {
+        Color::srgb_u8(22, 92, 132)
+    };
+    let warn = if theme.is_dark_theme {
+        Color::srgb_u8(245, 183, 89)
+    } else {
+        Color::srgb_u8(154, 82, 0)
+    };
+    let danger = if theme.is_dark_theme {
+        Color::srgb_u8(255, 158, 153)
+    } else {
+        Color::srgb_u8(185, 28, 28)
+    };
 
     let file_exists = lb.path.exists();
     let full_img = file_exists.then(|| images.load_full(&lb.path, scale));
@@ -4156,16 +4411,42 @@ fn view_image_lightbox(
     let pad_y = if win_h < 360.0 { 12.0 } else { 32.0 };
     let panel_w = (win_w - pad_x * 2.0).clamp(280.0, 960.0);
     let panel_h = (win_h - pad_y * 2.0).clamp(220.0, 720.0);
-    let img_area_h = (panel_h - 52.0).max(140.0);
+    let header_h = 42.0_f32;
+    let footer_h = 36.0_f32;
+    let canvas_h = (panel_h - header_h - footer_h - 2.0).max(120.0);
 
-    let dim_suffix = if is_ready {
+    let intrinsic_dims = if is_ready {
         full_img
             .as_ref()
             .and_then(Image::intrinsic_size)
-            .map(|[w, h]| format!(" · {}×{}", w.round() as u32, h.round() as u32))
-            .unwrap_or_default()
+            .filter(|&[w, h]| w > 0.0 && h > 0.0)
     } else {
-        String::new()
+        None
+    };
+
+    let avail_w = (panel_w - 32.0).max(120.0);
+    let avail_h = (canvas_h - 32.0).max(100.0);
+    let (render_w, render_h, effective_zoom) = match intrinsic_dims {
+        Some([iw, ih]) => {
+            let nat_w = iw.max(1.0);
+            let nat_h = ih.max(1.0);
+            let fit_ratio = (avail_w / nat_w).min(avail_h / nat_h);
+            let fit_scale = if fit_ratio < 1.0 {
+                fit_ratio
+            } else {
+                fit_ratio.min(1.5)
+            };
+            let eff = match zoom {
+                LightboxZoom::Fit => fit_scale,
+                LightboxZoom::Scale(z) => z.clamp(0.25, 4.0),
+            };
+            (
+                (nat_w * eff).round().max(1.0),
+                (nat_h * eff).round().max(1.0),
+                eff,
+            )
+        }
+        None => (avail_w, avail_h, 1.0),
     };
 
     let img_for_copy = full_img
@@ -4179,90 +4460,157 @@ fn view_image_lightbox(
     let ocr_after = lb.markdown_range.end;
     let remove_range = lb.markdown_range.clone();
 
-    let tool_btn = |key: &str, label: &str, tint: Color, hover_bg: Color| {
+    let compact = panel_w < 520.0;
+    let btn_px = if compact { 7.0 } else { 9.0 };
+    let tool_btn = |key: &str,
+                    label: &str,
+                    a11y: &str,
+                    tint: Color,
+                    btn_fill: Color,
+                    btn_border: Color,
+                    hover_bg: Color| {
         el()
             .key(key)
             .role("button")
-            .label(label)
-            .px(9.0)
-            .py(4.0)
+            .label(a11y)
+            .shrink_by(0.0)
+            .h(26.0)
+            .px(btn_px)
+            .center()
             .radius(6.0)
+            .fill(btn_fill)
+            .border(1.0, btn_border)
             .hover(hover_bg)
             .cursor(Cursor::Pointer)
             .child(text(label).font(ui_text_style(11.5, true)).color(tint))
     };
 
-    let close_bg = if theme.is_dark_theme {
-        Color::srgba_u8(255, 255, 255, 18)
-    } else {
-        hex_to_color(&theme.background_fade)
-    };
+    let mut title_row = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(8.0)
+        .items_center()
+        .child(
+            text(lb.alt.clone())
+                .font(ui_text_style(12.5, true))
+                .color(fg)
+                .truncate()
+                .shrink(),
+        );
+    if let Some([iw, ih]) = intrinsic_dims {
+        title_row = title_row.child(
+            el()
+                .key("lightbox-dims-badge")
+                .shrink_by(0.0)
+                .h(20.0)
+                .px(7.0)
+                .center()
+                .radius(5.0)
+                .fill(pill_bg)
+                .border(1.0, pill_border)
+                .child(
+                    text(format!("{} × {}", iw.round() as u32, ih.round() as u32))
+                        .font(ui_text_style(10.5, false).mono())
+                        .color(secondary_fg),
+                ),
+        );
+    }
 
     let header = row()
         .key("lightbox-header")
         .w_full()
-        .h(40.0)
+        .h(header_h)
+        .shrink_by(0.0)
         .px(12.0)
         .gap(8.0)
         .items_center()
         .justify_between()
-        .child(
-            text(format!("{}{dim_suffix}", lb.alt))
-                .font(ui_text_style(12.0, true))
-                .color(fg)
-                .truncate()
-                .shrink(),
-        )
+        .child(title_row)
         .child(
             row()
                 .key("lightbox-actions")
-                .gap(4.0)
+                .gap(5.0)
+                .shrink_by(0.0)
                 .items_center()
                 .child(
-                    tool_btn("lightbox-copy", "Copy", fg, accent.alpha(0.16)).on_press(
-                        move |s: &mut RustNotesApp, tx: &mut Tx| {
-                            if let Some(img) = img_for_copy.as_ref() {
-                                tx.copy_image(img);
-                                s.show_toast("Copied image", tx.t());
-                            } else if copy_is_loading {
-                                s.show_toast("Image still loading", tx.t());
-                            } else {
-                                s.show_toast("Image unavailable", tx.t());
-                            }
-                        },
-                    ),
+                    tool_btn(
+                        "lightbox-copy",
+                        "Copy",
+                        "Copy image to clipboard",
+                        fg,
+                        pill_bg,
+                        pill_border,
+                        accent.alpha(0.16),
+                    )
+                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                        if let Some(img) = img_for_copy.as_ref() {
+                            tx.copy_image(img);
+                            s.show_toast("Copied image", tx.t());
+                        } else if copy_is_loading {
+                            s.show_toast("Image still loading", tx.t());
+                        } else {
+                            s.show_toast("Image unavailable", tx.t());
+                        }
+                    }),
                 )
                 .child(
-                    tool_btn("lightbox-ocr", "OCR", fg, accent.alpha(0.16)).on_press(
-                        move |s: &mut RustNotesApp, tx: &mut Tx| {
-                            s.ocr_image_at_path(&path_for_ocr, is_sec, ocr_after, tx.t());
-                            s.close_image_lightbox(tx);
-                        },
-                    ),
+                    tool_btn(
+                        "lightbox-ocr",
+                        "OCR",
+                        "Extract text from image with OCR",
+                        fg,
+                        pill_bg,
+                        pill_border,
+                        accent.alpha(0.16),
+                    )
+                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                        s.ocr_image_at_path(&path_for_ocr, is_sec, ocr_after, tx.t());
+                        s.close_image_lightbox(tx);
+                    }),
                 )
                 .child(
-                    tool_btn("lightbox-open", "Open", fg, accent.alpha(0.16)).on_press(
-                        move |s: &mut RustNotesApp, tx: &mut Tx| {
-                            let _ = tx.open_path(&path_for_open);
-                            s.show_toast("Opened image", tx.t());
-                        },
-                    ),
+                    tool_btn(
+                        "lightbox-open",
+                        "Open",
+                        "Open image in default viewer",
+                        fg,
+                        pill_bg,
+                        pill_border,
+                        accent.alpha(0.16),
+                    )
+                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                        let _ = tx.open_path(&path_for_open);
+                        s.show_toast("Opened image", tx.t());
+                    }),
                 )
                 .child(
-                    tool_btn("lightbox-remove", "Remove", danger, danger.alpha(0.18)).on_press(
-                        move |s: &mut RustNotesApp, tx: &mut Tx| {
-                            s.remove_image_in_pane(is_sec, remove_range.clone(), tx.t());
-                            s.focus_active_editor(tx);
-                        },
-                    ),
+                    tool_btn(
+                        "lightbox-remove",
+                        "Remove",
+                        "Remove image from note",
+                        danger,
+                        danger.alpha(0.14),
+                        danger.alpha(0.52),
+                        danger.alpha(0.24),
+                    )
+                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                        s.remove_image_in_pane(is_sec, remove_range.clone(), tx.t());
+                        s.focus_active_editor(tx);
+                    }),
                 )
                 .child(
-                    tool_btn("lightbox-close", "Close", fg, accent.alpha(0.18))
-                        .fill(close_bg)
-                        .border(1.0, border)
-                        .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
-                            s.close_image_lightbox(tx);
-                        }),
+                    tool_btn(
+                        "lightbox-close",
+                        "Close",
+                        "Close lightbox (Escape)",
+                        fg,
+                        pill_bg,
+                        pill_border,
+                        accent.alpha(0.2),
+                    )
+                    .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+                        s.close_image_lightbox(tx);
+                    }),
                 ),
         );
 
@@ -4270,12 +4618,12 @@ fn view_image_lightbox(
         let is_missing = !file_exists;
         let badge_color = if is_missing { warn } else { danger };
         let err_title = if is_missing {
-            "Missing image"
+            "Missing image — file not found"
         } else {
             "Could not decode image"
         };
         let err_message = if is_missing {
-            "Image file not found on disk".to_owned()
+            "The linked image file could not be found on disk.".to_owned()
         } else {
             decode_err.unwrap_or_else(|| "Failed to decode image".to_owned())
         };
@@ -4286,7 +4634,8 @@ fn view_image_lightbox(
         el()
             .key("image-lightbox-canvas")
             .w_full()
-            .h(img_area_h)
+            .grow(1.0)
+            .min_h(0.0)
             .padding(16.0)
             .center()
             .fill(well_bg)
@@ -4313,13 +4662,13 @@ fn view_image_lightbox(
                     .child(
                         text(filename)
                             .font(ui_text_style(11.0, false).mono())
-                            .color(fg.alpha(0.82))
+                            .color(secondary_fg)
                             .truncate(),
                     )
                     .child(
                         text(err_message)
                             .font(ui_text_style(11.5, false))
-                            .color(subtle)
+                            .color(secondary_fg)
                             .wrap(),
                     )
                     .child(
@@ -4334,9 +4683,9 @@ fn view_image_lightbox(
                                     .px(12.0)
                                     .py(5.0)
                                     .radius(6.0)
-                                    .fill(accent.alpha(0.16))
-                                    .border(1.0, accent.alpha(0.45))
-                                    .hover(accent.alpha(0.26))
+                                    .fill(pill_bg)
+                                    .border(1.0, accent.alpha(0.5))
+                                    .hover(accent.alpha(0.22))
                                     .cursor(Cursor::Pointer)
                                     .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
                                         s.images.invalidate(&path_for_retry);
@@ -4358,9 +4707,9 @@ fn view_image_lightbox(
                                     .px(12.0)
                                     .py(5.0)
                                     .radius(6.0)
-                                    .fill(danger.alpha(0.16))
-                                    .border(1.0, danger.alpha(0.45))
-                                    .hover(danger.alpha(0.26))
+                                    .fill(danger.alpha(0.14))
+                                    .border(1.0, danger.alpha(0.52))
+                                    .hover(danger.alpha(0.24))
                                     .cursor(Cursor::Pointer)
                                     .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
                                         s.remove_image_in_pane(
@@ -4380,7 +4729,8 @@ fn view_image_lightbox(
         el()
             .key("image-lightbox-canvas")
             .w_full()
-            .h(img_area_h)
+            .grow(1.0)
+            .min_h(0.0)
             .padding(16.0)
             .center()
             .fill(well_bg)
@@ -4402,36 +4752,19 @@ fn view_image_lightbox(
                     .child(
                         text(filename)
                             .font(ui_text_style(10.5, false).mono())
-                            .color(subtle)
+                            .color(secondary_fg)
                             .truncate(),
                     ),
             )
     } else {
         let ready_img = full_img.as_ref().expect("ready lightbox image");
-        let avail_w = (panel_w - 20.0).max(1.0);
-        let avail_h = (img_area_h - 20.0).max(1.0);
-        let effective_scale = if scale.is_finite() {
-            scale.max(1.0)
-        } else {
-            1.0
-        };
-        let (render_w, render_h) = match ready_img.intrinsic_size() {
-            Some([iw, ih]) if iw > 0.0 && ih > 0.0 => {
-                let nat_w = (iw / effective_scale).max(1.0);
-                let nat_h = (ih / effective_scale).max(1.0);
-                let fit_ratio = (avail_w / nat_w).min(avail_h / nat_h).min(1.0);
-                (
-                    (nat_w * fit_ratio).round().max(1.0),
-                    (nat_h * fit_ratio).round().max(1.0),
-                )
-            }
-            _ => (avail_w, avail_h),
-        };
         el()
             .key("image-lightbox-canvas")
             .w_full()
-            .h(img_area_h)
-            .padding(10.0)
+            .grow(1.0)
+            .min_h(0.0)
+            .clip_rounded(0.0)
+            .padding(16.0)
             .center()
             .fill(well_bg)
             .child(
@@ -4439,9 +4772,117 @@ fn view_image_lightbox(
                     .key("image-lightbox-surface")
                     .w(render_w)
                     .h(render_h)
+                    .radius(4.0)
+                    .border(1.0, border)
+                    .clip_rounded(4.0)
                     .pixels_fit(ready_img.pixels(), SurfaceFit::Fit),
             )
     };
+
+    let footer_btn = |key: &str, label: &str, a11y: &str, active: bool| {
+        el()
+            .key(key)
+            .role("button")
+            .label(a11y)
+            .shrink_by(0.0)
+            .h(24.0)
+            .min_w(26.0)
+            .px(8.0)
+            .center()
+            .radius(5.0)
+            .fill(if active { accent.alpha(0.2) } else { pill_bg })
+            .border(1.0, if active { accent.alpha(0.55) } else { pill_border })
+            .hover(accent.alpha(0.18))
+            .cursor(Cursor::Pointer)
+            .child(
+                text(label)
+                    .font(ui_text_style(11.0, true).mono())
+                    .color(if active { accent } else { fg }),
+            )
+    };
+
+    let pct = (effective_zoom * 100.0).round() as u32;
+    let zoom_label = match zoom {
+        LightboxZoom::Fit => format!("Fit ({pct}%)"),
+        LightboxZoom::Scale(_) => format!("{pct}%"),
+    };
+    let zoom_controls = row()
+        .key("lightbox-zoom-controls")
+        .gap(4.0)
+        .shrink_by(0.0)
+        .items_center()
+        .child(
+            footer_btn("lightbox-zoom-out", "-", "Zoom out", false).on_press(
+                move |s: &mut RustNotesApp| {
+                    s.lightbox_zoom_out(effective_zoom);
+                },
+            ),
+        )
+        .child(
+            footer_btn(
+                "lightbox-zoom-mode",
+                &zoom_label,
+                "Toggle Fit and Actual 1:1 size",
+                matches!(zoom, LightboxZoom::Scale(_)),
+            )
+            .on_press(|s: &mut RustNotesApp| {
+                s.lightbox_toggle_fit_or_actual();
+            }),
+        )
+        .child(
+            footer_btn("lightbox-zoom-in", "+", "Zoom in", false).on_press(
+                move |s: &mut RustNotesApp| {
+                    s.lightbox_zoom_in(effective_zoom);
+                },
+            ),
+        );
+
+    let nav_controls = if let Some((idx, total)) = position.filter(|&(_, total)| total > 1) {
+        row()
+            .key("lightbox-nav-controls")
+            .gap(6.0)
+            .shrink_by(0.0)
+            .items_center()
+            .child(
+                footer_btn("lightbox-prev", "Prev", "Previous image in note", false).on_press(
+                    |s: &mut RustNotesApp| {
+                        s.step_lightbox_image(-1);
+                    },
+                ),
+            )
+            .child(
+                text(format!("{} / {}", idx + 1, total))
+                    .font(ui_text_style(11.0, false).mono())
+                    .color(secondary_fg),
+            )
+            .child(
+                footer_btn("lightbox-next", "Next", "Next image in note", false).on_press(
+                    |s: &mut RustNotesApp| {
+                        s.step_lightbox_image(1);
+                    },
+                ),
+            )
+    } else {
+        el().grow(1.0)
+    };
+
+    let footer = row()
+        .key("lightbox-footer")
+        .w_full()
+        .h(footer_h)
+        .shrink_by(0.0)
+        .px(12.0)
+        .gap(8.0)
+        .items_center()
+        .justify_between()
+        .child(zoom_controls)
+        .child(nav_controls)
+        .child(
+            text("Esc to close")
+                .font(ui_text_style(11.0, false))
+                .color(secondary_fg)
+                .shrink_by(0.0),
+        );
 
     let panel = col()
         .key("image-lightbox-panel")
@@ -4456,7 +4897,9 @@ fn view_image_lightbox(
         .on_press(|_: &mut RustNotesApp| {})
         .child(header)
         .child(el().w_full().h(1.0).fill(border))
-        .child(canvas);
+        .child(canvas)
+        .child(el().w_full().h(1.0).fill(border))
+        .child(footer);
 
     el()
         .key("image-lightbox-backdrop")
@@ -7035,8 +7478,9 @@ mod tests {
         assert!(rt.find("lightbox-error-retry").is_some());
         assert!(rt.find("image-lightbox-surface").is_none());
 
-        // 3. Valid small PNG (160x100) -> recovers and renders at native logical size (80x50 at 2x),
-        // without blur-upscaling to the full lightbox canvas width.
+        // 3. Valid small PNG (160x100) -> recovers and renders at comfortable Fit scale (1.5x = 240x150),
+        // never shrinking below native 160x100 and never blur-upscaling to the full lightbox canvas width.
+        // Clicking the zoom mode pill toggles to Actual 1:1 (160x100).
         rt.state.toast = None;
         let png = encode_rgba_to_png(160, 100, &vec![180u8; 160 * 100 * 4]);
         std::fs::write(&img_path, &png).unwrap();
@@ -7055,8 +7499,14 @@ mod tests {
 
         assert!(rt.find("lightbox-error").is_none());
         let surface = element_info(&rt, "image-lightbox-surface");
-        assert_eq!(surface.rect[2].round(), 80.0);
-        assert_eq!(surface.rect[3].round(), 50.0);
+        assert_eq!(surface.rect[2].round(), 240.0);
+        assert_eq!(surface.rect[3].round(), 150.0);
+
+        rt.click("lightbox-zoom-mode");
+        rt.frame(0.35);
+        let actual_surface = element_info(&rt, "image-lightbox-surface");
+        assert_eq!(actual_surface.rect[2].round(), 160.0);
+        assert_eq!(actual_surface.rect[3].round(), 100.0);
 
         assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
         assert!(rt.live_only_warnings().is_empty());
@@ -7459,5 +7909,73 @@ mod tests {
                 pair[1]
             );
         }
+    }
+
+    #[test]
+    fn non_overlapping_chrome_multi_image_lightbox_and_missing_copy_path() {
+        let mut app = test_app();
+        let png1 = encode_rgba_to_png(80, 50, &vec![100u8; 80 * 50 * 4]);
+        let png2 = encode_rgba_to_png(80, 50, &vec![140u8; 80 * 50 * 4]);
+        let rel1 = save_image_bytes(&app.data_dir, &png1, "png").unwrap();
+        let rel2 = save_image_bytes(&app.data_dir, &png2, "png").unwrap();
+        let p1 = crate::storage::resolve_image_path(&app.data_dir, &rel1).unwrap();
+        let p2 = crate::storage::resolve_image_path(&app.data_dir, &rel2).unwrap();
+        let id = app.ephemeral[0].id.clone();
+        app.persist_note_by_id(
+            &id,
+            &format!("Gallery\n![First]({rel1})\n![Second]({rel2})\n![Gone](images/missing-404.png)"),
+        );
+        app.sync_panes_to_notes();
+
+        let _ = app.images.get_or_load(&p1, 2.0).wait();
+        let _ = app.images.get_or_load(&p2, 2.0).wait();
+
+        let mut rt = test_runtime(app);
+        rt.enable_key_warnings();
+        rt.frame(0.1);
+
+        // Non-overlapping chrome bars strictly bracket workspace-viewport
+        let top = element_info(&rt, "top-chrome-bar");
+        let vp = element_info(&rt, "workspace-viewport");
+        let bot = element_info(&rt, "bottom-chrome-bar");
+        assert!(top.rect[1] + top.rect[3] <= vp.rect[1] + 0.5);
+        assert!(vp.rect[1] + vp.rect[3] <= bot.rect[1] + 0.5);
+        assert_eq!(rt.state.active_note_image_count(), 3);
+
+        // Missing image card exposes Copy Path action
+        assert!(rt.find("img-missing-copy-path-primary-2").is_some());
+        rt.click("img-missing-copy-path-primary-2");
+        rt.frame(0.15);
+        assert_eq!(
+            rt.state.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Copied image path")
+        );
+
+        // Inline Expand button opens lightbox with Prev/Next navigation and zoom controls
+        rt.click("img-expand-primary-0");
+        rt.frame(0.2);
+        assert!(rt.find("image-lightbox-panel").is_some());
+        assert!(rt.find("lightbox-zoom-in").is_some());
+        assert!(rt.find("lightbox-zoom-out").is_some());
+        assert!(rt.find("lightbox-prev").is_some());
+        assert!(rt.find("lightbox-next").is_some());
+        assert_eq!(rt.state.lightbox_position(), Some((0, 3)));
+
+        rt.click("lightbox-next");
+        rt.frame(0.25);
+        assert_eq!(rt.state.lightbox_position(), Some((1, 3)));
+        assert_eq!(
+            rt.state.lightbox_image.as_ref().map(|l| l.alt.as_str()),
+            Some("Second")
+        );
+
+        rt.click("lightbox-prev");
+        rt.frame(0.3);
+        assert_eq!(rt.state.lightbox_position(), Some((0, 3)));
+
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+        let _ = std::fs::remove_dir_all(&rt.state.data_dir);
     }
 }
