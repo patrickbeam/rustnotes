@@ -10,8 +10,8 @@ use chrono::{DateTime, Local, Utc};
 use rune::tok::motion;
 use rune::{
     canvas_with, col, el, row, text, AppHandle, Color, Cursor, Cx, El, FileDialogOptions, Image,
-    ImageCache, Key, KeyEvent, LineCap, MenuItem, Mods, Shape, Shortcut, SurfaceFit, Tx, Waker,
-    WheelHandler, WindowHandle,
+    ImageCache, Key, KeyEvent, LineCap, MenuItem, Mods, ScrollSpec, Shape, Shortcut, SurfaceFit,
+    Tx, Waker, WheelHandler, WindowHandle,
 };
 
 use crate::domain::{
@@ -48,6 +48,7 @@ use crate::ui::fonts::{
     font_display_name, note_font_stack, ui_text_style, FontFilter, FontRegistry,
     DEFAULT_FONT_FAMILY, SUPPORTED_FONT_EXTENSIONS,
 };
+use crate::ui::scrollbar::{scrollbar_colors_for_theme, with_vertical_scrollbar};
 use crate::ui::search_pane::{
     handle_search_pane_key, view_search_pane, SearchPaneState, SEARCH_INPUT_KEY,
 };
@@ -430,6 +431,8 @@ pub struct RustNotesApp {
     pub top_chrome_hovered: bool,
     pub bottom_chrome_hovered: bool,
     pub export_menu_open: bool,
+    pub image_nav_open: bool,
+    pub compact_inline_images: bool,
     pub cmd_held: bool,
     pub window_visible: bool,
     pub focus_lost_at: Option<DateTime<Utc>>,
@@ -576,6 +579,8 @@ impl RustNotesApp {
             top_chrome_hovered: false,
             bottom_chrome_hovered: false,
             export_menu_open: false,
+            image_nav_open: false,
+            compact_inline_images: false,
             cmd_held: false,
             window_visible: true,
             focus_lost_at: None,
@@ -2645,6 +2650,83 @@ impl RustNotesApp {
         }
     }
 
+    pub fn relink_image_in_pane(
+        &mut self,
+        is_secondary: bool,
+        range: Range<usize>,
+        alt: &str,
+        chosen_path: &Path,
+        now_secs: f64,
+    ) -> bool {
+        let content = self.pane_note_content(is_secondary).to_owned();
+        if range.start > range.end
+            || range.end > content.len()
+            || !content.is_char_boundary(range.start)
+            || !content.is_char_boundary(range.end)
+        {
+            self.show_toast("Could not locate image link to update", now_secs);
+            return false;
+        }
+        match import_image_file(&self.data_dir, chosen_path) {
+            Ok((default_alt, rel_path)) => {
+                let final_alt = if alt.trim().is_empty() {
+                    default_alt.as_str()
+                } else {
+                    alt.trim()
+                };
+                let replacement = format_image_markdown(final_alt, &rel_path);
+                let mut next = String::with_capacity(
+                    content.len() - (range.end - range.start) + replacement.len(),
+                );
+                next.push_str(&content[..range.start]);
+                next.push_str(&replacement);
+                next.push_str(&content[range.end..]);
+                let next_cursor = range.start + replacement.len();
+                let new_range = range.start..next_cursor;
+                self.apply_pane_content_edit(is_secondary, next, next_cursor);
+                let resolved = self.data_dir.join(&rel_path);
+                self.images.invalidate(&resolved);
+                let _ = self.images.get_or_load(&resolved, 1.0);
+                if let Some(lb) = &mut self.lightbox_image {
+                    if lb.is_secondary == is_secondary && lb.markdown_range == range {
+                        lb.path = resolved;
+                        lb.alt = final_alt.to_owned();
+                        lb.markdown_range = new_range;
+                        self.lightbox_zoom = LightboxZoom::Fit;
+                    }
+                }
+                self.show_toast("Relocated image", now_secs);
+                true
+            }
+            Err(err) => {
+                self.show_toast(format!("Couldn't relocate image: {err}"), now_secs);
+                false
+            }
+        }
+    }
+
+    pub fn open_relocate_image_picker(
+        &mut self,
+        is_secondary: bool,
+        range: Range<usize>,
+        alt: String,
+        tx: &mut Tx,
+    ) {
+        let opts = FileDialogOptions::new()
+            .filter("Images", SUPPORTED_IMAGE_EXTENSIONS)
+            .confirm_label("Relocate");
+        tx.open_file(opts, move |s: &mut RustNotesApp, res, tx| match res {
+            Ok(Some(path)) => {
+                s.relink_image_in_pane(is_secondary, range.clone(), &alt, &path, tx.t());
+                s.focus_active_editor(tx);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                s.show_toast(format!("Couldn't open image picker: {err}"), tx.t());
+            }
+        });
+    }
+
     pub fn run_ocr_from_clipboard(&mut self, now_secs: f64) {
         let is_secondary = self.settings.split_screen && self.active_pane_is_secondary;
         let target_note_id = self.pane_note_id(is_secondary);
@@ -2969,6 +3051,11 @@ pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool 
             s.focus_active_editor(tx);
             return true;
         }
+        if s.image_nav_open {
+            s.image_nav_open = false;
+            s.focus_active_editor(tx);
+            return true;
+        }
         if s.timer_ui.fullscreen {
             s.timer.stop();
             s.timer_ui.fullscreen = false;
@@ -3014,7 +3101,11 @@ pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool 
                 return true;
             }
             Key::Text(t) if ev.mods.is_empty() && t == "0" => {
-                s.lightbox_zoom = LightboxZoom::Fit;
+                s.lightbox_toggle_fit_or_actual();
+                return true;
+            }
+            Key::Text(t) if ev.mods.is_empty() && t == "1" => {
+                s.lightbox_zoom = LightboxZoom::Scale(1.0);
                 return true;
             }
             _ => return false,
@@ -3355,6 +3446,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
             &s.primary_pane,
             s.cmd_held,
             !has_modal_open && !s.find_bar.open && !s.active_pane_is_secondary,
+            s.compact_inline_images,
         );
 
         let slot_pane = view_note_pane(
@@ -3385,6 +3477,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
             &s.secondary_pane,
             s.cmd_held,
             !has_modal_open && !s.find_bar.open && s.active_pane_is_secondary,
+            s.compact_inline_images,
         );
 
         let eph_accent = hex_to_color(&eph_theme.accent2_main);
@@ -3494,6 +3587,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
                 &s.primary_pane,
                 s.cmd_held,
                 !has_modal_open && !s.find_bar.open,
+                s.compact_inline_images,
             ));
         if s.viewing_slotted {
             pane_wrap = pane_wrap.child(
@@ -3639,6 +3733,24 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
         win_h,
     ) {
         main_stack = main_stack.child(sm);
+    }
+
+    // Image navigation popover (from bottom "N images" pill)
+    if s.image_nav_open && s.active_note_image_count() >= 2 && !has_modal_open {
+        let is_sec = s.settings.split_screen && s.active_pane_is_secondary;
+        let entries = s.pane_lightbox_entries(is_sec);
+        if !entries.is_empty() {
+            main_stack = main_stack.child(view_image_nav_popover(
+                &entries,
+                is_sec,
+                s.compact_inline_images,
+                &s.images,
+                &active_theme,
+                win_w,
+                win_h,
+                scale,
+            ));
+        }
     }
 
     // Image lightbox modal
@@ -3860,7 +3972,7 @@ fn view_bottom_chrome(
         hex_to_color(&theme.type_hyper_light)
     };
 
-    let base_counter = if s.viewing_slotted && !s.settings.split_screen {
+    let counter_text = if s.viewing_slotted && !s.settings.split_screen {
         format!("Slot {} / 9 · {}", s.active_slot.get() + 1, s.active_slot.planet_name())
     } else if s.settings.show_note_count {
         format!("{} / {}", s.ephemeral_idx + 1, s.ephemeral.len())
@@ -3868,22 +3980,9 @@ fn view_bottom_chrome(
         String::new()
     };
     let img_count = s.active_note_image_count();
-    let counter_text = if img_count >= 2 {
-        let img_badge = if win_w >= 540.0 {
-            format!("{img_count} images")
-        } else {
-            format!("{img_count} imgs")
-        };
-        if base_counter.is_empty() {
-            img_badge
-        } else {
-            format!("{base_counter} · {img_badge}")
-        }
-    } else {
-        base_counter
-    };
+    let accent_ink = contrast_ink(accent);
 
-    let mut left = row().gap(8.0).items_center();
+    let mut left = row().gap(6.0).items_center();
     if !counter_text.is_empty() {
         left = left.child(
             el()
@@ -3898,6 +3997,47 @@ fn view_bottom_chrome(
                     text(counter_text)
                         .font(ui_text_style(11.0, false).mono())
                         .color(fg),
+                ),
+        );
+    }
+    if img_count >= 2 {
+        let img_label = if win_w >= 540.0 {
+            if s.compact_inline_images {
+                format!("{img_count} images · Compact ▾")
+            } else {
+                format!("{img_count} images ▴")
+            }
+        } else {
+            format!("{img_count} imgs ▴")
+        };
+        let active_nav = s.image_nav_open || s.compact_inline_images;
+        left = left.child(
+            el()
+                .key("bot-images-pill")
+                .role("button")
+                .label(format!("Navigate {img_count} images in note"))
+                .help("Open image gallery & compact view toggle")
+                .shrink_by(0.0)
+                .h(24.0)
+                .px(8.0)
+                .center()
+                .radius(12.0)
+                .fill(if active_nav { accent } else { pill_bg })
+                .border(1.0, if active_nav { accent } else { accent.alpha(0.55) })
+                .hover(if active_nav {
+                    accent.brightness(1.06)
+                } else {
+                    accent.alpha(0.18)
+                })
+                .cursor(Cursor::Pointer)
+                .on_press(|s: &mut RustNotesApp| {
+                    s.export_menu_open = false;
+                    s.image_nav_open = !s.image_nav_open;
+                })
+                .child(
+                    text(img_label)
+                        .font(ui_text_style(11.0, true).mono())
+                        .color(if active_nav { accent_ink } else { fg }),
                 ),
         );
     }
@@ -4406,7 +4546,7 @@ fn view_image_lightbox(
     let danger = if theme.is_dark_theme {
         Color::srgb_u8(255, 158, 153)
     } else {
-        Color::srgb_u8(185, 28, 28)
+        Color::srgb_u8(153, 20, 20)
     };
 
     let file_exists = lb.path.exists();
@@ -4448,11 +4588,8 @@ fn view_image_lightbox(
             let nat_w = iw.max(1.0);
             let nat_h = ih.max(1.0);
             let fit_ratio = (avail_w / nat_w).min(avail_h / nat_h);
-            let fit_scale = if fit_ratio < 1.0 {
-                fit_ratio
-            } else {
-                fit_ratio.min(1.5)
-            };
+            // Never blur-upscale small screenshots past crisp 1:1 native pixels in Fit mode.
+            let fit_scale = fit_ratio.min(1.0);
             let eff = match zoom {
                 LightboxZoom::Fit => fit_scale,
                 LightboxZoom::Scale(z) => z.clamp(0.25, 4.0),
@@ -4646,7 +4783,88 @@ fn view_image_lightbox(
         };
         let path_for_retry = lb.path.clone();
         let remove_range_err = lb.markdown_range.clone();
+        let relocate_range_err = lb.markdown_range.clone();
+        let relocate_alt_err = lb.alt.clone();
         let err_card_w = (panel_w - 48.0).clamp(240.0, 420.0);
+
+        let mut err_actions = row().gap(8.0).items_center();
+        if is_missing {
+            err_actions = err_actions.child(
+                el()
+                    .key("lightbox-error-relocate")
+                    .role("button")
+                    .label("Relocate missing image file")
+                    .px(12.0)
+                    .py(5.0)
+                    .radius(6.0)
+                    .fill(pill_bg)
+                    .border(1.0, accent.alpha(0.55))
+                    .hover(accent.alpha(0.22))
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                        s.open_relocate_image_picker(
+                            is_sec,
+                            relocate_range_err.clone(),
+                            relocate_alt_err.clone(),
+                            tx,
+                        );
+                    })
+                    .child(
+                        text("Relocate")
+                            .font(ui_text_style(11.5, true))
+                            .color(accent),
+                    ),
+            );
+        }
+        err_actions = err_actions
+            .child(
+                el()
+                    .key("lightbox-error-retry")
+                    .role("button")
+                    .label("Retry loading image")
+                    .px(12.0)
+                    .py(5.0)
+                    .radius(6.0)
+                    .fill(pill_bg)
+                    .border(1.0, if is_missing { pill_border } else { accent.alpha(0.5) })
+                    .hover(accent.alpha(0.22))
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                        s.images.invalidate(&path_for_retry);
+                        if path_for_retry.exists() {
+                            s.show_toast("Retrying image…", tx.t());
+                        } else {
+                            s.show_toast("Image still missing", tx.t());
+                        }
+                    })
+                    .child(
+                        text("Retry")
+                            .font(ui_text_style(11.5, true))
+                            .color(if is_missing { fg } else { accent }),
+                    ),
+            )
+            .child(
+                el()
+                    .key("lightbox-error-remove")
+                    .role("button")
+                    .label("Remove broken image")
+                    .px(12.0)
+                    .py(5.0)
+                    .radius(6.0)
+                    .fill(danger.alpha(0.14))
+                    .border(1.0, danger.alpha(0.52))
+                    .hover(danger.alpha(0.24))
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                        s.remove_image_in_pane(is_sec, remove_range_err.clone(), tx.t());
+                        s.focus_active_editor(tx);
+                    })
+                    .child(
+                        text("Remove")
+                            .font(ui_text_style(11.5, true))
+                            .color(danger),
+                    ),
+            );
 
         el()
             .key("image-lightbox-canvas")
@@ -4688,59 +4906,7 @@ fn view_image_lightbox(
                             .color(secondary_fg)
                             .wrap(),
                     )
-                    .child(
-                        row()
-                            .gap(8.0)
-                            .items_center()
-                            .child(
-                                el()
-                                    .key("lightbox-error-retry")
-                                    .role("button")
-                                    .label("Retry loading image")
-                                    .px(12.0)
-                                    .py(5.0)
-                                    .radius(6.0)
-                                    .fill(pill_bg)
-                                    .border(1.0, accent.alpha(0.5))
-                                    .hover(accent.alpha(0.22))
-                                    .cursor(Cursor::Pointer)
-                                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
-                                        s.images.invalidate(&path_for_retry);
-                                        if path_for_retry.exists() {
-                                            s.show_toast("Retrying image…", tx.t());
-                                        } else {
-                                            s.show_toast("Image still missing", tx.t());
-                                        }
-                                    })
-                                    .child(
-                                        text("Retry").font(ui_text_style(11.5, true)).color(accent),
-                                    ),
-                            )
-                            .child(
-                                el()
-                                    .key("lightbox-error-remove")
-                                    .role("button")
-                                    .label("Remove broken image")
-                                    .px(12.0)
-                                    .py(5.0)
-                                    .radius(6.0)
-                                    .fill(danger.alpha(0.14))
-                                    .border(1.0, danger.alpha(0.52))
-                                    .hover(danger.alpha(0.24))
-                                    .cursor(Cursor::Pointer)
-                                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
-                                        s.remove_image_in_pane(
-                                            is_sec,
-                                            remove_range_err.clone(),
-                                            tx.t(),
-                                        );
-                                        s.focus_active_editor(tx);
-                                    })
-                                    .child(
-                                        text("Remove").font(ui_text_style(11.5, true)).color(danger),
-                                    ),
-                            ),
-                    ),
+                    .child(err_actions),
             )
     } else if !is_ready {
         el()
@@ -4807,6 +4973,7 @@ fn view_image_lightbox(
             )
     };
 
+    let accent_ink = contrast_ink(accent);
     let footer_btn = |key: &str, label: &str, a11y: &str, active: bool| {
         el()
             .key(key)
@@ -4818,21 +4985,27 @@ fn view_image_lightbox(
             .px(8.0)
             .center()
             .radius(5.0)
-            .fill(if active { accent.alpha(0.2) } else { pill_bg })
-            .border(1.0, if active { accent.alpha(0.55) } else { pill_border })
-            .hover(accent.alpha(0.18))
+            .fill(if active { accent } else { pill_bg })
+            .border(1.0, if active { accent } else { pill_border })
+            .hover(if active {
+                accent.brightness(1.06)
+            } else {
+                accent.alpha(0.18)
+            })
             .cursor(Cursor::Pointer)
             .child(
                 text(label)
                     .font(ui_text_style(11.0, true).mono())
-                    .color(if active { accent } else { fg }),
+                    .color(if active { accent_ink } else { fg }),
             )
     };
 
     let pct = (effective_zoom * 100.0).round() as u32;
     let zoom_label = match zoom {
-        LightboxZoom::Fit => format!("Fit ({pct}%)"),
-        LightboxZoom::Scale(_) => format!("{pct}%"),
+        LightboxZoom::Fit if pct == 100 => "1:1 · Fit (0)".to_owned(),
+        LightboxZoom::Fit => format!("Fit {pct}% · 1:1 (0)"),
+        LightboxZoom::Scale(_) if pct == 100 => "1:1 (0)".to_owned(),
+        LightboxZoom::Scale(_) => format!("{pct}% · Fit (0)"),
     };
     let zoom_controls = row()
         .key("lightbox-zoom-controls")
@@ -4941,6 +5114,257 @@ fn view_image_lightbox(
         .fill(Color::srgba_u8(0, 0, 0, 165))
         .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
             s.close_image_lightbox(tx);
+        })
+        .child(panel)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn view_image_nav_popover(
+    entries: &[LightboxImage],
+    is_secondary: bool,
+    compact_inline: bool,
+    images: &AppImageCache,
+    theme: &ThemePalette,
+    win_w: f32,
+    win_h: f32,
+    scale: f32,
+) -> El {
+    let pane_id = if is_secondary { "secondary" } else { "primary" };
+    let scroll_scope = format!("pane-scroll-{pane_id}");
+    let panel_bg = if theme.is_dark_theme {
+        Color::srgb_u8(34, 38, 40)
+    } else {
+        hex_to_color(&theme.background)
+    };
+    let row_bg = if theme.is_dark_theme {
+        Color::srgb_u8(44, 48, 52)
+    } else {
+        hex_to_color(&theme.background_fade)
+    };
+    let border = if theme.is_dark_theme {
+        Color::srgba_u8(255, 255, 255, 42)
+    } else {
+        hex_to_color(&theme.type_hyper_light)
+    };
+    let fg = hex_to_color(&theme.type_main);
+    let subtle = hex_to_color(&theme.type_subtle_plus);
+    let accent = hex_to_color(&theme.accent2_main);
+    let accent_ink = contrast_ink(accent);
+    let warn = if theme.is_dark_theme {
+        Color::srgb_u8(245, 183, 89)
+    } else {
+        Color::srgb_u8(154, 82, 0)
+    };
+
+    let pop_w = (win_w - 24.0).clamp(240.0, 340.0);
+    let pop_max_h = (win_h - 96.0).clamp(150.0, 360.0);
+    let pop_h = (44.0 + entries.len() as f32 * 40.0 + 14.0).clamp(112.0, pop_max_h);
+
+    let header = row()
+        .key("image-nav-header")
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .gap(6.0)
+        .items_center()
+        .justify_between()
+        .border_sides([0.0, 0.0, 1.0, 0.0], border)
+        .child(
+            text(format!("Images ({})", entries.len()))
+                .font(ui_text_style(11.5, true))
+                .color(fg),
+        )
+        .child(
+            row()
+                .gap(5.0)
+                .items_center()
+                .child(
+                    el()
+                        .key("image-nav-compact-toggle")
+                        .role("button")
+                        .label(if compact_inline {
+                            "Switch to expanded inline image cards"
+                        } else {
+                            "Switch to compact inline image strips"
+                        })
+                        .shrink_by(0.0)
+                        .h(24.0)
+                        .px(8.0)
+                        .center()
+                        .radius(6.0)
+                        .fill(if compact_inline { accent } else { row_bg })
+                        .border(1.0, if compact_inline { accent } else { border })
+                        .hover(if compact_inline {
+                            accent.brightness(1.06)
+                        } else {
+                            accent.alpha(0.16)
+                        })
+                        .cursor(Cursor::Pointer)
+                        .on_press(|s: &mut RustNotesApp| {
+                            s.compact_inline_images = !s.compact_inline_images;
+                        })
+                        .child(
+                            text(if compact_inline { "Compact: On" } else { "Compact" })
+                                .font(ui_text_style(10.5, true))
+                                .color(if compact_inline { accent_ink } else { fg }),
+                        ),
+                )
+                .child(
+                    el()
+                        .key("image-nav-close")
+                        .role("button")
+                        .label("Close image navigator")
+                        .shrink_by(0.0)
+                        .size(24.0, 24.0)
+                        .center()
+                        .radius(6.0)
+                        .fill(row_bg)
+                        .border(1.0, border)
+                        .hover(accent.alpha(0.16))
+                        .cursor(Cursor::Pointer)
+                        .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+                            s.image_nav_open = false;
+                            s.focus_active_editor(tx);
+                        })
+                        .child(text("×").font(ui_text_style(12.5, true)).color(fg)),
+                ),
+        );
+
+    let mut list = col().key("image-nav-list").w_full().padding(6.0).gap(4.0);
+    for (idx, entry) in entries.iter().enumerate() {
+        let exists = entry.path.exists();
+        let decoded = exists.then(|| images.get_or_load(&entry.path, scale));
+        let thumb = if let Some(img) = decoded.as_ref().filter(|i| i.intrinsic_size().is_some()) {
+            el()
+                .size(34.0, 24.0)
+                .shrink_by(0.0)
+                .radius(4.0)
+                .border(1.0, border)
+                .clip_rounded(4.0)
+                .pixels_fit(img.pixels(), SurfaceFit::Fit)
+        } else {
+            el()
+                .size(34.0, 24.0)
+                .shrink_by(0.0)
+                .radius(4.0)
+                .center()
+                .fill(if exists { row_bg } else { warn.alpha(0.18) })
+                .border(1.0, if exists { border } else { warn.alpha(0.55) })
+                .child(
+                    text(if exists { "…" } else { "!" })
+                        .font(ui_text_style(10.5, true))
+                        .color(if exists { subtle } else { warn }),
+                )
+        };
+
+        let target_widget_key = format!("img-widget-{pane_id}-{idx}");
+        let scope_for_jump = scroll_scope.clone();
+        let entry_for_lb = entry.clone();
+        let label = format!("{}. {}", idx + 1, entry.alt);
+
+        list = list.child(
+            row()
+                .key(format!("image-nav-item-{idx}"))
+                .w_full()
+                .px(6.0)
+                .py(4.0)
+                .gap(6.0)
+                .items_center()
+                .justify_between()
+                .radius(6.0)
+                .fill(row_bg)
+                .hover(accent.alpha(0.14))
+                .child(
+                    row()
+                        .key(format!("image-nav-jump-{idx}"))
+                        .role("button")
+                        .label(format!("Jump to {label}"))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .items_center()
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                            s.image_nav_open = false;
+                            tx.scroll_into_view_in(
+                                scope_for_jump.clone(),
+                                target_widget_key.clone(),
+                            );
+                        })
+                        .child(thumb)
+                        .child(
+                            text(label)
+                                .font(ui_text_style(11.0, false))
+                                .color(fg)
+                                .truncate()
+                                .shrink(),
+                        ),
+                )
+                .child(
+                    el()
+                        .key(format!("image-nav-open-{idx}"))
+                        .role("button")
+                        .label(format!("Inspect image {}", idx + 1))
+                        .shrink_by(0.0)
+                        .h(24.0)
+                        .px(7.0)
+                        .center()
+                        .radius(5.0)
+                        .fill(panel_bg)
+                        .border(1.0, border)
+                        .hover(accent.alpha(0.2))
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut RustNotesApp| {
+                            s.image_nav_open = false;
+                            s.open_image_lightbox(entry_for_lb.clone());
+                        })
+                        .child(text("Open").font(ui_text_style(10.5, true)).color(accent)),
+                ),
+        );
+    }
+
+    let (sb_thumb, sb_track) = scrollbar_colors_for_theme(theme);
+    let list_scroll = with_vertical_scrollbar(
+        "image-nav-scroll",
+        col()
+            .key("image-nav-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .pr(8.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(list),
+        sb_thumb,
+        sb_track,
+        10.0,
+    );
+
+    let panel = col()
+        .key("image-nav-popover")
+        .role("dialog")
+        .label("Note images navigator")
+        .pin(Some(12.0), None, None, Some(44.0))
+        .w(pop_w)
+        .h(pop_h)
+        .radius(10.0)
+        .fill(panel_bg)
+        .border(1.0, border)
+        .shadow(8.0, 24.0, Color::srgba_u8(0, 0, 0, 120))
+        .clip_rounded(10.0)
+        .no_window_drag()
+        .on_press(|_: &mut RustNotesApp| {})
+        .child(header)
+        .child(list_scroll);
+
+    el()
+        .key("image-nav-backdrop")
+        .label("Dismiss image navigator")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .w_full()
+        .h_full()
+        .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+            s.image_nav_open = false;
+            s.focus_active_editor(tx);
         })
         .child(panel)
 }
@@ -7509,9 +7933,8 @@ mod tests {
         assert!(rt.find("lightbox-error-retry").is_some());
         assert!(rt.find("image-lightbox-surface").is_none());
 
-        // 3. Valid small PNG (160x100) -> recovers and renders at comfortable Fit scale (1.5x = 240x150),
-        // never shrinking below native 160x100 and never blur-upscaling to the full lightbox canvas width.
-        // Clicking the zoom mode pill toggles to Actual 1:1 (160x100).
+        // 3. Valid small PNG (160x100) -> recovers and renders at crisp 1:1 (160x100) in Fit mode
+        // without soft upscaling past native pixels; zooming in and pressing toggle returns to Fit/1:1.
         rt.state.toast = None;
         let png = encode_rgba_to_png(160, 100, &vec![180u8; 160 * 100 * 4]);
         std::fs::write(&img_path, &png).unwrap();
@@ -7530,8 +7953,13 @@ mod tests {
 
         assert!(rt.find("lightbox-error").is_none());
         let surface = element_info(&rt, "image-lightbox-surface");
-        assert_eq!(surface.rect[2].round(), 240.0);
-        assert_eq!(surface.rect[3].round(), 150.0);
+        assert_eq!(surface.rect[2].round(), 160.0);
+        assert_eq!(surface.rect[3].round(), 100.0);
+
+        rt.click("lightbox-zoom-in");
+        rt.frame(0.32);
+        let zoomed_surface = element_info(&rt, "image-lightbox-surface");
+        assert!(zoomed_surface.rect[2] > 160.0);
 
         rt.click("lightbox-zoom-mode");
         rt.frame(0.35);
@@ -8144,5 +8572,105 @@ mod tests {
             del_btn.rect[3]
         );
         let _ = std::fs::remove_dir_all(&rt.state.data_dir);
+    }
+
+    #[test]
+    fn issue16_relocate_undo_420px_card_geometry_and_multi_image_nav() {
+        // 1. Relocate missing image replaces markdown range in one undoable edit
+        let mut app = test_app();
+        let note_id = app.ephemeral[0].id.clone();
+        let orig = "Header\n![Architecture Diagram](images/missing-404.png)\nFooter";
+        app.persist_note_by_id(&note_id, orig);
+        app.sync_panes_to_notes();
+
+        std::fs::create_dir_all(&app.data_dir).unwrap();
+        let replacement_path = app.data_dir.join("replacement.png");
+        let png = encode_rgba_to_png(160, 90, &vec![90u8; 160 * 90 * 4]);
+        std::fs::write(&replacement_path, &png).unwrap();
+
+        let md_start = orig.find("![").unwrap();
+        let md_end = orig.find(".png)").unwrap() + ".png)".len();
+        assert!(app.relink_image_in_pane(
+            false,
+            md_start..md_end,
+            "Architecture Diagram",
+            &replacement_path,
+            1.0,
+        ));
+        let relinked = app.current_ephemeral().content.clone();
+        assert!(relinked.contains("![Architecture Diagram](images/img-"));
+        assert!(!relinked.contains("missing-404.png"));
+
+        // Undo restores the original broken markdown link cleanly
+        app.primary_pane.edit.undo();
+        assert_eq!(app.primary_pane.edit.text, orig);
+
+        // 2. 420x280 image scene has zero pillarbox bars and zero bottom clipping against bottom-chrome-bar
+        let mut img_app = test_app();
+        scene_image(&mut img_app);
+        let spec = AppSpec {
+            fonts: crate::ui::fonts::APP_FONTS,
+            families: crate::ui::fonts::APP_FAMILIES,
+            poll: Some(poll),
+            ..AppSpec::without_init("RustNotes", (420.0, 280.0), view)
+        };
+        let mut rt = App::new(spec)
+            .with_state(img_app)
+            .on_key_capture(on_key_capture)
+            .on_modifiers(on_modifiers)
+            .headless_runtime((420.0, 280.0), Env { system_dark: true, scale: 2.0 });
+        rt.frame(0.05);
+        for entry in rt.state.pane_lightbox_entries(false) {
+            let _ = rt.state.images.get_or_load(&entry.path, 2.0).wait();
+        }
+        rt.update(|_, _| {});
+        rt.frame(0.2);
+        let card = element_info(&rt, "img-card-primary-0");
+        let surface = element_info(&rt, "img-surface-primary-0");
+        let bot_bar = element_info(&rt, "bottom-chrome-bar");
+        // Image surface sits flush against left edge of card (no pillarbox wrap)
+        assert!(rt.find("img-surface-wrap-primary-0").is_none());
+        assert!((surface.rect[0] - card.rect[0]).abs() <= 2.0);
+        // Card bottom stays cleanly above bottom-chrome-bar top
+        assert!(
+            card.rect[1] + card.rect[3] <= bot_bar.rect[1] + 0.5,
+            "420x280 image card bottom {} clipped into bottom bar {}",
+            card.rect[1] + card.rect[3],
+            bot_bar.rect[1]
+        );
+        let _ = std::fs::remove_dir_all(&rt.state.data_dir);
+
+        // 3. Multi-image note exposes clickable "N images" pill, popover, and compact strip mode
+        let mut multi_app = test_app();
+        let m_id = multi_app.ephemeral[0].id.clone();
+        let p1 = crate::storage::save_image_bytes(&multi_app.data_dir, &png, "png").unwrap();
+        let p2 = crate::storage::save_image_bytes(&multi_app.data_dir, &png, "png").unwrap();
+        multi_app.persist_note_by_id(
+            &m_id,
+            &format!("# Gallery\n![One]({p1})\n![Two]({p2})\n![Broken](images/absent.png)"),
+        );
+        multi_app.sync_panes_to_notes();
+        let mut rt_m = test_runtime(multi_app);
+        rt_m.frame(0.05);
+        assert!(rt_m.find("img-missing-relocate-primary-2").is_some());
+        assert!(rt_m.find("bot-images-pill").is_some());
+        rt_m.click("bot-images-pill");
+        rt_m.frame(0.1);
+        assert!(rt_m.find("image-nav-popover").is_some());
+        assert!(rt_m.find("image-nav-jump-0").is_some());
+        rt_m.click("image-nav-compact-toggle");
+        rt_m.frame(0.8);
+        assert!(rt_m.state.compact_inline_images);
+        let compact_card = element_info(&rt_m, "img-card-primary-0");
+        assert!(
+            (compact_card.rect[3] - 46.0).abs() <= 1.0,
+            "expected compact strip height 46pt, got {}",
+            compact_card.rect[3]
+        );
+        assert!(rt_m.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt_m.live_only_warnings().is_empty());
+        assert!(rt_m.portal_warnings().is_empty());
+        let _ = std::fs::remove_dir_all(&rt_m.state.data_dir);
+        let _ = std::fs::remove_dir_all(&app.data_dir);
     }
 }
