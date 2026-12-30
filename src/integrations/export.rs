@@ -3,11 +3,13 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 
-use chrono::Local;
+use chrono::{Local, Utc};
+use serde::Serialize;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
-use crate::domain::{KeywordKind, Note, NoteSpace, Settings};
+use crate::domain::{KeywordKind, Note, NoteSpace, Settings, VoidNote};
+use crate::engine::keyword::parse_header;
 use crate::engine::markdown::{parse_document, InlineStyle, LineKind, MarkdownLink, StyledSpan};
 
 pub fn prepare_export_content(content: &str, settings: &Settings) -> (String, String) {
@@ -1032,6 +1034,71 @@ fn build_pdf_document(pages: &[PdfPage]) -> Vec<u8> {
     buf
 }
 
+#[derive(Serialize)]
+struct ExportManifest {
+    version: u32,
+    exported_at: String,
+    counts: ExportManifestCounts,
+    spaces: ExportManifestSpaces,
+}
+
+#[derive(Serialize)]
+struct ExportManifestCounts {
+    total_notes: usize,
+    ephemeral: usize,
+    slotted: usize,
+    void: usize,
+    images: usize,
+}
+
+#[derive(Serialize)]
+struct ExportManifestSpaces {
+    ephemeral: Vec<String>,
+    slotted: Vec<String>,
+    void: Vec<String>,
+    images: Vec<String>,
+}
+
+fn bundle_note_images(
+    zip: &mut ZipWriter<File>,
+    content: &str,
+    data_dir: Option<&Path>,
+    settings: &Settings,
+    bundled_images: &mut HashSet<String>,
+    manifest_images: Option<&mut Vec<String>>,
+) -> Result<(), String> {
+    let Some(dir) = data_dir else {
+        return Ok(());
+    };
+    let header = parse_header(content, settings);
+    let is_code_note = header.kind == Some(KeywordKind::Code);
+    let skip_first_line = header.kind.is_some();
+    let doc = parse_document(content, skip_first_line, is_code_note);
+    let mut manifest_images = manifest_images;
+    for img in &doc.images {
+        if let Some(rel) = crate::storage::managed_image_rel_path(&img.url) {
+            if bundled_images.insert(rel.clone()) {
+                if let Some(abs_path) = crate::storage::resolve_image_path(dir, &rel) {
+                    if let Ok(bytes) = fs::read(&abs_path) {
+                        let stored = SimpleFileOptions::default()
+                            .compression_method(CompressionMethod::Stored);
+                        zip.start_file(&rel, stored).map_err(|err| {
+                            format!("Failed to add image '{rel}' to ZIP: {err}")
+                        })?;
+                        zip.write_all(&bytes).map_err(|err| {
+                            format!("Failed to write image '{rel}' to ZIP: {err}")
+                        })?;
+                        if let Some(list) = manifest_images.as_deref_mut() {
+                            list.push(rel);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn export_all_to_zip(notes: &[Note], path: &Path, settings: &Settings) -> Result<usize, String> {
     export_all_to_zip_with_images(notes, path, None, settings)
 }
@@ -1056,7 +1123,11 @@ pub fn export_all_to_zip_with_images(
         let (title, body) = prepare_export_content(&note.content, settings);
         let prefix = match note.space {
             NoteSpace::Ephemeral => format!("note-{:03}", idx + 1),
-            NoteSpace::Slotted(slot) => format!("slot-{}-{}", slot.shortcut_number(), slot.planet_name().to_lowercase()),
+            NoteSpace::Slotted(slot) => format!(
+                "slot-{}-{}",
+                slot.shortcut_number(),
+                slot.planet_name().to_lowercase()
+            ),
         };
         let slug = slugify_filename(&title);
         let base_name = if slug.is_empty() {
@@ -1088,28 +1159,152 @@ pub fn export_all_to_zip_with_images(
             .map_err(|err| format!("Failed to write '{candidate}' to ZIP: {err}"))?;
         written += 1;
 
-        if let Some(dir) = data_dir {
-            let doc = parse_document(&note.content, false, false);
-            for img in &doc.images {
-                if let Some(rel) = crate::storage::managed_image_rel_path(&img.url) {
-                    if bundled_images.insert(rel.clone()) {
-                        if let Some(abs_path) = crate::storage::resolve_image_path(dir, &rel) {
-                            if let Ok(bytes) = fs::read(&abs_path) {
-                                let stored = SimpleFileOptions::default()
-                                    .compression_method(CompressionMethod::Stored);
-                                zip.start_file(&rel, stored).map_err(|err| {
-                                    format!("Failed to add image '{rel}' to ZIP: {err}")
-                                })?;
-                                zip.write_all(&bytes).map_err(|err| {
-                                    format!("Failed to write image '{rel}' to ZIP: {err}")
-                                })?;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        bundle_note_images(
+            &mut zip,
+            &note.content,
+            data_dir,
+            settings,
+            &mut bundled_images,
+            None,
+        )?;
     }
+
+    zip.finish()
+        .map_err(|err| format!("Failed to finalize ZIP archive: {err}"))?;
+    Ok(written)
+}
+
+pub fn export_all_to_zip_full(
+    notes: &[Note],
+    void_notes: &[VoidNote],
+    path: &Path,
+    data_dir: Option<&Path>,
+    settings: &Settings,
+) -> Result<usize, String> {
+    ensure_parent_dir(path).map_err(|err| format!("Failed to create output directory: {err}"))?;
+    let file = File::create(path).map_err(|err| format!("Failed to create ZIP file: {err}"))?;
+    let mut zip = ZipWriter::new(file);
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated);
+
+    let mut used_names = HashSet::new();
+    let mut written = 0usize;
+    let mut bundled_images = HashSet::new();
+    let mut ephemeral_entries = Vec::new();
+    let mut slotted_entries = Vec::new();
+    let mut void_entries = Vec::new();
+    let mut image_entries = Vec::new();
+
+    for (idx, note) in notes.iter().enumerate() {
+        let (title, body) = prepare_export_content(&note.content, settings);
+        let prefix = match note.space {
+            NoteSpace::Ephemeral => format!("note-{:03}", idx + 1),
+            NoteSpace::Slotted(slot) => format!(
+                "slot-{}-{}",
+                slot.shortcut_number(),
+                slot.planet_name().to_lowercase()
+            ),
+        };
+        let slug = slugify_filename(&title);
+        let base_name = if slug.is_empty() {
+            prefix
+        } else {
+            format!("{prefix}-{slug}")
+        };
+
+        let mut candidate = format!("{base_name}.txt");
+        let mut suffix = 2usize;
+        while !used_names.insert(candidate.clone()) {
+            candidate = format!("{base_name}-{suffix}.txt");
+            suffix += 1;
+        }
+
+        let content_str = if settings.export_first_line_as_title {
+            if body.is_empty() {
+                format!("{title}\n")
+            } else {
+                format!("{title}\n\n{body}\n")
+            }
+        } else {
+            format!("{body}\n")
+        };
+
+        zip.start_file(&candidate, options)
+            .map_err(|err| format!("Failed to add '{candidate}' to ZIP: {err}"))?;
+        zip.write_all(content_str.as_bytes())
+            .map_err(|err| format!("Failed to write '{candidate}' to ZIP: {err}"))?;
+        written += 1;
+        match note.space {
+            NoteSpace::Ephemeral => ephemeral_entries.push(candidate),
+            NoteSpace::Slotted(_) => slotted_entries.push(candidate),
+        }
+
+        bundle_note_images(
+            &mut zip,
+            &note.content,
+            data_dir,
+            settings,
+            &mut bundled_images,
+            Some(&mut image_entries),
+        )?;
+    }
+
+    for (idx, void_note) in void_notes.iter().enumerate() {
+        let (title, _) = prepare_export_content(&void_note.content, settings);
+        let slug = slugify_filename(&title);
+        let base_name = if slug.is_empty() {
+            format!("void/{:03}", idx + 1)
+        } else {
+            format!("void/{:03}-{slug}", idx + 1)
+        };
+
+        let mut candidate = format!("{base_name}.txt");
+        let mut suffix = 2usize;
+        while !used_names.insert(candidate.clone()) {
+            candidate = format!("{base_name}-{suffix}.txt");
+            suffix += 1;
+        }
+
+        zip.start_file(&candidate, options)
+            .map_err(|err| format!("Failed to add '{candidate}' to ZIP: {err}"))?;
+        zip.write_all(void_note.content.as_bytes())
+            .map_err(|err| format!("Failed to write '{candidate}' to ZIP: {err}"))?;
+        written += 1;
+        void_entries.push(candidate);
+
+        bundle_note_images(
+            &mut zip,
+            &void_note.content,
+            data_dir,
+            settings,
+            &mut bundled_images,
+            Some(&mut image_entries),
+        )?;
+    }
+
+    let manifest = ExportManifest {
+        version: 1,
+        exported_at: Utc::now().to_rfc3339(),
+        counts: ExportManifestCounts {
+            total_notes: written,
+            ephemeral: ephemeral_entries.len(),
+            slotted: slotted_entries.len(),
+            void: void_entries.len(),
+            images: image_entries.len(),
+        },
+        spaces: ExportManifestSpaces {
+            ephemeral: ephemeral_entries,
+            slotted: slotted_entries,
+            void: void_entries,
+            images: image_entries,
+        },
+    };
+    let manifest_json = serde_json::to_string_pretty(&manifest)
+        .map_err(|err| format!("Failed to serialize export manifest: {err}"))?;
+    zip.start_file("manifest.json", options)
+        .map_err(|err| format!("Failed to add 'manifest.json' to ZIP: {err}"))?;
+    zip.write_all(manifest_json.as_bytes())
+        .map_err(|err| format!("Failed to write 'manifest.json' to ZIP: {err}"))?;
 
     zip.finish()
         .map_err(|err| format!("Failed to finalize ZIP archive: {err}"))?;
@@ -1493,6 +1688,106 @@ fn main() {
         assert!(text.contains("/BaseFont /Courier >>"));
         assert!(!text.contains("```"));
         assert!(!text.contains("**Core**"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_export_full_bundles_all_spaces_void_manifest_and_images() {
+        let dir = std::env::temp_dir().join(format!("rustnotes-zip-full-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("full.zip");
+        let settings = Settings::default();
+        let now = Utc::now();
+
+        let eph_img_bytes = b"\x89PNG\r\n\x1a\neph-image-bytes".to_vec();
+        let void_img_bytes = b"\x89PNG\r\n\x1a\nvoid-image-bytes".to_vec();
+        let fake_img_bytes = b"\x89PNG\r\n\x1a\ncode-only-image".to_vec();
+        let eph_rel = crate::storage::save_image_bytes(&dir, &eph_img_bytes, "png").unwrap();
+        let void_rel = crate::storage::save_image_bytes(&dir, &void_img_bytes, "png").unwrap();
+        let fake_rel = crate::storage::save_image_bytes(&dir, &fake_img_bytes, "png").unwrap();
+
+        let notes = vec![
+            Note {
+                id: NoteId::new(),
+                space: NoteSpace::Ephemeral,
+                content: format!("Ephemeral Title\nBody text\n![pic]({eph_rel})"),
+                stack_order: 2,
+                created_at: now,
+                updated_at: now,
+            },
+            Note {
+                id: NoteId::new(),
+                space: NoteSpace::Ephemeral,
+                content: format!("code: rs\nlet s = \"![not_an_image]({fake_rel})\";"),
+                stack_order: 1,
+                created_at: now,
+                updated_at: now,
+            },
+            Note {
+                id: NoteId::new(),
+                space: NoteSpace::Slotted(SlotIndex::new(0).unwrap()),
+                content: "Zeus Note\nSlotted content".into(),
+                stack_order: 0,
+                created_at: now,
+                updated_at: now,
+            },
+        ];
+        let void_notes = vec![VoidNote {
+            id: NoteId::new(),
+            content: format!("Archived Draft\nFull void body\n![vpic]({void_rel})"),
+            original_stack_order: 5,
+            deleted_at: now,
+            created_at: now,
+            updated_at: now,
+        }];
+
+        let count =
+            export_all_to_zip_full(&notes, &void_notes, &zip_path, Some(&dir), &settings).unwrap();
+        assert_eq!(count, 4);
+
+        let file = File::open(&zip_path).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        let mut entries: std::collections::HashMap<String, Vec<u8>> =
+            std::collections::HashMap::new();
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let name = entry.name().unwrap().into_owned();
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut buf).unwrap();
+            entries.insert(name, buf);
+        }
+
+        // Ephemeral and slotted notes exported
+        assert!(entries
+            .iter()
+            .any(|(k, v)| k.starts_with("note-") && String::from_utf8_lossy(v).contains("Ephemeral Title")));
+        assert!(entries
+            .iter()
+            .any(|(k, v)| k.starts_with("slot-1-") && String::from_utf8_lossy(v).contains("Slotted content")));
+
+        // Void note exported under void/<index>-<sanitized-title>.txt with full body
+        let void_entry = entries
+            .iter()
+            .find(|(k, _)| k.starts_with("void/001-archived-draft"))
+            .expect("missing void note entry");
+        let void_text = String::from_utf8_lossy(void_entry.1);
+        assert!(void_text.contains("Full void body"));
+        assert!(void_text.contains(&void_rel));
+
+        // Images from ephemeral and void bundled byte-for-byte; code note string NOT bundled
+        assert_eq!(entries.get(&eph_rel).map(Vec::as_slice), Some(eph_img_bytes.as_slice()));
+        assert_eq!(entries.get(&void_rel).map(Vec::as_slice), Some(void_img_bytes.as_slice()));
+        assert!(!entries.contains_key(&fake_rel));
+
+        // Manifest summarizes counts and spaces
+        let manifest_raw = entries.get("manifest.json").expect("missing manifest.json");
+        let manifest: serde_json::Value = serde_json::from_slice(manifest_raw).unwrap();
+        assert_eq!(manifest["counts"]["total_notes"], 4);
+        assert_eq!(manifest["counts"]["ephemeral"], 2);
+        assert_eq!(manifest["counts"]["slotted"], 1);
+        assert_eq!(manifest["counts"]["void"], 1);
+        assert_eq!(manifest["counts"]["images"], 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

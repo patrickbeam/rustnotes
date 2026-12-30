@@ -25,15 +25,16 @@ use crate::engine::timer::{TimerCommand, TimerState, TimerStatus};
 use crate::extensions::{CommandType, ExtensionRegistry};
 use crate::integrations::{
     build_bear_url, build_custom_url, build_obsidian_url, check_for_update_at, execute_url_action,
-    export_all_to_zip_with_images, export_to_markdown, export_to_pdf, export_to_txt,
-    fetch_daily_rates, install_update, ocr_image_bytes, ocr_image_file,
-    resolved_releases_api_url, spawn_relaunch_helper, InstallTarget, UpdateCheckOutcome,
+    export_all_to_zip_full, export_to_markdown, export_to_pdf, export_to_txt, fetch_daily_rates,
+    install_update, ocr_image_bytes, ocr_image_file, resolved_releases_api_url,
+    spawn_relaunch_helper, InstallTarget, UpdateCheckOutcome,
     UpdateEvent, UpdateState, UrlAction, UrlActionOutcome, RELEASES_PAGE_URL,
 };
 use crate::storage::{
     create_backup, extract_managed_image_filenames, format_image_markdown, import_image_file,
     insert_image_markdown, is_supported_image_extension, is_supported_image_file, list_backups,
-    remove_image_markdown, restore_backup, save_image_bytes, should_auto_backup, NoteStore,
+    remove_image_markdown, restore_backup, save_image_bytes, should_auto_backup,
+    validate_sqlite_backup, NoteStore,
     IMAGES_DIR_NAME, MAX_IMAGE_BYTES, SUPPORTED_IMAGE_EXTENSIONS,
 };
 use crate::ui::editor::{
@@ -1853,8 +1854,18 @@ impl RustNotesApp {
 
     pub fn restore_backup_path(&mut self, backup_path: &Path, now_secs: f64) {
         self.flush_dirty_notes();
+        if let Err(e) = validate_sqlite_backup(backup_path) {
+            self.show_toast(format!("Restore failed: {e}"), now_secs);
+            return;
+        }
+
         let db_path = self.data_dir.join("notes.db");
         let backups_dir = self.data_dir.join("backups");
+
+        if let Ok(placeholder) = NoteStore::open_in_memory() {
+            self.store = placeholder;
+        }
+
         match restore_backup(
             backup_path,
             &db_path,
@@ -1862,8 +1873,19 @@ impl RustNotesApp {
             self.settings.backups_to_keep,
         ) {
             Ok(_) => {
-                if let Ok(reopened) = NoteStore::open(&db_path) {
-                    self.store = reopened;
+                match NoteStore::open(&db_path) {
+                    Ok(reopened) => {
+                        self.store = reopened;
+                    }
+                    Err(e) => {
+                        self.show_toast(format!("Restore failed to reopen database: {e}"), now_secs);
+                        return;
+                    }
+                }
+                if let Ok(entries) = std::fs::read_dir(self.data_dir.join(IMAGES_DIR_NAME)) {
+                    for entry in entries.flatten() {
+                        self.images.invalidate(&entry.path());
+                    }
                 }
                 self.primary_pane.clear_saved_edits();
                 self.secondary_pane.clear_saved_edits();
@@ -1874,9 +1896,15 @@ impl RustNotesApp {
                     self.settings = s;
                 }
                 self.settings_ui.backups = list_backups(&backups_dir).unwrap_or_default();
+                self.last_backup_at = self.settings_ui.backups.first().map(|b| b.modified);
                 self.show_toast("Restored backup", now_secs);
             }
-            Err(e) => self.show_toast(format!("Restore failed: {e}"), now_secs),
+            Err(e) => {
+                if let Ok(reopened) = NoteStore::open(&db_path) {
+                    self.store = reopened;
+                }
+                self.show_toast(format!("Restore failed: {e}"), now_secs);
+            }
         }
     }
 
@@ -2038,7 +2066,13 @@ impl RustNotesApp {
             "rustnotes-all-{}.zip",
             Local::now().format("%Y%m%d-%H%M%S")
         ));
-        match export_all_to_zip_with_images(&all, &path, Some(&self.data_dir), &self.settings) {
+        match export_all_to_zip_full(
+            &all,
+            &self.void_notes_cache,
+            &path,
+            Some(&self.data_dir),
+            &self.settings,
+        ) {
             Ok(n) => self.show_toast(format!("Exported {n} notes to {}", path.display()), now_secs),
             Err(e) => self.show_toast(format!("ZIP export failed: {e}"), now_secs),
         }
@@ -5778,7 +5812,7 @@ mod tests {
 
         // ZIP export includes the referenced image under `images/...`
         let zip_path = app.data_dir.join("exports").join("bundle.zip");
-        let count = export_all_to_zip_with_images(
+        let count = crate::integrations::export_all_to_zip_with_images(
             &app.ephemeral,
             &zip_path,
             Some(&app.data_dir),
@@ -7108,6 +7142,111 @@ mod tests {
         assert_eq!(app.primary_pane.edit.text, "Remote sync value");
         app.primary_pane.edit.undo();
         assert_eq!(app.primary_pane.edit.text, "Remote sync value");
+
+        let _ = std::fs::remove_dir_all(&app.data_dir);
+    }
+
+    #[test]
+    fn app_backup_restore_preserves_notes_images_and_rejects_corrupt_safely() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustnotes-app-backup-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mut app = RustNotesApp::new(AppLaunchConfig {
+            data_dir: dir.clone(),
+            custom_data_dir: None,
+            demo: false,
+            debug: false,
+            auto_update_check: false,
+            exit_after_ms: None,
+            ipc_rx: None,
+        })
+        .unwrap();
+        let png = encode_rgba_to_png(16, 12, &vec![180u8; 16 * 12 * 4]);
+        let rel = save_image_bytes(&app.data_dir, &png, "png").unwrap();
+        let img_path = crate::storage::resolve_image_path(&app.data_dir, &rel).unwrap();
+        let id = app.ephemeral[0].id.clone();
+        let original_text = format!("Important Note\n![shot]({rel})");
+        app.persist_note_by_id(&id, &original_text);
+        app.backup_now(1.0);
+
+        let backups = list_backups(&app.data_dir.join("backups")).unwrap();
+        assert_eq!(backups.len(), 1);
+        let valid_backup = backups[0].path.clone();
+
+        // Corrupt backup must fail without closing or harming live DB
+        let corrupt = app.data_dir.join("corrupt.db");
+        std::fs::write(&corrupt, b"corrupt-not-sqlite").unwrap();
+        app.restore_backup_path(&corrupt, 2.0);
+        assert!(app.ephemeral.iter().any(|n| n.content == original_text));
+
+        // Mutate live note, remove image, probe dimensions (caching None), then restore
+        app.persist_note_by_id(&id, "Mutated text");
+        std::fs::remove_file(&img_path).unwrap();
+        assert_eq!(app.images.probe_dimensions(&img_path), None);
+
+        app.restore_backup_path(&valid_backup, 3.0);
+        assert!(app.ephemeral.iter().any(|n| n.content == original_text));
+        assert!(img_path.exists());
+        assert_eq!(std::fs::read(&img_path).unwrap(), png);
+        // Image cache was invalidated so probe_dimensions sees the restored image
+        assert_eq!(app.images.probe_dimensions(&img_path), Some((16, 12)));
+
+        let _ = std::fs::remove_dir_all(&app.data_dir);
+    }
+
+    #[test]
+    fn app_export_all_zip_includes_ephemeral_slotted_void_manifest_and_images() {
+        let mut app = test_app();
+        let png = encode_rgba_to_png(8, 8, &vec![90u8; 8 * 8 * 4]);
+        let rel = save_image_bytes(&app.data_dir, &png, "png").unwrap();
+
+        let eph_id = app.ephemeral[0].id.clone();
+        app.persist_note_by_id(&eph_id, &format!("Ephemeral body\n![pic]({rel})"));
+        let slot_id = app.slotted[0].id.clone();
+        app.persist_note_by_id(&slot_id, "Slotted body");
+        let void_note = app.store.create_ephemeral("Void body").unwrap();
+        app.reload_notes();
+        app.delete_ephemeral_note(&void_note.id);
+
+        app.export_all_zip(1.0);
+        let exports_dir = app.data_dir.join("exports");
+        let zip_path = std::fs::read_dir(&exports_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|x| x.to_str()) == Some("zip"))
+            .expect("expected exported zip file");
+
+        let file = std::fs::File::open(&zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let (mut has_eph, mut has_slot, mut has_void, mut has_img, mut has_manifest) =
+            (false, false, false, false, false);
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let name = entry.name().unwrap().into_owned();
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut buf).unwrap();
+            if name == rel && buf == png {
+                has_img = true;
+            }
+            if name == "manifest.json" {
+                let v: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+                has_manifest = v["counts"]["void"] == 1 && v["counts"]["images"] == 1;
+            }
+            if let Ok(txt) = std::str::from_utf8(&buf) {
+                if txt.contains("Ephemeral body") {
+                    has_eph = true;
+                }
+                if txt.contains("Slotted body") {
+                    has_slot = true;
+                }
+                if txt.contains("Void body") {
+                    has_void = true;
+                }
+            }
+        }
+        assert!(has_eph && has_slot && has_void && has_img && has_manifest);
 
         let _ = std::fs::remove_dir_all(&app.data_dir);
     }
