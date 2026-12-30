@@ -2354,6 +2354,47 @@ pub fn view_note_pane(
     root
 }
 
+const INLINE_IMAGE_MAX_H: f32 = 320.0;
+const INLINE_IMAGE_MIN_H: f32 = 48.0;
+const INLINE_IMAGE_MIN_CARD_W: f32 = 210.0;
+
+/// Compute `(card_w, img_box_h)` for an inline image preview card from its intrinsic dimensions
+/// and available width. Shared by both the loading placeholder and loaded image card so card
+/// geometry is pixel-identical before and after async decode completes.
+pub(crate) fn compute_inline_image_card_layout(iw: f32, ih: f32, max_img_w: f32) -> (f32, f32) {
+    let mut disp_w = iw.min(max_img_w);
+    let mut disp_h = ih * (disp_w / iw);
+    if disp_h > INLINE_IMAGE_MAX_H {
+        let ratio = INLINE_IMAGE_MAX_H / disp_h;
+        disp_h = INLINE_IMAGE_MAX_H;
+        disp_w *= ratio;
+    }
+    let img_box_h = disp_h.clamp(INLINE_IMAGE_MIN_H, INLINE_IMAGE_MAX_H).round();
+    let card_w = disp_w.max(INLINE_IMAGE_MIN_CARD_W).min(max_img_w).round();
+    (card_w, img_box_h)
+}
+
+/// Mirror `rune::ImageCache::file_scaled` downscaling for large raster images so the loading
+/// placeholder uses the exact same aspect-rounded dimensions that `decoded.intrinsic_size()`
+/// will report once decode completes.
+fn simulate_file_scaled_dims(w: u32, h: u32, max_px: u32) -> (f32, f32) {
+    let longest = w.max(h);
+    if max_px == 0 || longest <= max_px {
+        return (w as f32, h as f32);
+    }
+    if w >= h {
+        let nh = ((f64::from(h) * f64::from(max_px)) / f64::from(w))
+            .round()
+            .clamp(1.0, f64::from(max_px)) as u32;
+        (max_px as f32, nh as f32)
+    } else {
+        let nw = ((f64::from(w) * f64::from(max_px)) / f64::from(h))
+            .round()
+            .clamp(1.0, f64::from(max_px)) as u32;
+        (nw as f32, max_px as f32)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_inline_image_widget(
     is_secondary: bool,
@@ -2397,7 +2438,6 @@ fn build_inline_image_widget(
     let danger = Color::srgb_u8(215, 68, 76);
 
     let max_img_w = content_w.min(540.0);
-    let max_img_h = 320.0_f32;
     let outer_pad_v = 14.0_f32;
     let footer_h = 26.0_f32;
     let md_range = img.full_range.clone();
@@ -2498,54 +2538,6 @@ fn build_inline_image_widget(
         return Some((40.0 + outer_pad_v, wrap));
     }
 
-    let Some([iw, ih]) = decoded.intrinsic_size() else {
-        let placeholder = el()
-            .key(format!("img-loading-card-{pane_id}-{idx}"))
-            .w(max_img_w.min(280.0))
-            .h(92.0)
-            .center()
-            .radius(9.0)
-            .fill(card_bg)
-            .border(1.0, card_border)
-            .child(
-                text(format!("Loading {alt_label}…"))
-                    .font(ui_text_style(11.5, false))
-                    .color(subtle),
-            );
-        let wrap = el()
-            .key(format!("img-widget-{pane_id}-{idx}"))
-            .w_full()
-            .pt(6.0)
-            .pb(8.0)
-            .child(placeholder);
-        return Some((92.0 + outer_pad_v, wrap));
-    };
-
-    if iw <= 0.0 || ih <= 0.0 {
-        return None;
-    }
-
-    // Scale preserving aspect ratio without upscaling small screenshots/icons beyond native size
-    let mut disp_w = iw.min(max_img_w);
-    let mut disp_h = ih * (disp_w / iw);
-    if disp_h > max_img_h {
-        let ratio = max_img_h / disp_h;
-        disp_h = max_img_h;
-        disp_w *= ratio;
-    }
-    let img_box_h = disp_h.clamp(48.0, max_img_h).round();
-    let card_w = disp_w.max(210.0).min(max_img_w).round();
-    let widget_h = img_box_h + footer_h + outer_pad_v + 2.0;
-
-    let path_for_lightbox = path.clone();
-    let alt_for_lightbox = alt_label.clone();
-    let range_for_lightbox = md_range.clone();
-
-    let img_for_copy = decoded.clone();
-    let path_for_ocr = path.clone();
-    let ocr_after_byte = md_range.end;
-    let range_for_remove = md_range.clone();
-
     let action_btn = |key: String, label: &str, a11y: &str, tint: Color, hover_bg: Color| {
         el()
             .key(key)
@@ -2558,6 +2550,115 @@ fn build_inline_image_widget(
             .cursor(Cursor::Pointer)
             .child(text(label.to_owned()).font(ui_text_style(10.5, true)).color(tint))
     };
+
+    let Some([iw, ih]) = decoded.intrinsic_size() else {
+        let probed = images.probe_dimensions(&path);
+        let (card_w, img_box_h, dim_hint) = match probed {
+            Some((pw, ph)) if pw > 0 && ph > 0 => {
+                let is_svg = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+                let (ew, eh) = if is_svg {
+                    (pw as f32, ph as f32)
+                } else {
+                    let max_px = (800.0 * scale.max(1.0)).round().clamp(1.0, 8192.0) as u32;
+                    simulate_file_scaled_dims(pw, ph, max_px)
+                };
+                let (cw, bh) = compute_inline_image_card_layout(ew, eh, max_img_w);
+                (cw, bh, Some((pw, ph)))
+            }
+            _ => (max_img_w.min(280.0).round(), 92.0, None),
+        };
+        let widget_h = img_box_h + footer_h + outer_pad_v + 2.0;
+        let range_for_remove = md_range.clone();
+        let footer_label = match dim_hint {
+            Some((w, h)) => format!("Loading {alt_label}… · {w}×{h}"),
+            None => format!("Loading {alt_label}…"),
+        };
+
+        let loading_footer = row()
+            .key(format!("img-footer-{pane_id}-{idx}"))
+            .w_full()
+            .h(footer_h)
+            .px(8.0)
+            .gap(6.0)
+            .items_center()
+            .justify_between()
+            .fill(card_bg)
+            .child(
+                text(footer_label)
+                    .font(ui_text_style(10.5, false))
+                    .color(subtle)
+                    .truncate()
+                    .shrink(),
+            )
+            .child(
+                row()
+                    .key(format!("img-actions-{pane_id}-{idx}"))
+                    .gap(2.0)
+                    .items_center()
+                    .child(
+                        action_btn(
+                            format!("img-del-{pane_id}-{idx}"),
+                            "×",
+                            "Remove image from note",
+                            danger,
+                            danger.alpha(0.18),
+                        )
+                        .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                            s.remove_image_in_pane(is_secondary, range_for_remove.clone(), tx.t());
+                        }),
+                    ),
+            );
+
+        let card = col()
+            .key(format!("img-card-{pane_id}-{idx}"))
+            .w(card_w)
+            .radius(9.0)
+            .fill(card_bg)
+            .border(1.0, card_border)
+            .clip_rounded(9.0)
+            .child(
+                el()
+                    .key(format!("img-loading-surface-{pane_id}-{idx}"))
+                    .w_full()
+                    .h(img_box_h)
+                    .fill(well_bg)
+                    .center()
+                    .child(
+                        text("Loading…")
+                            .font(ui_text_style(11.5, false))
+                            .color(subtle),
+                    ),
+            )
+            .child(el().w_full().h(1.0).fill(card_border))
+            .child(loading_footer);
+
+        let wrap = el()
+            .key(format!("img-widget-{pane_id}-{idx}"))
+            .w_full()
+            .pt(6.0)
+            .pb(8.0)
+            .child(card);
+        return Some((widget_h, wrap));
+    };
+
+    if iw <= 0.0 || ih <= 0.0 {
+        return None;
+    }
+
+    let (card_w, img_box_h) = compute_inline_image_card_layout(iw, ih, max_img_w);
+    let widget_h = img_box_h + footer_h + outer_pad_v + 2.0;
+
+    let path_for_lightbox = path.clone();
+    let alt_for_lightbox = alt_label.clone();
+    let range_for_lightbox = md_range.clone();
+
+    let img_for_copy = decoded.clone();
+    let path_for_ocr = path.clone();
+    let ocr_after_byte = md_range.end;
+    let range_for_remove = md_range.clone();
 
     let footer = row()
         .key(format!("img-footer-{pane_id}-{idx}"))

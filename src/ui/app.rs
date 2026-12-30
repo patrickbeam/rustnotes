@@ -63,6 +63,7 @@ pub struct AppImageCache {
     handles: Mutex<HashMap<PathBuf, Image>>,
     full_handle: Mutex<Option<(PathBuf, Image)>>,
     pending: Mutex<Vec<Image>>,
+    dims_cache: Mutex<HashMap<PathBuf, Option<(u32, u32)>>>,
 }
 
 impl AppImageCache {
@@ -72,7 +73,24 @@ impl AppImageCache {
             handles: Mutex::new(HashMap::new()),
             full_handle: Mutex::new(None),
             pending: Mutex::new(Vec::new()),
+            dims_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn probe_dimensions(&self, path: &Path) -> Option<(u32, u32)> {
+        {
+            let map = self.dims_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&cached) = map.get(path) {
+                return cached;
+            }
+        }
+        let probed = crate::storage::probe_image_dimensions(path);
+        let mut map = self.dims_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 256 {
+            map.clear();
+        }
+        map.insert(path.to_path_buf(), probed);
+        probed
     }
 
     fn track_if_pending(&self, img: &Image) {
@@ -145,6 +163,8 @@ impl AppImageCache {
         if slot.as_ref().is_some_and(|(p, _)| p == path) {
             *slot = None;
         }
+        let mut dims = self.dims_cache.lock().unwrap_or_else(|e| e.into_inner());
+        dims.remove(path);
     }
 }
 
@@ -5552,5 +5572,117 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&src_dir);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inline_image_cards_have_zero_layout_shift_from_loading_to_loaded() {
+        let mut app = test_app();
+        let cases: &[(&str, u32, u32)] = &[
+            ("wide", 1200, 400),
+            ("tall", 400, 1200),
+            ("square", 600, 600),
+            ("small", 120, 80),
+            ("oversized", 2000, 1079),
+        ];
+        let mut lines = vec!["# Image Stability".to_owned()];
+        let mut paths = Vec::new();
+        for &(label, w, h) in cases {
+            let png = encode_rgba_to_png(w, h, &vec![128u8; (w * h * 4) as usize]);
+            let rel = crate::storage::save_image_bytes(&app.data_dir, &png, "png").unwrap();
+            let resolved = crate::storage::resolve_image_path(&app.data_dir, &rel).unwrap();
+            paths.push((label, resolved));
+            lines.push(format!("![{label}]({rel})"));
+        }
+        // Also include an SVG to verify vector intrinsic dimensions match loading -> loaded
+        let svg_bytes = br##"<svg xmlns="http://www.w3.org/2000/svg" width="480" height="240" viewBox="0 0 480 240"><rect width="480" height="240" fill="#4f46e5"/></svg>"##;
+        let svg_rel = crate::storage::save_image_bytes(&app.data_dir, svg_bytes, "svg").unwrap();
+        let svg_resolved = crate::storage::resolve_image_path(&app.data_dir, &svg_rel).unwrap();
+        paths.push(("svg", svg_resolved));
+        lines.push(format!("![svg]({svg_rel})"));
+
+        let body = lines.join("\n");
+        let id = app.ephemeral[0].id.clone();
+        app.persist_note_by_id(&id, &body);
+        app.sync_panes_to_notes();
+
+        let mut rt = test_runtime(app);
+
+        // Capture card rects immediately on the initial frame (before waiting for async decode).
+        let mut loading_rects = Vec::new();
+        let mut saw_loading = 0usize;
+        for (i, (label, _)) in paths.iter().enumerate() {
+            let key = format!("img-card-primary-{i}");
+            let info = element_info(&rt, &key);
+            assert!(
+                info.rect[3] > 0.0,
+                "expected positive loading card height for {label} ({key})"
+            );
+            if rt.find(&format!("img-loading-surface-primary-{i}")).is_some() {
+                saw_loading += 1;
+            }
+            loading_rects.push(info.rect);
+        }
+        assert!(
+            saw_loading > 0,
+            "expected at least one image to still be in loading state on the initial frame"
+        );
+
+        // Wait for every image to finish async decoding, then render a fresh frame.
+        for (_, p) in &paths {
+            let decoded = rt.state.images.get_or_load(p, 2.0);
+            decoded.wait().expect("image decode succeeded");
+        }
+        rt.update(|_, _| {});
+        rt.frame(0.5);
+
+        let max_img_w = (480.0_f32 - 68.0).clamp(180.0, 540.0);
+        for (i, (label, p)) in paths.iter().enumerate() {
+            let key = format!("img-card-primary-{i}");
+            let loaded = element_info(&rt, &key);
+            let dh = (loaded.rect[3] - loading_rects[i][3]).abs();
+            let dw = (loaded.rect[2] - loading_rects[i][2]).abs();
+            assert_eq!(
+                dh, 0.0,
+                "expected 0.0 px height shift for {label}: loading={} loaded={}",
+                loading_rects[i][3], loaded.rect[3]
+            );
+            assert_eq!(
+                dw, 0.0,
+                "expected 0.0 px width shift for {label}: loading={} loaded={}",
+                loading_rects[i][2], loaded.rect[2]
+            );
+            let surface = element_info(&rt, &format!("img-surface-primary-{i}"));
+            let (pw, ph) = rt.state.images.probe_dimensions(p).expect("probed dims");
+            let (expected_w, expected_h) = crate::ui::editor::compute_inline_image_card_layout(
+                pw as f32, ph as f32, max_img_w,
+            );
+            assert_eq!(
+                (surface.rect[3] - expected_h).abs(),
+                0.0,
+                "probed layout height mismatch for {label}: probed={expected_h} actual={}",
+                surface.rect[3]
+            );
+            assert_eq!(
+                (loaded.rect[2] - expected_w).abs(),
+                0.0,
+                "probed layout width mismatch for {label}: probed={expected_w} actual={}",
+                loaded.rect[2]
+            );
+        }
+
+        // Verify dims_cache caches reads and invalidates cleanly on file replacement.
+        let sample_path = &paths[3].1;
+        assert_eq!(rt.state.images.probe_dimensions(sample_path), Some((120, 80)));
+        let replacement_png = encode_rgba_to_png(300, 150, &vec![90u8; 300 * 150 * 4]);
+        std::fs::write(sample_path, &replacement_png).unwrap();
+        // Still returns cached value until invalidated.
+        assert_eq!(rt.state.images.probe_dimensions(sample_path), Some((120, 80)));
+        rt.state.images.invalidate(sample_path);
+        assert_eq!(rt.state.images.probe_dimensions(sample_path), Some((300, 150)));
+
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+        let _ = std::fs::remove_dir_all(&rt.state.data_dir);
     }
 }
