@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -31,10 +31,10 @@ use crate::integrations::{
     UpdateEvent, UpdateState, UrlAction, UrlActionOutcome, RELEASES_PAGE_URL,
 };
 use crate::storage::{
-    create_backup, format_image_markdown, import_image_file, insert_image_markdown,
-    is_supported_image_extension, is_supported_image_file, list_backups, remove_image_markdown,
-    restore_backup, save_image_bytes, should_auto_backup, NoteStore, MAX_IMAGE_BYTES,
-    SUPPORTED_IMAGE_EXTENSIONS,
+    create_backup, extract_managed_image_filenames, format_image_markdown, import_image_file,
+    insert_image_markdown, is_supported_image_extension, is_supported_image_file, list_backups,
+    remove_image_markdown, restore_backup, save_image_bytes, should_auto_backup, NoteStore,
+    IMAGES_DIR_NAME, MAX_IMAGE_BYTES, SUPPORTED_IMAGE_EXTENSIONS,
 };
 use crate::ui::editor::{
     apply_extension_result, apply_list_check_trigger, apply_slash_keyword_result,
@@ -58,10 +58,84 @@ use crate::ui::timer_view::{
 };
 use crate::ui::void_modal::{view_void_modal, VoidModalState};
 
+const INLINE_IMAGE_CACHE_CAPACITY: usize = 64;
+const FULL_IMAGE_CACHE_CAPACITY: usize = 8;
+
+fn scale_key(scale: f32) -> u32 {
+    let s = if scale.is_finite() { scale } else { 1.0 };
+    (s.max(1.0) * 100.0).round() as u32
+}
+
+struct LruImageMap {
+    entries: HashMap<(PathBuf, u32), (Image, u64)>,
+    tick: u64,
+    capacity: usize,
+}
+
+impl LruImageMap {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn get(&mut self, key: &(PathBuf, u32)) -> Option<Image> {
+        if self.entries.contains_key(key) {
+            let tick = self.next_tick();
+            if let Some((img, entry_tick)) = self.entries.get_mut(key) {
+                *entry_tick = tick;
+                return Some(img.clone());
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, key: (PathBuf, u32), img: Image) {
+        let tick = self.next_tick();
+        if let Some(slot) = self.entries.get_mut(&key) {
+            *slot = (img, tick);
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            if let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&lru_key);
+            } else {
+                break;
+            }
+        }
+        self.entries.insert(key, (img, tick));
+    }
+
+    fn remove_path(&mut self, path: &Path) -> Vec<Image> {
+        let mut removed = Vec::new();
+        self.entries.retain(|(p, _), (img, _)| {
+            if p == path {
+                removed.push(img.clone());
+                false
+            } else {
+                true
+            }
+        });
+        removed
+    }
+}
+
 pub struct AppImageCache {
     cache: ImageCache,
-    handles: Mutex<HashMap<PathBuf, Image>>,
-    full_handle: Mutex<Option<(PathBuf, Image)>>,
+    handles: Mutex<LruImageMap>,
+    full_handles: Mutex<LruImageMap>,
     pending: Mutex<Vec<Image>>,
     dims_cache: Mutex<HashMap<PathBuf, Option<(u32, u32)>>>,
 }
@@ -70,8 +144,8 @@ impl AppImageCache {
     pub fn new(waker: Waker) -> Self {
         Self {
             cache: ImageCache::new(waker),
-            handles: Mutex::new(HashMap::new()),
-            full_handle: Mutex::new(None),
+            handles: Mutex::new(LruImageMap::new(INLINE_IMAGE_CACHE_CAPACITY)),
+            full_handles: Mutex::new(LruImageMap::new(FULL_IMAGE_CACHE_CAPACITY)),
             pending: Mutex::new(Vec::new()),
             dims_cache: Mutex::new(HashMap::new()),
         }
@@ -94,7 +168,7 @@ impl AppImageCache {
     }
 
     fn track_if_pending(&self, img: &Image) {
-        if !img.is_ready() {
+        if !img.is_ready() && img.error().is_none() {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             let id = img.id();
             if !pending.iter().any(|p| p.id() == id) {
@@ -111,23 +185,23 @@ impl AppImageCache {
             return (false, false);
         }
         let before = pending.len();
-        pending.retain(|img| !img.is_ready());
+        pending.retain(|img| !img.is_ready() && img.error().is_none());
         let newly_ready = pending.len() < before;
         let still_pending = !pending.is_empty();
         (newly_ready, still_pending)
     }
 
     pub fn get_or_load(&self, path: &Path, scale: f32) -> Image {
+        let s_key = scale_key(scale);
+        let effective_scale = (s_key as f32) / 100.0;
+        let key = (path.to_path_buf(), s_key);
         let img = {
             let mut map = self.handles.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = map.get(path) {
-                existing.clone()
+            if let Some(existing) = map.get(&key) {
+                existing
             } else {
-                if map.len() >= 64 {
-                    map.clear();
-                }
-                let img = self.cache.file_scaled(path, 800.0, scale.max(1.0));
-                map.insert(path.to_path_buf(), img.clone());
+                let img = self.cache.file_scaled(path, 800.0, effective_scale);
+                map.insert(key, img.clone());
                 img
             }
         };
@@ -136,19 +210,16 @@ impl AppImageCache {
     }
 
     pub fn load_full(&self, path: &Path, scale: f32) -> Image {
+        let s_key = scale_key(scale);
+        let effective_scale = (s_key as f32) / 100.0;
+        let key = (path.to_path_buf(), s_key);
         let img = {
-            let mut slot = self.full_handle.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((cached_path, img)) = slot.as_ref() {
-                if cached_path == path {
-                    img.clone()
-                } else {
-                    let img = self.cache.file(path, 1600.0, scale.max(1.0));
-                    *slot = Some((path.to_path_buf(), img.clone()));
-                    img
-                }
+            let mut map = self.full_handles.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&key) {
+                existing
             } else {
-                let img = self.cache.file(path, 1600.0, scale.max(1.0));
-                *slot = Some((path.to_path_buf(), img.clone()));
+                let img = self.cache.file(path, 1600.0, effective_scale);
+                map.insert(key, img.clone());
                 img
             }
         };
@@ -160,16 +231,14 @@ impl AppImageCache {
         let mut removed_ids = Vec::new();
         {
             let mut map = self.handles.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(img) = map.remove(path) {
+            for img in map.remove_path(path) {
                 removed_ids.push(img.id());
             }
         }
         {
-            let mut slot = self.full_handle.lock().unwrap_or_else(|e| e.into_inner());
-            if slot.as_ref().is_some_and(|(p, _)| p == path) {
-                if let Some((_, img)) = slot.take() {
-                    removed_ids.push(img.id());
-                }
+            let mut map = self.full_handles.lock().unwrap_or_else(|e| e.into_inner());
+            for img in map.remove_path(path) {
+                removed_ids.push(img.id());
             }
         }
         if !removed_ids.is_empty() {
@@ -178,6 +247,66 @@ impl AppImageCache {
         }
         let mut dims = self.dims_cache.lock().unwrap_or_else(|e| e.into_inner());
         dims.remove(path);
+    }
+
+    #[cfg(test)]
+    fn inline_len(&self) -> usize {
+        self.handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
+    }
+
+    #[cfg(test)]
+    fn inline_contains(&self, path: &Path, scale: f32) -> bool {
+        let key = (path.to_path_buf(), scale_key(scale));
+        self.handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .contains_key(&key)
+    }
+
+    #[cfg(test)]
+    fn full_len(&self) -> usize {
+        self.full_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
+    }
+
+    #[cfg(test)]
+    fn full_contains(&self, path: &Path, scale: f32) -> bool {
+        let key = (path.to_path_buf(), scale_key(scale));
+        self.full_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .contains_key(&key)
+    }
+}
+
+fn collect_removed_managed_images(
+    old_content: &str,
+    new_content: &str,
+    out: &mut HashSet<String>,
+) {
+    if old_content == new_content || !old_content.contains("![") {
+        return;
+    }
+    let old_imgs = extract_managed_image_filenames(old_content);
+    if old_imgs.is_empty() {
+        return;
+    }
+    let new_imgs: HashSet<String> = extract_managed_image_filenames(new_content)
+        .into_iter()
+        .collect();
+    for fname in old_imgs {
+        if !new_imgs.contains(&fname) {
+            out.insert(fname);
+        }
     }
 }
 
@@ -287,6 +416,7 @@ pub struct RustNotesApp {
     bg_rx: Receiver<BackgroundWorkResult>,
     pending_bg_jobs: usize,
     pending_image_imports: usize,
+    protected_undo_images: HashSet<String>,
     pub top_chrome_hovered: bool,
     pub bottom_chrome_hovered: bool,
     pub export_menu_open: bool,
@@ -431,6 +561,7 @@ impl RustNotesApp {
             bg_rx,
             pending_bg_jobs: 0,
             pending_image_imports: 0,
+            protected_undo_images: HashSet::new(),
             top_chrome_hovered: false,
             bottom_chrome_hovered: false,
             export_menu_open: false,
@@ -457,6 +588,7 @@ impl RustNotesApp {
             debug_log: config.debug,
         };
         app.sync_panes_to_notes();
+        app.cleanup_orphan_images();
         Ok(app)
     }
 
@@ -671,6 +803,22 @@ impl RustNotesApp {
         selection: (usize, usize),
     ) {
         let note_id = self.pane_note_id(is_secondary);
+        {
+            let old_text = self
+                .ephemeral
+                .iter()
+                .find(|n| n.id == note_id)
+                .or_else(|| self.slotted.iter().find(|n| n.id == note_id))
+                .map(|n| n.content.as_str())
+                .unwrap_or("");
+            collect_removed_managed_images(old_text, &content, &mut self.protected_undo_images);
+            let pane_text = if is_secondary {
+                self.secondary_pane.edit.text.as_str()
+            } else {
+                self.primary_pane.edit.text.as_str()
+            };
+            collect_removed_managed_images(pane_text, &content, &mut self.protected_undo_images);
+        }
         self.persist_note_by_id(&note_id, &content);
         let pane = if is_secondary {
             &mut self.secondary_pane
@@ -785,10 +933,12 @@ impl RustNotesApp {
                 self.primary_pane.edit.text.as_str()
             };
             if let Some(n) = self.ephemeral.iter_mut().find(|n| n.id == note_id) {
+                collect_removed_managed_images(&n.content, new_text, &mut self.protected_undo_images);
                 n.content.clear();
                 n.content.push_str(new_text);
                 n.updated_at = Utc::now();
             } else if let Some(n) = self.slotted.iter_mut().find(|n| n.id == note_id) {
+                collect_removed_managed_images(&n.content, new_text, &mut self.protected_undo_images);
                 n.content.clear();
                 n.content.push_str(new_text);
                 n.updated_at = Utc::now();
@@ -1275,6 +1425,28 @@ impl RustNotesApp {
         }
     }
 
+    pub fn cleanup_orphan_images(&self) -> usize {
+        if self.pending_image_imports > 0 {
+            return 0;
+        }
+        let mut keep = HashSet::new();
+        for note in &self.ephemeral {
+            keep.extend(extract_managed_image_filenames(&note.content));
+        }
+        for note in &self.slotted {
+            keep.extend(extract_managed_image_filenames(&note.content));
+        }
+        for note in &self.void_notes_cache {
+            keep.extend(extract_managed_image_filenames(&note.content));
+        }
+        keep.extend(extract_managed_image_filenames(&self.primary_pane.edit.text));
+        keep.extend(extract_managed_image_filenames(
+            &self.secondary_pane.edit.text,
+        ));
+        keep.extend(self.protected_undo_images.iter().cloned());
+        crate::storage::cleanup_orphan_images(&self.data_dir, &keep)
+    }
+
     pub fn destroy_void_note(&mut self, id: &NoteId, now_secs: f64) {
         if self.store.destroy_from_void(id).unwrap_or(false) {
             self.void_notes_cache = self.store.list_void().unwrap_or_default();
@@ -1282,6 +1454,7 @@ impl RustNotesApp {
                 .void_modal
                 .selected_idx
                 .min(self.void_notes_cache.len().saturating_sub(1));
+            self.cleanup_orphan_images();
             self.show_toast("Permanently destroyed note", now_secs);
         }
     }
@@ -1291,6 +1464,7 @@ impl RustNotesApp {
         self.void_notes_cache.clear();
         self.void_modal.selected_idx = 0;
         self.void_modal.confirm_empty = false;
+        self.cleanup_orphan_images();
         self.show_toast(format!("Emptied {count} note(s) from The Void"), now_secs);
     }
 
@@ -3809,19 +3983,43 @@ fn view_image_lightbox(
     let fg = hex_to_color(&theme.type_main);
     let subtle = hex_to_color(&theme.type_subtle);
     let accent = hex_to_color(&theme.accent2_main);
+    let warn = Color::srgb_u8(217, 152, 48);
     let danger = Color::srgb_u8(215, 68, 76);
 
-    let full_img = images.load_full(&lb.path, scale);
+    let file_exists = lb.path.exists();
+    let full_img = file_exists.then(|| images.load_full(&lb.path, scale));
+    let decode_err = full_img
+        .as_ref()
+        .and_then(|img| img.error().map(|e| e.to_string()));
+    let is_ready = full_img
+        .as_ref()
+        .is_some_and(|img| img.is_ready() && img.error().is_none());
+    let filename = lb
+        .path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("image")
+        .to_owned();
+
     let panel_w = (win_w - 56.0).clamp(280.0, 960.0);
     let panel_h = (win_h - 64.0).clamp(220.0, 720.0);
     let img_area_h = (panel_h - 52.0).max(140.0);
 
-    let dim_suffix = full_img
-        .intrinsic_size()
-        .map(|[w, h]| format!(" · {}×{}", w.round() as u32, h.round() as u32))
-        .unwrap_or_default();
+    let dim_suffix = if is_ready {
+        full_img
+            .as_ref()
+            .and_then(Image::intrinsic_size)
+            .map(|[w, h]| format!(" · {}×{}", w.round() as u32, h.round() as u32))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
 
-    let img_for_copy = full_img.clone();
+    let img_for_copy = full_img
+        .as_ref()
+        .filter(|i| i.is_ready() && i.error().is_none())
+        .cloned();
+    let copy_is_loading = file_exists && decode_err.is_none() && !is_ready;
     let path_for_open = lb.path.clone();
     let path_for_ocr = lb.path.clone();
     let is_sec = lb.is_secondary;
@@ -3839,6 +4037,12 @@ fn view_image_lightbox(
             .hover(hover_bg)
             .cursor(Cursor::Pointer)
             .child(text(label).font(ui_text_style(11.5, true)).color(tint))
+    };
+
+    let close_bg = if theme.is_dark_theme {
+        Color::srgba_u8(255, 255, 255, 18)
+    } else {
+        hex_to_color(&theme.background_fade)
     };
 
     let header = row()
@@ -3864,8 +4068,14 @@ fn view_image_lightbox(
                 .child(
                     tool_btn("lightbox-copy", "Copy", fg, accent.alpha(0.16)).on_press(
                         move |s: &mut RustNotesApp, tx: &mut Tx| {
-                            tx.copy_image(&img_for_copy);
-                            s.show_toast("Copied image", tx.t());
+                            if let Some(img) = img_for_copy.as_ref() {
+                                tx.copy_image(img);
+                                s.show_toast("Copied image", tx.t());
+                            } else if copy_is_loading {
+                                s.show_toast("Image still loading", tx.t());
+                            } else {
+                                s.show_toast("Image unavailable", tx.t());
+                            }
                         },
                     ),
                 )
@@ -3894,13 +4104,191 @@ fn view_image_lightbox(
                     ),
                 )
                 .child(
-                    tool_btn("lightbox-close", "Close", subtle, accent.alpha(0.12)).on_press(
-                        |s: &mut RustNotesApp, tx: &mut Tx| {
+                    tool_btn("lightbox-close", "Close", fg, accent.alpha(0.18))
+                        .fill(close_bg)
+                        .border(1.0, border)
+                        .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
                             s.close_image_lightbox(tx);
-                        },
-                    ),
+                        }),
                 ),
         );
+
+    let canvas = if !file_exists || decode_err.is_some() {
+        let is_missing = !file_exists;
+        let badge_color = if is_missing { warn } else { danger };
+        let err_title = if is_missing {
+            "Missing image"
+        } else {
+            "Could not decode image"
+        };
+        let err_message = if is_missing {
+            "Image file not found on disk".to_owned()
+        } else {
+            decode_err.unwrap_or_else(|| "Failed to decode image".to_owned())
+        };
+        let path_for_retry = lb.path.clone();
+        let remove_range_err = lb.markdown_range.clone();
+        let err_card_w = (panel_w - 48.0).clamp(240.0, 420.0);
+
+        el()
+            .key("image-lightbox-canvas")
+            .w_full()
+            .h(img_area_h)
+            .padding(16.0)
+            .center()
+            .fill(well_bg)
+            .child(
+                col()
+                    .key("lightbox-error")
+                    .w(err_card_w)
+                    .padding(18.0)
+                    .gap(10.0)
+                    .items_center()
+                    .radius(10.0)
+                    .fill(panel_bg)
+                    .border(1.0, badge_color.alpha(0.55))
+                    .child(
+                        el()
+                            .size(32.0, 32.0)
+                            .radius(16.0)
+                            .center()
+                            .fill(badge_color.alpha(0.18))
+                            .border(1.0, badge_color.alpha(0.6))
+                            .child(text("!").font(ui_text_style(16.0, true)).color(badge_color)),
+                    )
+                    .child(text(err_title).font(ui_text_style(13.5, true)).color(fg))
+                    .child(
+                        text(filename)
+                            .font(ui_text_style(11.0, false).mono())
+                            .color(fg.alpha(0.82))
+                            .truncate(),
+                    )
+                    .child(
+                        text(err_message)
+                            .font(ui_text_style(11.5, false))
+                            .color(subtle)
+                            .wrap(),
+                    )
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .items_center()
+                            .child(
+                                el()
+                                    .key("lightbox-error-retry")
+                                    .role("button")
+                                    .label("Retry loading image")
+                                    .px(12.0)
+                                    .py(5.0)
+                                    .radius(6.0)
+                                    .fill(accent.alpha(0.16))
+                                    .border(1.0, accent.alpha(0.45))
+                                    .hover(accent.alpha(0.26))
+                                    .cursor(Cursor::Pointer)
+                                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                                        s.images.invalidate(&path_for_retry);
+                                        if path_for_retry.exists() {
+                                            s.show_toast("Retrying image…", tx.t());
+                                        } else {
+                                            s.show_toast("Image still missing", tx.t());
+                                        }
+                                    })
+                                    .child(
+                                        text("Retry").font(ui_text_style(11.5, true)).color(accent),
+                                    ),
+                            )
+                            .child(
+                                el()
+                                    .key("lightbox-error-remove")
+                                    .role("button")
+                                    .label("Remove broken image")
+                                    .px(12.0)
+                                    .py(5.0)
+                                    .radius(6.0)
+                                    .fill(danger.alpha(0.16))
+                                    .border(1.0, danger.alpha(0.45))
+                                    .hover(danger.alpha(0.26))
+                                    .cursor(Cursor::Pointer)
+                                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                                        s.remove_image_in_pane(
+                                            is_sec,
+                                            remove_range_err.clone(),
+                                            tx.t(),
+                                        );
+                                        s.focus_active_editor(tx);
+                                    })
+                                    .child(
+                                        text("Remove").font(ui_text_style(11.5, true)).color(danger),
+                                    ),
+                            ),
+                    ),
+            )
+    } else if !is_ready {
+        el()
+            .key("image-lightbox-canvas")
+            .w_full()
+            .h(img_area_h)
+            .padding(16.0)
+            .center()
+            .fill(well_bg)
+            .child(
+                col()
+                    .key("lightbox-status")
+                    .px(18.0)
+                    .py(12.0)
+                    .gap(4.0)
+                    .items_center()
+                    .radius(8.0)
+                    .fill(panel_bg)
+                    .border(1.0, border)
+                    .child(
+                        text("Loading image…")
+                            .font(ui_text_style(12.5, true))
+                            .color(fg),
+                    )
+                    .child(
+                        text(filename)
+                            .font(ui_text_style(10.5, false).mono())
+                            .color(subtle)
+                            .truncate(),
+                    ),
+            )
+    } else {
+        let ready_img = full_img.as_ref().expect("ready lightbox image");
+        let avail_w = (panel_w - 20.0).max(1.0);
+        let avail_h = (img_area_h - 20.0).max(1.0);
+        let effective_scale = if scale.is_finite() {
+            scale.max(1.0)
+        } else {
+            1.0
+        };
+        let (render_w, render_h) = match ready_img.intrinsic_size() {
+            Some([iw, ih]) if iw > 0.0 && ih > 0.0 => {
+                let nat_w = (iw / effective_scale).max(1.0);
+                let nat_h = (ih / effective_scale).max(1.0);
+                let fit_ratio = (avail_w / nat_w).min(avail_h / nat_h).min(1.0);
+                (
+                    (nat_w * fit_ratio).round().max(1.0),
+                    (nat_h * fit_ratio).round().max(1.0),
+                )
+            }
+            _ => (avail_w, avail_h),
+        };
+        el()
+            .key("image-lightbox-canvas")
+            .w_full()
+            .h(img_area_h)
+            .padding(10.0)
+            .center()
+            .fill(well_bg)
+            .child(
+                el()
+                    .key("image-lightbox-surface")
+                    .w(render_w)
+                    .h(render_h)
+                    .pixels_fit(ready_img.pixels(), SurfaceFit::Fit),
+            )
+    };
 
     let panel = col()
         .key("image-lightbox-panel")
@@ -3915,15 +4303,7 @@ fn view_image_lightbox(
         .on_press(|_: &mut RustNotesApp| {})
         .child(header)
         .child(el().w_full().h(1.0).fill(border))
-        .child(
-            el()
-                .key("image-lightbox-canvas")
-                .w_full()
-                .h(img_area_h)
-                .padding(10.0)
-                .fill(well_bg)
-                .pixels_fit(full_img.pixels(), SurfaceFit::Fit),
-        );
+        .child(canvas);
 
     el()
         .key("image-lightbox-backdrop")
@@ -5298,7 +5678,7 @@ mod tests {
         let resolved =
             crate::storage::resolve_image_path(&rt.state.data_dir, &doc.images[0].url).unwrap();
         assert!(resolved.exists());
-        let decoded = rt.state.images.get_or_load(&resolved, 1.0);
+        let decoded = rt.state.images.get_or_load(&resolved, 2.0);
         assert_eq!(decoded.wait().unwrap(), [64, 32]);
         rt.update(|_, _| {});
         rt.frame(0.4);
@@ -6224,6 +6604,300 @@ mod tests {
 
         assert!(rt.find("img-card-primary-0").is_some());
         assert!(rt.find("img-err-card-primary-0").is_none());
+
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+        let _ = std::fs::remove_dir_all(&rt.state.data_dir);
+    }
+
+    #[test]
+    fn app_image_cache_keys_by_scale_evicts_lru_only_and_invalidates_all_scales() {
+        let dir = std::env::temp_dir().join(format!("rustnotes-cache-lru-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = AppImageCache::new(Arc::new(|| {}));
+
+        // 1. Scale keying: 1.0 vs 2.0 are stored under distinct cache keys for both inline and full.
+        let p0 = dir.join("img-0.png");
+        let png_small = encode_rgba_to_png(16, 16, &vec![90u8; 16 * 16 * 4]);
+        std::fs::write(&p0, &png_small).unwrap();
+
+        assert_eq!(scale_key(1.0), 100);
+        assert_eq!(scale_key(2.0), 200);
+        assert_eq!(scale_key(0.5), 100);
+
+        let inline_1x = cache.get_or_load(&p0, 1.0);
+        let inline_2x = cache.get_or_load(&p0, 2.0);
+        assert_ne!(inline_1x.id(), inline_2x.id());
+        assert_eq!(cache.inline_len(), 2);
+        assert!(cache.inline_contains(&p0, 1.0));
+        assert!(cache.inline_contains(&p0, 2.0));
+        assert_eq!(cache.get_or_load(&p0, 1.0).id(), inline_1x.id());
+        assert_eq!(cache.get_or_load(&p0, 2.0).id(), inline_2x.id());
+
+        let _full_1x = cache.load_full(&p0, 1.0);
+        let _full_2x = cache.load_full(&p0, 2.0);
+        assert_eq!(cache.full_len(), 2);
+        assert!(cache.full_contains(&p0, 1.0));
+        assert!(cache.full_contains(&p0, 2.0));
+
+        // Invalidate removes ALL scales from both inline and full caches so modified files reload.
+        drop(inline_1x);
+        drop(inline_2x);
+        drop(_full_1x);
+        drop(_full_2x);
+        cache.invalidate(&p0);
+        assert_eq!(cache.inline_len(), 0);
+        assert_eq!(cache.full_len(), 0);
+        assert!(!cache.inline_contains(&p0, 1.0));
+        assert!(!cache.inline_contains(&p0, 2.0));
+        assert!(!cache.full_contains(&p0, 1.0));
+        assert!(!cache.full_contains(&p0, 2.0));
+
+        let png_resized = encode_rgba_to_png(40, 24, &vec![120u8; 40 * 24 * 4]);
+        std::fs::write(&p0, &png_resized).unwrap();
+        assert_eq!(cache.get_or_load(&p0, 2.0).wait().unwrap(), [40, 24]);
+
+        // 2. Inline cache true LRU eviction at capacity 64 (evicts LRU only, preserves MRU).
+        let inline_cache = AppImageCache::new(Arc::new(|| {}));
+        for i in 0..INLINE_IMAGE_CACHE_CAPACITY {
+            let p = dir.join(format!("inline-{i}.png"));
+            let _ = inline_cache.get_or_load(&p, 1.0);
+        }
+        assert_eq!(inline_cache.inline_len(), INLINE_IMAGE_CACHE_CAPACITY);
+        // Touch entry 0 so entry 1 becomes the LRU.
+        let _ = inline_cache.get_or_load(&dir.join("inline-0.png"), 1.0);
+        // Inserting one more evicts ONLY entry 1 (preserving entry 0 and the other 62 entries).
+        let extra_path = dir.join("inline-extra.png");
+        let _ = inline_cache.get_or_load(&extra_path, 1.0);
+        assert_eq!(inline_cache.inline_len(), INLINE_IMAGE_CACHE_CAPACITY);
+        assert!(!inline_cache.inline_contains(&dir.join("inline-1.png"), 1.0));
+        assert!(inline_cache.inline_contains(&dir.join("inline-0.png"), 1.0));
+        assert!(inline_cache.inline_contains(&dir.join("inline-2.png"), 1.0));
+        assert!(inline_cache.inline_contains(&dir.join("inline-63.png"), 1.0));
+        assert!(inline_cache.inline_contains(&extra_path, 1.0));
+
+        // 3. Full-res cache true LRU eviction at capacity 8.
+        let full_cache = AppImageCache::new(Arc::new(|| {}));
+        for i in 0..FULL_IMAGE_CACHE_CAPACITY {
+            let p = dir.join(format!("full-{i}.png"));
+            let _ = full_cache.load_full(&p, 2.0);
+        }
+        assert_eq!(full_cache.full_len(), FULL_IMAGE_CACHE_CAPACITY);
+        // Touch entry 0 so entry 1 becomes LRU.
+        let _ = full_cache.load_full(&dir.join("full-0.png"), 2.0);
+        let full_extra = dir.join("full-extra.png");
+        let _ = full_cache.load_full(&full_extra, 2.0);
+        assert_eq!(full_cache.full_len(), FULL_IMAGE_CACHE_CAPACITY);
+        assert!(!full_cache.full_contains(&dir.join("full-1.png"), 2.0));
+        assert!(full_cache.full_contains(&dir.join("full-0.png"), 2.0));
+        assert!(full_cache.full_contains(&dir.join("full-7.png"), 2.0));
+        assert!(full_cache.full_contains(&full_extra, 2.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphan_image_cleanup_preserves_active_slotted_void_and_undo_images() {
+        let dir = std::env::temp_dir().join(format!("rustnotes-orphan-gc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("notes.db");
+        let png = encode_rgba_to_png(16, 16, &vec![100u8; 16 * 16 * 4]);
+
+        let write_img = |name: &str| {
+            let images_dir = dir.join(IMAGES_DIR_NAME);
+            std::fs::create_dir_all(&images_dir).unwrap();
+            let path = images_dir.join(name);
+            std::fs::write(&path, &png).unwrap();
+            path
+        };
+
+        let store = NoteStore::open(&db_path).unwrap();
+        let mut app = RustNotesApp::from_store(
+            store,
+            AppLaunchConfig {
+                data_dir: dir.clone(),
+                custom_data_dir: None,
+                demo: false,
+                debug: false,
+                auto_update_check: false,
+                exit_after_ms: None,
+                ipc_rx: None,
+            },
+        )
+        .unwrap();
+
+        let p_eph = write_img("img-eph.png");
+        let p_slot = write_img("img-slot.png");
+        let p_void_one = write_img("img-void-one.png");
+        let p_void_two = write_img("img-void-two.png");
+        let p_undo = write_img("img-undo.png");
+        let p_orphan = write_img("img-orphan.png");
+        let p_tmp = write_img(".img-inflight.png.abc.tmp");
+
+        // Reference images in active ephemeral, slotted, and two notes destined for The Void.
+        let eph_id = app.ephemeral[0].id.clone();
+        let eph_text = "Active\n![a](images/img-eph.png)\n![u](images/img-undo.png)\n";
+        app.persist_note_by_id(&eph_id, eph_text);
+        app.sync_panes_to_notes();
+
+        let slot_id = app.slotted[0].id.clone();
+        app.persist_note_by_id(&slot_id, "Slot\n![s](images/img-slot.png)");
+
+        let void_note_1 = app
+            .store
+            .create_ephemeral("Void 1\n![v1](images/img-void-one.png)")
+            .unwrap();
+        let void_note_2 = app
+            .store
+            .create_ephemeral("Void 2\n![v2](images/img-void-two.png)")
+            .unwrap();
+        app.store.delete_to_void(&void_note_1.id).unwrap();
+        app.store.delete_to_void(&void_note_2.id).unwrap();
+        app.void_notes_cache = app.store.list_void().unwrap();
+
+        // Remove `img-undo.png` from the active note -> protected for Cmd+Z undo.
+        let undo_start = eph_text.find("![u]").unwrap();
+        let undo_end = undo_start + "![u](images/img-undo.png)".len();
+        app.remove_image_in_pane(false, undo_start..undo_end, 1.0);
+        assert!(!app.ephemeral[0].content.contains("img-undo.png"));
+
+        // While an image import is in flight, orphan GC does nothing.
+        app.pending_image_imports = 1;
+        assert_eq!(app.cleanup_orphan_images(), 0);
+        assert!(p_orphan.exists());
+        app.pending_image_imports = 0;
+
+        // Running GC deletes ONLY `img-orphan.png`.
+        assert_eq!(app.cleanup_orphan_images(), 1);
+        assert!(!p_orphan.exists());
+        assert!(p_eph.exists());
+        assert!(p_slot.exists());
+        assert!(p_void_one.exists());
+        assert!(p_void_two.exists());
+        assert!(p_undo.exists());
+        assert!(p_tmp.exists());
+
+        // Destroying Void note 1 cleans up `img-void-one.png` while preserving everything else.
+        app.destroy_void_note(&void_note_1.id, 2.0);
+        assert!(!p_void_one.exists());
+        assert!(p_void_two.exists());
+        assert!(p_eph.exists());
+        assert!(p_slot.exists());
+        assert!(p_undo.exists());
+
+        // Emptying Void cleans up `img-void-two.png` while still preserving undo-protected image.
+        app.empty_void_all(3.0);
+        assert!(!p_void_two.exists());
+        assert!(p_eph.exists());
+        assert!(p_slot.exists());
+        assert!(p_undo.exists());
+
+        // Startup GC (`from_store`) cleans up images no longer referenced anywhere (including
+        // `img-undo.png` across sessions) while keeping ephemeral and slotted images.
+        drop(app);
+        let p_startup_orphan = write_img("img-startup-orphan.png");
+        let store2 = NoteStore::open(&db_path).unwrap();
+        let _app2 = RustNotesApp::from_store(
+            store2,
+            AppLaunchConfig {
+                data_dir: dir.clone(),
+                custom_data_dir: None,
+                demo: false,
+                debug: false,
+                auto_update_check: false,
+                exit_after_ms: None,
+                ipc_rx: None,
+            },
+        )
+        .unwrap();
+        assert!(!p_startup_orphan.exists());
+        assert!(!p_undo.exists());
+        assert!(p_eph.exists());
+        assert!(p_slot.exists());
+        assert!(p_tmp.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lightbox_renders_error_states_for_missing_and_corrupt_images_without_upscaling() {
+        let mut app = test_app();
+        let id = app.ephemeral[0].id.clone();
+        let note_text = "Inspect:\n![shot](images/lightbox-check.png)\n";
+        let md_start = note_text.find("![").unwrap();
+        let md_end = note_text.find(".png)").unwrap() + ".png)".len();
+        app.persist_note_by_id(&id, note_text);
+        app.sync_panes_to_notes();
+
+        let img_dir = app.data_dir.join(IMAGES_DIR_NAME);
+        std::fs::create_dir_all(&img_dir).unwrap();
+        let img_path = img_dir.join("lightbox-check.png");
+
+        app.open_image_lightbox(LightboxImage {
+            path: img_path.clone(),
+            alt: "shot".into(),
+            is_secondary: false,
+            markdown_range: md_start..md_end,
+        });
+
+        let mut rt = test_runtime(app);
+        rt.enable_key_warnings();
+        rt.frame(0.1);
+
+        // 1. Missing image on disk -> centered error panel with Retry & Remove.
+        assert!(rt.find("image-lightbox-panel").is_some());
+        assert!(rt.find("lightbox-error").is_some());
+        assert!(rt.find("lightbox-error-retry").is_some());
+        assert!(rt.find("lightbox-error-remove").is_some());
+        assert!(rt.find("image-lightbox-surface").is_none());
+
+        rt.click("lightbox-error-retry");
+        rt.frame(0.15);
+        assert_eq!(
+            rt.state.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Image still missing")
+        );
+
+        // 2. Corrupt file on disk -> decode error renders `lightbox-error` without panic.
+        let (rx, ry) = rt
+            .find("lightbox-error-retry")
+            .expect("missing retry button center");
+        std::fs::write(&img_path, b"corrupt-bytes").unwrap();
+        primary_click_at(&mut rt, rx, ry);
+        assert_eq!(
+            rt.state.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Retrying image…")
+        );
+        let _ = rt.state.images.load_full(&img_path, 2.0).wait();
+        rt.update(|_, _| {});
+        rt.frame(0.2);
+        assert!(rt.find("lightbox-error").is_some());
+        assert!(rt.find("lightbox-error-retry").is_some());
+        assert!(rt.find("image-lightbox-surface").is_none());
+
+        // 3. Valid small PNG (160x100) -> recovers and renders at native logical size (80x50 at 2x),
+        // without blur-upscaling to the full lightbox canvas width.
+        rt.state.toast = None;
+        let png = encode_rgba_to_png(160, 100, &vec![180u8; 160 * 100 * 4]);
+        std::fs::write(&img_path, &png).unwrap();
+        rt.click("lightbox-error-retry");
+        rt.frame(0.25);
+        assert_eq!(
+            rt.state.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Retrying image…")
+        );
+        assert_eq!(
+            rt.state.images.load_full(&img_path, 2.0).wait().unwrap(),
+            [160, 100]
+        );
+        rt.update(|_, _| {});
+        rt.frame(0.3);
+
+        assert!(rt.find("lightbox-error").is_none());
+        let surface = element_info(&rt, "image-lightbox-surface");
+        assert_eq!(surface.rect[2].round(), 80.0);
+        assert_eq!(surface.rect[3].round(), 50.0);
 
         assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
         assert!(rt.live_only_warnings().is_empty());

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
@@ -244,6 +245,38 @@ pub fn validate_managed_image_filename(filename: &str) -> bool {
     ) && is_supported_image_file(p)
 }
 
+/// Delete unreferenced managed image files inside `data_dir/images/`.
+///
+/// Only regular files whose filenames pass `validate_managed_image_filename` and are not in
+/// `keep_filenames` are deleted. Subdirectories, `.tmp` files, and unrelated files are untouched.
+pub fn cleanup_orphan_images(data_dir: &Path, keep_filenames: &HashSet<String>) -> usize {
+    let images_dir = data_dir.join(IMAGES_DIR_NAME);
+    let Ok(entries) = fs::read_dir(&images_dir) else {
+        return 0;
+    };
+    let mut deleted = 0usize;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !validate_managed_image_filename(&name) {
+            continue;
+        }
+        if keep_filenames.contains(&name) {
+            continue;
+        }
+        if fs::remove_file(entry.path()).is_ok() {
+            deleted += 1;
+        }
+    }
+    deleted
+}
 /// Extract unique managed image filenames (`img-...png`) referenced via Markdown `![alt](images/...)`.
 pub fn extract_managed_image_filenames(content: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -1198,6 +1231,37 @@ mod tests {
             probe_image_dimensions(&write_temp_file(&dir, "bad.jpg", &[0xFF, 0xD8, 0xFF, 0xD9])),
             None
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_orphan_images_deletes_only_unreferenced_managed_images() {
+        let dir = std::env::temp_dir().join(format!("rustnotes-gc-test-{}", Uuid::new_v4()));
+        // Missing images directory returns 0 without error
+        assert_eq!(cleanup_orphan_images(&dir, &HashSet::new()), 0);
+
+        let images_dir = dir.join(IMAGES_DIR_NAME);
+        fs::create_dir_all(images_dir.join("nested")).unwrap();
+
+        let keep_png = write_temp_file(&images_dir, "img-keep.png", b"keep");
+        let orphan_png = write_temp_file(&images_dir, "img-orphan.png", b"orphan");
+        let orphan_jpg = write_temp_file(&images_dir, "img-orphan2.jpg", b"orphan2");
+        let tmp_file = write_temp_file(&images_dir, ".img-keep.png.abc.tmp", b"tmp");
+        let txt_file = write_temp_file(&images_dir, "readme.txt", b"text");
+        let nested_png = write_temp_file(&images_dir.join("nested"), "img-sub.png", b"sub");
+
+        let mut keep = HashSet::new();
+        keep.insert("img-keep.png".to_owned());
+
+        let deleted = cleanup_orphan_images(&dir, &keep);
+        assert_eq!(deleted, 2);
+        assert!(keep_png.exists());
+        assert!(!orphan_png.exists());
+        assert!(!orphan_jpg.exists());
+        assert!(tmp_file.exists());
+        assert!(txt_file.exists());
+        assert!(nested_png.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
