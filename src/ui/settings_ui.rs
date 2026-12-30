@@ -1632,8 +1632,7 @@ fn view_tab_notes(
                     .items_center()
                     .child(action_btn("set-open-void", "Open The Void", false, c, |s, _| {
                         s.settings_ui.open = false;
-                        s.void_notes_cache = s.store.list_void().unwrap_or_default();
-                        s.void_modal.open = true;
+                        s.open_void_modal();
                     })),
             ],
         ))

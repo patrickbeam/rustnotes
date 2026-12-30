@@ -16,7 +16,7 @@ use rune::{
 
 use crate::domain::{
     ColorMode, ExportDestination, KeywordKind, Note, NoteId, NoteSpace, Settings, SlotIndex,
-    VoidNote,
+    TextSize, VoidNote,
 };
 use crate::engine::autopaste::AutoPasteState;
 use crate::engine::find::{replace_all, replace_one};
@@ -157,11 +157,24 @@ impl AppImageCache {
     }
 
     pub fn invalidate(&self, path: &Path) {
-        let mut map = self.handles.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(path);
-        let mut slot = self.full_handle.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.as_ref().is_some_and(|(p, _)| p == path) {
-            *slot = None;
+        let mut removed_ids = Vec::new();
+        {
+            let mut map = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(img) = map.remove(path) {
+                removed_ids.push(img.id());
+            }
+        }
+        {
+            let mut slot = self.full_handle.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_some_and(|(p, _)| p == path) {
+                if let Some((_, img)) = slot.take() {
+                    removed_ids.push(img.id());
+                }
+            }
+        }
+        if !removed_ids.is_empty() {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.retain(|p| !removed_ids.contains(&p.id()));
         }
         let mut dims = self.dims_cache.lock().unwrap_or_else(|e| e.into_inner());
         dims.remove(path);
@@ -959,11 +972,16 @@ impl RustNotesApp {
     /// Step toward newer notes (`Cmd+[`). Stepping past index 0 creates a fresh note if note 0 has text.
     pub fn step_newer_or_create(&mut self) {
         self.flush_dirty_notes();
-        if self.viewing_slotted && !self.settings.split_screen {
+        if (self.viewing_slotted && !self.settings.split_screen)
+            || (self.settings.split_screen && self.active_pane_is_secondary)
+        {
             let cur = self.active_slot.get();
             let prev = if cur == 0 { 8 } else { cur - 1 };
             self.active_slot = SlotIndex::new(prev).unwrap();
             self.sync_panes_to_notes();
+            if self.find_bar.open {
+                self.recompute_find_matches();
+            }
             return;
         }
 
@@ -1006,10 +1024,15 @@ impl RustNotesApp {
     /// If already on the last page and it has text, starts a fresh blank ephemeral note at the end.
     pub fn step_older_or_create(&mut self) {
         self.flush_dirty_notes();
-        if self.viewing_slotted && !self.settings.split_screen {
+        if (self.viewing_slotted && !self.settings.split_screen)
+            || (self.settings.split_screen && self.active_pane_is_secondary)
+        {
             let next = (self.active_slot.get() + 1) % 9;
             self.active_slot = SlotIndex::new(next).unwrap();
             self.sync_panes_to_notes();
+            if self.find_bar.open {
+                self.recompute_find_matches();
+            }
             return;
         }
 
@@ -1075,11 +1098,21 @@ impl RustNotesApp {
 
     pub fn swap_space(&mut self) {
         self.flush_dirty_notes();
+        if self.settings.split_screen {
+            self.active_pane_is_secondary = !self.active_pane_is_secondary;
+            if self.find_bar.open {
+                self.recompute_find_matches();
+            }
+            return;
+        }
         if !self.viewing_slotted {
             self.cleanup_empty_current_ephemeral();
         }
         self.viewing_slotted = !self.viewing_slotted;
         self.sync_panes_to_notes();
+        if self.find_bar.open {
+            self.recompute_find_matches();
+        }
     }
 
     pub fn select_slot(&mut self, slot: SlotIndex, tx: &mut Tx) {
@@ -1220,11 +1253,24 @@ impl RustNotesApp {
         true
     }
 
+    pub fn open_void_modal(&mut self) {
+        self.export_menu_open = false;
+        self.void_notes_cache = self.store.list_void().unwrap_or_default();
+        self.void_modal.open = true;
+        self.void_modal.confirm_empty = false;
+        self.void_modal.selected_idx = 0;
+    }
+
     pub fn restore_from_void(&mut self, id: &NoteId, now_secs: f64) {
         if self.store.restore_from_void(id).ok().flatten().is_some() {
             self.reload_notes();
             self.open_note_by_id(id);
+            self.void_modal.selected_idx = self
+                .void_modal
+                .selected_idx
+                .min(self.void_notes_cache.len().saturating_sub(1));
             self.void_modal.open = false;
+            self.void_modal.confirm_empty = false;
             self.show_toast("Restored note from The Void", now_secs);
         }
     }
@@ -1232,6 +1278,10 @@ impl RustNotesApp {
     pub fn destroy_void_note(&mut self, id: &NoteId, now_secs: f64) {
         if self.store.destroy_from_void(id).unwrap_or(false) {
             self.void_notes_cache = self.store.list_void().unwrap_or_default();
+            self.void_modal.selected_idx = self
+                .void_modal
+                .selected_idx
+                .min(self.void_notes_cache.len().saturating_sub(1));
             self.show_toast("Permanently destroyed note", now_secs);
         }
     }
@@ -1239,6 +1289,7 @@ impl RustNotesApp {
     pub fn empty_void_all(&mut self, now_secs: f64) {
         let count = self.store.empty_void().unwrap_or(0);
         self.void_notes_cache.clear();
+        self.void_modal.selected_idx = 0;
         self.void_modal.confirm_empty = false;
         self.show_toast(format!("Emptied {count} note(s) from The Void"), now_secs);
     }
@@ -2520,6 +2571,7 @@ pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool 
         }
         if s.export_menu_open {
             s.export_menu_open = false;
+            s.focus_active_editor(tx);
             return true;
         }
         if s.timer_ui.fullscreen {
@@ -2539,8 +2591,50 @@ pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool 
         return false;
     }
 
-    // While a full modal, lightbox, or fullscreen timer is open, block global note shortcuts
-    if s.lightbox_image.is_some() || s.settings_ui.open || s.void_modal.open || s.timer_ui.fullscreen {
+    // While a lightbox or fullscreen timer is open, block global note shortcuts
+    if s.lightbox_image.is_some() || s.timer_ui.fullscreen {
+        return false;
+    }
+    if s.settings_ui.open {
+        if ev.is_command(',') && !ev.mods.shift && !ev.mods.alt {
+            s.settings_ui.open = false;
+            s.focus_active_editor(tx);
+            return true;
+        }
+        return false;
+    }
+    if s.void_modal.open {
+        if !s.void_notes_cache.is_empty() {
+            let max_idx = s.void_notes_cache.len() - 1;
+            s.void_modal.selected_idx = s.void_modal.selected_idx.min(max_idx);
+            match ev.key {
+                Key::Down if ev.mods.is_empty() => {
+                    s.void_modal.selected_idx = (s.void_modal.selected_idx + 1).min(max_idx);
+                    return true;
+                }
+                Key::Up if ev.mods.is_empty() => {
+                    s.void_modal.selected_idx = s.void_modal.selected_idx.saturating_sub(1);
+                    return true;
+                }
+                Key::Enter if ev.mods.is_empty() => {
+                    let id = s.void_notes_cache[s.void_modal.selected_idx].id.clone();
+                    s.restore_from_void(&id, now_secs);
+                    s.void_modal.selected_idx = s
+                        .void_modal
+                        .selected_idx
+                        .min(s.void_notes_cache.len().saturating_sub(1));
+                    if s.void_notes_cache.is_empty() {
+                        s.void_modal.open = false;
+                    }
+                    if !s.void_modal.open {
+                        s.void_modal.confirm_empty = false;
+                        s.focus_active_editor(tx);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
         return false;
     }
     if s.confirm_delete_id.is_some() {
@@ -2550,9 +2644,17 @@ pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool 
         return true;
     }
     if s.search_pane.open {
-        if ev.is_command('f') && !ev.mods.shift {
+        if ev.is_command('f') && !ev.mods.alt {
             s.search_pane.close();
-            s.focus_active_editor(tx);
+            if ev.mods.shift {
+                s.export_menu_open = false;
+                let sel = s.selected_text_in_active_pane();
+                s.find_bar.open_bar(sel);
+                s.recompute_find_matches();
+                tx.focus(FIND_INPUT_KEY, false);
+            } else {
+                s.focus_active_editor(tx);
+            }
             return true;
         }
         return handle_search_pane_key(s, ev, tx);
@@ -2560,6 +2662,16 @@ pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool 
 
     if ev.mods.alt {
         return false;
+    }
+
+    // Cmd/Ctrl+G / Cmd/Ctrl+Shift+G step Find matches while Find bar is open
+    if s.find_bar.open && ev.is_command('g') {
+        if ev.mods.shift {
+            s.find_step_prev();
+        } else {
+            s.find_step_next();
+        }
+        return true;
     }
 
     // Cmd/Ctrl+Shift+I insert image from file
@@ -2640,11 +2752,13 @@ pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool 
     if ev.is_command('f') {
         s.export_menu_open = false;
         if ev.mods.shift {
+            s.search_pane.close();
             let sel = s.selected_text_in_active_pane();
             s.find_bar.open_bar(sel);
             s.recompute_find_matches();
             tx.focus(FIND_INPUT_KEY, false);
         } else {
+            s.find_bar.close();
             s.search_pane.open_pane(s.viewing_slotted);
             tx.focus(SEARCH_INPUT_KEY, false);
         }
@@ -2662,7 +2776,7 @@ pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool 
         return true;
     }
 
-    // Cmd++ / Cmd+= / Cmd+- adjust font size
+    // Cmd++ / Cmd+= / Cmd+- / Cmd+0 adjust or reset font size
     if ev.is_command('+') || ev.is_command('=') {
         s.settings.increase_text_size();
         s.save_settings();
@@ -2671,6 +2785,12 @@ pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool 
     if ev.is_command('-') {
         s.settings.decrease_text_size();
         s.save_settings();
+        return true;
+    }
+    if ev.is_command('0') && !ev.mods.shift {
+        s.settings.text_size = TextSize::default();
+        s.save_settings();
+        s.show_toast("Text size reset", now_secs);
         return true;
     }
 
@@ -2793,19 +2913,58 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
             s.cmd_held,
         );
 
-        let slot_wrapped = el()
+        let eph_accent = hex_to_color(&eph_theme.accent2_main);
+        let slot_accent = hex_to_color(&slot_theme.accent1_main);
+        let active_indicator = |accent: Color| {
+            el()
+                .key("pane-active-indicator")
+                .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                .h(2.5)
+                .fill(accent)
+        };
+
+        let mut eph_wrapped = el()
+            .key("split-eph-wrap")
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .border(
+                1.0,
+                if !s.active_pane_is_secondary {
+                    eph_accent.alpha(0.32)
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
+            .child(eph_pane);
+        if !s.active_pane_is_secondary {
+            eph_wrapped = eph_wrapped.child(active_indicator(eph_accent));
+        }
+
+        let mut slot_wrapped = el()
             .key("split-slot-wrap")
             .grow(1.0)
             .min_w(0.0)
             .min_h(0.0)
+            .border(
+                1.0,
+                if s.active_pane_is_secondary {
+                    slot_accent.alpha(0.38)
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
             .child(slot_pane)
             .child(
                 el()
                     .key("split-slot-stripe")
                     .pin(None, Some(0.0), Some(0.0), Some(0.0))
                     .w(3.0)
-                    .fill(hex_to_color(&slot_theme.accent1_main).alpha(0.6)),
+                    .fill(slot_accent.alpha(0.6)),
             );
+        if s.active_pane_is_secondary {
+            slot_wrapped = slot_wrapped.child(active_indicator(slot_accent));
+        }
 
         if s.settings.split_horizontally {
             row()
@@ -2813,7 +2972,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .child(el().grow(1.0).min_w(0.0).min_h(0.0).child(eph_pane))
+                .child(eph_wrapped)
                 .child(el().w(1.0).h_full().fill(hairline))
                 .child(slot_wrapped)
         } else {
@@ -2822,9 +2981,9 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .child(el().w_full().grow(1.0).min_h(0.0).child(eph_pane))
+                .child(eph_wrapped.w_full())
                 .child(el().w_full().h(1.0).fill(hairline))
-                .child(slot_wrapped)
+                .child(slot_wrapped.w_full())
         }
     } else {
         let note = if s.viewing_slotted {
@@ -3104,10 +3263,12 @@ fn view_top_chrome(
                 |s: &mut RustNotesApp, tx: &mut Tx| {
                     s.swap_space();
                     s.slot_bar.touch(tx.t());
+                    s.focus_active_editor(tx);
                 },
             ),
         )
         .child(top_btn("top-btn-search", "Search", false).on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+            s.find_bar.close();
             s.search_pane.open_pane(s.viewing_slotted);
             tx.focus(SEARCH_INPUT_KEY, false);
         }));
@@ -3129,8 +3290,7 @@ fn view_top_chrome(
     }
     let right = right
         .child(top_btn("top-btn-void", "Void", false).on_press(|s: &mut RustNotesApp| {
-            s.void_notes_cache = s.store.list_void().unwrap_or_default();
-            s.void_modal.open = true;
+            s.open_void_modal();
         }))
         .child(top_btn("top-btn-settings", "Settings", false).on_press(|s: &mut RustNotesApp| {
             s.open_settings();
@@ -3353,6 +3513,7 @@ fn view_bottom_chrome(s: &RustNotesApp, theme: &ThemePalette) -> El {
             .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
                 s.toggle_split_screen();
                 s.slot_bar.touch(tx.t());
+                s.focus_active_editor(tx);
             }),
         );
 
@@ -3408,8 +3569,11 @@ fn view_bottom_chrome(s: &RustNotesApp, theme: &ThemePalette) -> El {
 
     let right = right.child(
         circle_btn("bot-btn-export", "^", "Export & Actions", s.export_menu_open).on_press(
-            |s: &mut RustNotesApp| {
+            |s: &mut RustNotesApp, tx: &mut Tx| {
                 s.export_menu_open = !s.export_menu_open;
+                if !s.export_menu_open {
+                    s.focus_active_editor(tx);
+                }
             },
         ),
     );
@@ -3531,11 +3695,13 @@ fn view_export_popup(s: &RustNotesApp, theme: &ThemePalette, hairline: Color) ->
             el()
                 .key("export-popup-backdrop")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .on_background_press(|s: &mut RustNotesApp| {
+                .on_background_press(|s: &mut RustNotesApp, tx: &mut Tx| {
                     s.export_menu_open = false;
+                    s.focus_active_editor(tx);
                 })
-                .on_secondary_press(|s: &mut RustNotesApp, _, _| {
+                .on_secondary_press(|s: &mut RustNotesApp, _, tx: &mut Tx| {
                     s.export_menu_open = false;
+                    s.focus_active_editor(tx);
                 }),
         )
         .child(menu)
@@ -5679,6 +5845,385 @@ mod tests {
         assert_eq!(rt.state.images.probe_dimensions(sample_path), Some((120, 80)));
         rt.state.images.invalidate(sample_path);
         assert_eq!(rt.state.images.probe_dimensions(sample_path), Some((300, 150)));
+
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+        let _ = std::fs::remove_dir_all(&rt.state.data_dir);
+    }
+
+    #[test]
+    fn find_bar_cmd_g_stepping_and_search_find_mutual_exclusion() {
+        let mut app = test_app();
+        let id = app.ephemeral[0].id.clone();
+        app.persist_note_by_id(&id, "alpha beta alpha gamma alpha");
+        app.sync_panes_to_notes();
+
+        let mut rt = test_runtime(app);
+        rt.enable_key_warnings();
+        rt.frame(0.1);
+
+        // Cmd+Shift+F opens Find bar
+        rt.key(KeyEvent {
+            key: Key::Command('f'),
+            mods: Mods {
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.2);
+        assert!(rt.state.find_bar.open);
+        assert!(!rt.state.search_pane.open);
+
+        // Populate pattern and recompute matches
+        rt.update(|s, _| {
+            s.find_bar.pattern_edit.replace_text("alpha");
+            s.recompute_find_matches();
+        });
+        rt.frame(0.25);
+        assert_eq!(rt.state.find_bar.matches.len(), 3);
+        assert_eq!(rt.state.find_bar.active_match_idx, 0);
+
+        // Cmd+G steps forward through matches
+        rt.key(KeyEvent {
+            key: Key::Command('g'),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.3);
+        assert_eq!(rt.state.find_bar.active_match_idx, 1);
+
+        rt.key(KeyEvent {
+            key: Key::Command('g'),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.35);
+        assert_eq!(rt.state.find_bar.active_match_idx, 2);
+
+        // Cmd+Shift+G steps backward
+        rt.key(KeyEvent {
+            key: Key::Command('g'),
+            mods: Mods {
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.4);
+        assert_eq!(rt.state.find_bar.active_match_idx, 1);
+
+        // Cmd+F while Find is open closes Find and opens Search
+        rt.key(KeyEvent {
+            key: Key::Command('f'),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.45);
+        assert!(rt.state.search_pane.open);
+        assert!(!rt.state.find_bar.open);
+
+        // Cmd+Shift+F while Search is open closes Search and opens Find
+        rt.key(KeyEvent {
+            key: Key::Command('f'),
+            mods: Mods {
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.5);
+        assert!(rt.state.find_bar.open);
+        assert!(!rt.state.search_pane.open);
+
+        // Escape closes Find and restores editor focus
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.55);
+        assert!(!rt.state.find_bar.open);
+        assert!(element_info(&rt, PRIMARY_EDITOR_KEY).focused);
+
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+    }
+
+    #[test]
+    fn cmd_zero_resets_text_size_and_cmd_comma_toggles_settings_with_focus() {
+        let mut rt = test_runtime(test_app());
+        rt.enable_key_warnings();
+        rt.frame(0.1);
+
+        // Increase text size, then reset with Cmd+0
+        rt.key(KeyEvent {
+            key: Key::Command('='),
+            mods: Mods::CMD,
+        });
+        rt.key(KeyEvent {
+            key: Key::Command('='),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.2);
+        assert_eq!(rt.state.settings.text_size, TextSize::Xl);
+
+        rt.key(KeyEvent {
+            key: Key::Command('0'),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.3);
+        assert_eq!(rt.state.settings.text_size, TextSize::default());
+        assert_eq!(
+            rt.state.store.load_settings().unwrap().text_size,
+            TextSize::default()
+        );
+        assert_eq!(
+            rt.state.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Text size reset")
+        );
+
+        // Cmd+, opens Settings, second Cmd+, closes Settings and restores editor focus
+        rt.key(KeyEvent {
+            key: Key::Command(','),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.4);
+        assert!(rt.state.settings_ui.open);
+
+        rt.key(KeyEvent {
+            key: Key::Command(','),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.5);
+        assert!(!rt.state.settings_ui.open);
+        assert!(element_info(&rt, PRIMARY_EDITOR_KEY).focused);
+
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+    }
+
+    #[test]
+    fn void_modal_keyboard_restore_and_popup_close_focus_restoration() {
+        let mut app = test_app();
+        let n1 = app.ephemeral[0].id.clone();
+        app.persist_note_by_id(&n1, "First lost note");
+        let n2 = app.store.create_ephemeral("Second lost note").unwrap().id;
+        app.reload_notes();
+        app.delete_ephemeral_note(&n1);
+        app.delete_ephemeral_note(&n2);
+
+        let mut rt = test_runtime(app);
+        rt.enable_key_warnings();
+        rt.frame(0.1);
+
+        // Open Void modal and navigate with Down/Up/Enter
+        rt.click("top-btn-void");
+        rt.frame(0.2);
+        assert!(rt.state.void_modal.open);
+        assert_eq!(rt.state.void_notes_cache.len(), 2);
+        assert_eq!(rt.state.void_modal.selected_idx, 0);
+
+        let target_id = rt.state.void_notes_cache[1].id.clone();
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        rt.frame(0.25);
+        assert_eq!(rt.state.void_modal.selected_idx, 1);
+
+        rt.key(KeyEvent {
+            key: Key::Up,
+            mods: Mods::default(),
+        });
+        rt.frame(0.3);
+        assert_eq!(rt.state.void_modal.selected_idx, 0);
+
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        rt.frame(0.35);
+        assert_eq!(rt.state.void_modal.selected_idx, 1);
+
+        // Enter restores selected Void note and restores editor focus
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.4);
+        assert!(!rt.state.void_modal.open);
+        assert_eq!(rt.state.current_ephemeral().id, target_id);
+        assert!(element_info(&rt, PRIMARY_EDITOR_KEY).focused);
+
+        // Close button restores editor focus
+        rt.click("top-btn-void");
+        rt.frame(0.45);
+        assert!(rt.state.void_modal.open);
+        rt.click("void-close-btn");
+        rt.frame(0.5);
+        assert!(!rt.state.void_modal.open);
+        assert!(element_info(&rt, PRIMARY_EDITOR_KEY).focused);
+
+        // Backdrop click restores editor focus
+        rt.click("top-btn-void");
+        rt.frame(0.55);
+        assert!(rt.state.void_modal.open);
+        primary_click_at(&mut rt, 4.0, 4.0);
+        assert!(!rt.state.void_modal.open);
+        assert!(element_info(&rt, PRIMARY_EDITOR_KEY).focused);
+
+        // Export popup toggle & backdrop restore editor focus
+        rt.click("bot-btn-export");
+        rt.frame(0.6);
+        assert!(rt.state.export_menu_open);
+        rt.click("bot-btn-export");
+        rt.frame(0.65);
+        assert!(!rt.state.export_menu_open);
+        assert!(element_info(&rt, PRIMARY_EDITOR_KEY).focused);
+
+        rt.click("bot-btn-export");
+        rt.frame(0.7);
+        assert!(rt.state.export_menu_open);
+        primary_click_at(&mut rt, 120.0, 140.0);
+        assert!(!rt.state.export_menu_open);
+        assert!(element_info(&rt, PRIMARY_EDITOR_KEY).focused);
+
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+    }
+
+    #[test]
+    fn split_screen_cmd_t_switches_panes_cmd_brackets_step_slots_and_indicator_moves() {
+        let mut rt = test_runtime(test_app());
+        rt.enable_key_warnings();
+        rt.frame(0.1);
+
+        // Toggle split screen via bottom button -> restores editor focus
+        rt.click("bot-btn-split");
+        rt.frame(0.2);
+        assert!(rt.state.settings.split_screen);
+        assert!(!rt.state.active_pane_is_secondary);
+        assert!(element_info(&rt, PRIMARY_EDITOR_KEY).focused);
+
+        let ind_primary = element_info(&rt, "pane-active-indicator");
+        assert!(
+            ind_primary.rect[0] < 240.0 && ind_primary.rect[3] >= 2.0,
+            "expected primary pane active indicator on left half, got {:?}",
+            ind_primary.rect
+        );
+
+        // Cmd+T switches focus to secondary pane in split screen
+        rt.key(KeyEvent {
+            key: Key::Command('t'),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.3);
+        assert!(rt.state.active_pane_is_secondary);
+        assert!(element_info(&rt, SECONDARY_EDITOR_KEY).focused);
+
+        let ind_secondary = element_info(&rt, "pane-active-indicator");
+        assert!(
+            ind_secondary.rect[0] >= 240.0 && ind_secondary.rect[3] >= 2.0,
+            "expected secondary pane active indicator on right half, got {:?}",
+            ind_secondary.rect
+        );
+
+        // Cmd+] / Cmd+[ step active_slot when secondary pane is focused
+        assert_eq!(rt.state.active_slot.get(), 0);
+        rt.key(KeyEvent {
+            key: Key::Command(']'),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.4);
+        assert_eq!(rt.state.active_slot.get(), 1);
+        assert!(element_info(&rt, SECONDARY_EDITOR_KEY).focused);
+
+        rt.key(KeyEvent {
+            key: Key::Command('['),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.5);
+        assert_eq!(rt.state.active_slot.get(), 0);
+        assert!(element_info(&rt, SECONDARY_EDITOR_KEY).focused);
+
+        // Cmd+T returns focus to primary pane
+        rt.key(KeyEvent {
+            key: Key::Command('t'),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.6);
+        assert!(!rt.state.active_pane_is_secondary);
+        assert!(element_info(&rt, PRIMARY_EDITOR_KEY).focused);
+        let ind_back = element_info(&rt, "pane-active-indicator");
+        assert!(ind_back.rect[0] < 240.0);
+
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+    }
+
+    #[test]
+    fn missing_and_corrupt_inline_image_cards_support_retry_and_recovery() {
+        let mut app = test_app();
+        let id = app.ephemeral[0].id.clone();
+        app.persist_note_by_id(&id, "Doc:\n![missing](images/missing-shot.png)");
+        app.sync_panes_to_notes();
+
+        let mut rt = test_runtime(app);
+        rt.enable_key_warnings();
+        rt.frame(0.1);
+
+        assert!(rt.find("img-missing-card-primary-0").is_some());
+        assert!(rt.find("img-missing-retry-primary-0").is_some());
+        assert!(rt.find("img-missing-del-primary-0").is_some());
+
+        // Clicking Retry while still missing notifies user
+        rt.click("img-missing-retry-primary-0");
+        rt.frame(0.2);
+        assert_eq!(
+            rt.state.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Image still missing")
+        );
+
+        // Restore file as corrupt bytes while missing card is still displayed, then click Retry
+        let (rx, ry) = rt
+            .find("img-missing-retry-primary-0")
+            .expect("missing retry button center");
+        let img_dir = rt.state.data_dir.join(IMAGES_DIR_NAME);
+        std::fs::create_dir_all(&img_dir).unwrap();
+        let img_path = img_dir.join("missing-shot.png");
+        std::fs::write(&img_path, b"not a valid png").unwrap();
+
+        primary_click_at(&mut rt, rx, ry);
+        assert_eq!(
+            rt.state.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Retrying image…")
+        );
+        let _ = rt.state.images.get_or_load(&img_path, 2.0).wait();
+        rt.update(|_, _| {});
+        rt.frame(0.3);
+
+        assert!(rt.find("img-err-card-primary-0").is_some());
+        assert!(rt.find("img-retry-primary-0").is_some());
+        assert!(rt.find("img-del-primary-0").is_some());
+
+        // Replace with valid PNG and click Retry -> recovers to normal image card
+        let valid_png = encode_rgba_to_png(48, 32, &vec![140u8; 48 * 32 * 4]);
+        std::fs::write(&img_path, &valid_png).unwrap();
+        rt.click("img-retry-primary-0");
+        rt.frame(0.35);
+        assert_eq!(
+            rt.state.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Retrying image…")
+        );
+        let recovered = rt.state.images.get_or_load(&img_path, 2.0);
+        assert_eq!(recovered.wait().unwrap(), [48, 32]);
+        rt.update(|_, _| {});
+        rt.frame(0.4);
+
+        assert!(rt.find("img-card-primary-0").is_some());
+        assert!(rt.find("img-err-card-primary-0").is_none());
 
         assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
         assert!(rt.live_only_warnings().is_empty());

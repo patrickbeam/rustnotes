@@ -8,6 +8,7 @@ use crate::ui::fonts::ui_text_style;
 pub struct VoidModalState {
     pub open: bool,
     pub confirm_empty: bool,
+    pub selected_idx: usize,
 }
 
 /// Centered cosmic nebula modal matching AntiNote's "THE VOID" recovery view.
@@ -78,7 +79,19 @@ pub fn view_void_modal(void_notes: &[VoidNote], state: &VoidModalState) -> Optio
                 .color(fg_mid),
         );
     } else {
-        for vn in void_notes {
+        let selected_idx = state.selected_idx.min(void_notes.len().saturating_sub(1));
+        for (idx, vn) in void_notes.iter().enumerate() {
+            let is_selected = idx == selected_idx;
+            let row_bg = if is_selected {
+                Color::srgba_u8(52, 32, 74, 225)
+            } else {
+                card_bg
+            };
+            let row_border = if is_selected {
+                Color::srgba_u8(196, 148, 235, 135)
+            } else {
+                card_border
+            };
             let title = vn
                 .content
                 .lines()
@@ -98,8 +111,8 @@ pub fn view_void_modal(void_notes: &[VoidNote], state: &VoidModalState) -> Optio
                 .items_center()
                 .justify_between()
                 .radius(8.0)
-                .fill(card_bg)
-                .border(1.0, card_border)
+                .fill(row_bg)
+                .border(1.0, row_border)
                 .child(
                     col()
                         .grow(1.0)
@@ -134,6 +147,9 @@ pub fn view_void_modal(void_notes: &[VoidNote], state: &VoidModalState) -> Optio
                                 .cursor(Cursor::Pointer)
                                 .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
                                     s.restore_from_void(&id_restore, tx.t());
+                                    if !s.void_modal.open {
+                                        s.focus_active_editor(tx);
+                                    }
                                 })
                                 .child(
                                     text("Restore")
@@ -257,9 +273,10 @@ pub fn view_void_modal(void_notes: &[VoidNote], state: &VoidModalState) -> Optio
                 .fill(card_bg)
                 .hover(Color::srgba_u8(48, 34, 66, 220))
                 .cursor(Cursor::Pointer)
-                .on_press(|s: &mut RustNotesApp| {
+                .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
                     s.void_modal.open = false;
                     s.void_modal.confirm_empty = false;
+                    s.focus_active_editor(tx);
                 })
                 .child(text("Close").font(ui_text_style(11.5, true)).color(fg_bright)),
         );
@@ -290,9 +307,10 @@ pub fn view_void_modal(void_notes: &[VoidNote], state: &VoidModalState) -> Optio
             .px(16.0)
             .center()
             .fill(Color::srgba_u8(0, 0, 0, 145))
-            .on_press(|s: &mut RustNotesApp| {
+            .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
                 s.void_modal.open = false;
                 s.void_modal.confirm_empty = false;
+                s.focus_active_editor(tx);
             })
             .child(panel),
     )

@@ -2058,7 +2058,6 @@ pub fn view_note_pane(
     }
     editor = editor
         .on_edit(move |s: &mut RustNotesApp| {
-            s.active_pane_is_secondary = is_secondary;
             if is_secondary {
                 &mut s.secondary_pane.edit
             } else {
@@ -2442,6 +2441,8 @@ fn build_inline_image_widget(
     let footer_h = 26.0_f32;
     let md_range = img.full_range.clone();
 
+    let warn = Color::srgb_u8(217, 130, 43);
+
     if !path.exists() {
         let filename = path
             .file_name()
@@ -2449,37 +2450,91 @@ fn build_inline_image_widget(
             .unwrap_or(&img.url)
             .to_owned();
         let remove_range = md_range.clone();
+        let path_for_retry = path.clone();
         let bar = row()
             .key(format!("img-missing-card-{pane_id}-{idx}"))
-            .w(max_img_w.min(360.0))
-            .h(40.0)
+            .w(max_img_w.min(400.0))
+            .h(44.0)
             .px(10.0)
             .gap(8.0)
             .items_center()
             .justify_between()
             .radius(8.0)
             .fill(card_bg)
-            .border(1.0, card_border)
+            .border(1.0, warn.alpha(0.45))
             .child(
-                text(format!("Missing image: {filename}"))
-                    .font(ui_text_style(11.5, false))
-                    .color(subtle)
-                    .truncate(),
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .items_center()
+                    .child(
+                        el()
+                            .size(18.0, 18.0)
+                            .radius(9.0)
+                            .center()
+                            .fill(warn.alpha(0.18))
+                            .border(1.0, warn.alpha(0.55))
+                            .child(text("!").font(ui_text_style(11.0, true)).color(warn)),
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(1.0)
+                            .child(
+                                text("Missing image")
+                                    .font(ui_text_style(11.0, true))
+                                    .color(fg)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(filename)
+                                    .font(ui_text_style(10.0, false).mono())
+                                    .color(subtle)
+                                    .truncate(),
+                            ),
+                    ),
             )
             .child(
-                el()
-                    .key(format!("img-missing-del-{pane_id}-{idx}"))
-                    .role("button")
-                    .label("Remove missing image")
-                    .px(8.0)
-                    .py(3.0)
-                    .radius(5.0)
-                    .hover(danger.alpha(0.18))
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
-                        s.remove_image_in_pane(is_secondary, remove_range.clone(), tx.t());
-                    })
-                    .child(text("Remove").font(ui_text_style(11.0, true)).color(danger)),
+                row()
+                    .gap(4.0)
+                    .items_center()
+                    .child(
+                        el()
+                            .key(format!("img-missing-retry-{pane_id}-{idx}"))
+                            .role("button")
+                            .label("Retry missing image")
+                            .px(8.0)
+                            .py(3.0)
+                            .radius(5.0)
+                            .hover(accent.alpha(0.18))
+                            .cursor(Cursor::Pointer)
+                            .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                                s.images.invalidate(&path_for_retry);
+                                if path_for_retry.exists() {
+                                    s.show_toast("Retrying image…", tx.t());
+                                } else {
+                                    s.show_toast("Image still missing", tx.t());
+                                }
+                            })
+                            .child(text("Retry").font(ui_text_style(11.0, true)).color(accent)),
+                    )
+                    .child(
+                        el()
+                            .key(format!("img-missing-del-{pane_id}-{idx}"))
+                            .role("button")
+                            .label("Remove missing image")
+                            .px(8.0)
+                            .py(3.0)
+                            .radius(5.0)
+                            .hover(danger.alpha(0.18))
+                            .cursor(Cursor::Pointer)
+                            .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                                s.remove_image_in_pane(is_secondary, remove_range.clone(), tx.t());
+                            })
+                            .child(text("Remove").font(ui_text_style(11.0, true)).color(danger)),
+                    ),
             );
 
         let wrap = el()
@@ -2488,45 +2543,99 @@ fn build_inline_image_widget(
             .pt(6.0)
             .pb(8.0)
             .child(bar);
-        return Some((40.0 + outer_pad_v, wrap));
+        return Some((44.0 + outer_pad_v, wrap));
     }
 
     let decoded = images.get_or_load(&path, scale);
 
     if let Some(err) = decoded.error() {
-        let err_msg = format!("Couldn't display image: {err}");
+        let err_detail = err.to_string();
         let remove_range = md_range.clone();
+        let path_for_retry = path.clone();
         let bar = row()
             .key(format!("img-err-card-{pane_id}-{idx}"))
-            .w(max_img_w.min(380.0))
-            .h(40.0)
+            .w(max_img_w.min(400.0))
+            .h(44.0)
             .px(10.0)
             .gap(8.0)
             .items_center()
             .justify_between()
             .radius(8.0)
             .fill(card_bg)
-            .border(1.0, card_border)
+            .border(1.0, danger.alpha(0.45))
             .child(
-                text(err_msg)
-                    .font(ui_text_style(11.5, false))
-                    .color(subtle)
-                    .truncate(),
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .items_center()
+                    .child(
+                        el()
+                            .size(18.0, 18.0)
+                            .radius(9.0)
+                            .center()
+                            .fill(danger.alpha(0.18))
+                            .border(1.0, danger.alpha(0.55))
+                            .child(text("!").font(ui_text_style(11.0, true)).color(danger)),
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(1.0)
+                            .child(
+                                text("Could not decode image")
+                                    .font(ui_text_style(11.0, true))
+                                    .color(fg)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(err_detail)
+                                    .font(ui_text_style(10.0, false))
+                                    .color(subtle)
+                                    .truncate(),
+                            ),
+                    ),
             )
             .child(
-                el()
-                    .key(format!("img-err-del-{pane_id}-{idx}"))
-                    .role("button")
-                    .label("Remove broken image")
-                    .px(8.0)
-                    .py(3.0)
-                    .radius(5.0)
-                    .hover(danger.alpha(0.18))
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
-                        s.remove_image_in_pane(is_secondary, remove_range.clone(), tx.t());
-                    })
-                    .child(text("Remove").font(ui_text_style(11.0, true)).color(danger)),
+                row()
+                    .gap(4.0)
+                    .items_center()
+                    .child(
+                        el()
+                            .key(format!("img-retry-{pane_id}-{idx}"))
+                            .role("button")
+                            .label("Retry decoding image")
+                            .px(8.0)
+                            .py(3.0)
+                            .radius(5.0)
+                            .hover(accent.alpha(0.18))
+                            .cursor(Cursor::Pointer)
+                            .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                                s.images.invalidate(&path_for_retry);
+                                if path_for_retry.exists() {
+                                    s.show_toast("Retrying image…", tx.t());
+                                } else {
+                                    s.show_toast("Image still missing", tx.t());
+                                }
+                            })
+                            .child(text("Retry").font(ui_text_style(11.0, true)).color(accent)),
+                    )
+                    .child(
+                        el()
+                            .key(format!("img-del-{pane_id}-{idx}"))
+                            .role("button")
+                            .label("Remove broken image")
+                            .px(8.0)
+                            .py(3.0)
+                            .radius(5.0)
+                            .hover(danger.alpha(0.18))
+                            .cursor(Cursor::Pointer)
+                            .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                                s.remove_image_in_pane(is_secondary, remove_range.clone(), tx.t());
+                            })
+                            .child(text("Remove").font(ui_text_style(11.0, true)).color(danger)),
+                    ),
             );
 
         let wrap = el()
@@ -2535,7 +2644,7 @@ fn build_inline_image_widget(
             .pt(6.0)
             .pb(8.0)
             .child(bar);
-        return Some((40.0 + outer_pad_v, wrap));
+        return Some((44.0 + outer_pad_v, wrap));
     }
 
     let action_btn = |key: String, label: &str, a11y: &str, tint: Color, hover_bg: Color| {
