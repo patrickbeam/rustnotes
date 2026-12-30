@@ -84,6 +84,7 @@ pub struct CachedNoteParse {
     pub avg_eval: Option<AvgResult>,
     pub count_eval: Option<CountResult>,
     pub code_line_tokens: Vec<Option<Vec<CodeToken>>>,
+    pub table_col_widths: HashMap<usize, Vec<usize>>,
 }
 
 fn hash_text(text: &str) -> u64 {
@@ -276,6 +277,7 @@ fn compute_note_parse(
         parse_list_lines_with_doc(content, is_list_note, is_code_note, settings, &doc);
     let list_inline_parses = compute_list_inline_parses(content, &header, &doc, &list_lines);
     let code_line_tokens = compute_code_line_tokens(content, &header, &doc, settings);
+    let table_col_widths = compute_all_table_col_widths(content, &doc);
     let links = Arc::new(detect_links_from_doc(
         content,
         &doc,
@@ -338,6 +340,7 @@ fn compute_note_parse(
         avg_eval,
         count_eval,
         code_line_tokens,
+        table_col_widths,
     }
 }
 
@@ -470,11 +473,10 @@ fn try_update_note_parse_incremental(
     }
 
     let old_line = &cached.doc.lines[line_idx];
-    if matches!(old_line.kind, LineKind::CodeFence | LineKind::CodeBlockBody)
-        || old_line.kind.is_table()
-    {
+    if old_line.kind == LineKind::CodeFence || old_line.kind.is_table() {
         return false;
     }
+    let old_line_kind = old_line.kind;
     let old_line_start = old_line.range.start;
     let old_clean_end = old_line.range.end;
     let old_raw_end = old_line.raw_end;
@@ -490,6 +492,138 @@ fn try_update_note_parse_incremental(
     let new_clean_line = new_raw_line.strip_suffix('\r').unwrap_or(new_raw_line);
     let new_clean_end = old_line_start + new_clean_line.len();
     let old_clean_line = old_text.get(old_line_start..old_clean_end).unwrap_or("");
+
+    // Fast path for edits inside a fenced code block body (without typing a closing fence)
+    if old_line_kind == LineKind::CodeBlockBody {
+        let trimmed = new_clean_line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            return false;
+        }
+        let Some(fence_pos) = cached
+            .doc
+            .fences
+            .iter()
+            .position(|f| f.start_line < line_idx && line_idx <= f.end_line)
+        else {
+            return false;
+        };
+
+        {
+            let line = &mut cached.doc.lines[line_idx];
+            line.range = old_line_start..new_clean_end;
+            line.raw_end = new_raw_end;
+        }
+        if delta != 0 {
+            for line in &mut cached.doc.lines[line_idx + 1..] {
+                shift_range(&mut line.range, delta);
+                line.raw_end = shift_usize(line.raw_end, delta);
+                if let Some(pr) = &mut line.prefix_range {
+                    shift_range(pr, delta);
+                }
+                line.body_start = shift_usize(line.body_start, delta);
+            }
+            {
+                let f = &mut cached.doc.fences[fence_pos];
+                f.end_byte = shift_usize(f.end_byte, delta);
+                f.body_end_byte = shift_usize(f.body_end_byte, delta);
+            }
+            for fence in &mut cached.doc.fences[fence_pos + 1..] {
+                fence.start_byte = shift_usize(fence.start_byte, delta);
+                fence.end_byte = shift_usize(fence.end_byte, delta);
+                fence.body_start_byte = shift_usize(fence.body_start_byte, delta);
+                fence.body_end_byte = shift_usize(fence.body_end_byte, delta);
+            }
+            let s1 = cached
+                .doc
+                .inline_spans
+                .partition_point(|s| s.range.start <= old_raw_end);
+            for sp in &mut cached.doc.inline_spans[s1..] {
+                shift_range(&mut sp.range, delta);
+            }
+            let c1 = cached
+                .doc
+                .conceal_groups
+                .partition_point(|g| g.line_index <= line_idx);
+            for cg in &mut cached.doc.conceal_groups[c1..] {
+                shift_range(&mut cg.reveal_range, delta);
+                for r in &mut cg.conceal_ranges {
+                    shift_range(r, delta);
+                }
+            }
+            let l1 = cached
+                .doc
+                .links
+                .partition_point(|l| l.full_range.start <= old_raw_end);
+            for link in &mut cached.doc.links[l1..] {
+                shift_range(&mut link.full_range, delta);
+                shift_range(&mut link.label_range, delta);
+            }
+            let i1 = cached
+                .doc
+                .images
+                .partition_point(|im| im.line_index <= line_idx);
+            for im in &mut cached.doc.images[i1..] {
+                shift_range(&mut im.full_range, delta);
+            }
+            let cs1 = cached
+                .doc
+                .inline_code_spans
+                .partition_point(|(o, _)| o.start <= old_raw_end);
+            for (outer, inner) in &mut cached.doc.inline_code_spans[cs1..] {
+                shift_range(outer, delta);
+                shift_range(inner, delta);
+            }
+            if !cached.list_inline_parses.is_empty() {
+                for entry in cached.list_inline_parses[line_idx + 1..].iter_mut().flatten() {
+                    shift_inline_parse_result(entry, delta);
+                }
+            }
+            if !cached.links.is_empty() {
+                let links_mut = Arc::make_mut(&mut cached.links);
+                let first_after = links_mut.partition_point(|l| l.range.start <= old_raw_end);
+                for link in &mut links_mut[first_after..] {
+                    shift_range(&mut link.range, delta);
+                    shift_range(&mut link.label_range, delta);
+                }
+            }
+        }
+        if let Some(ll) = cached.list_lines.get_mut(line_idx) {
+            ll.text = new_clean_line.to_owned();
+        }
+        // Re-tokenize ONLY the edited fenced code block
+        let fence = &cached.doc.fences[fence_pos];
+        let default_lang = cached
+            .header
+            .code_language
+            .as_deref()
+            .unwrap_or(&settings.default_code_language);
+        let lang = if fence.language.is_empty() {
+            default_lang
+        } else {
+            fence.language.as_str()
+        };
+        let mut body_indices = Vec::new();
+        let mut body_slices = Vec::new();
+        for idx in (fence.start_line + 1)..=fence.end_line {
+            if let Some(l) = cached.doc.lines.get(idx) {
+                if l.kind == LineKind::CodeBlockBody {
+                    body_indices.push(idx);
+                    body_slices.push(new_text.get(l.range.clone()).unwrap_or(""));
+                }
+            }
+        }
+        if !body_slices.is_empty() && cached.code_line_tokens.len() == cached.doc.lines.len() {
+            for (idx, toks) in body_indices
+                .into_iter()
+                .zip(tokenize_lines(&body_slices, lang))
+            {
+                cached.code_line_tokens[idx] = Some(toks);
+            }
+        }
+        cached.text_len = new_text.len();
+        cached.text_hash = new_text_hash;
+        return true;
+    }
 
     let prev_touches_table = line_idx > 0
         && (cached.doc.lines[line_idx - 1].kind.is_table()
@@ -516,16 +650,32 @@ fn try_update_note_parse_incremental(
     };
 
     let is_list_note = cached.header.kind == Some(KeywordKind::List);
-    if cached
-        .list_lines
-        .get(line_idx)
-        .is_some_and(|l| matches!(l.marker, Some(LineMarkerKind::Numbered { .. })))
-    {
-        return false;
-    }
-    let Some(new_list_line) =
-        parse_single_non_numbered_list_line(new_clean_line, line_idx, is_list_note, settings)
-    else {
+    let new_list_line = if let Some(old_ll) = cached.list_lines.get(line_idx) {
+        if matches!(old_ll.marker, Some(LineMarkerKind::Numbered { .. })) {
+            let old_prefix_len = old_clean_line.len().saturating_sub(old_ll.text.len());
+            if old_prefix_len == 0
+                || prefix < old_line_start + old_prefix_len
+                || new_clean_line.len() < old_prefix_len
+                || new_clean_line.as_bytes()[..old_prefix_len]
+                    != old_clean_line.as_bytes()[..old_prefix_len]
+            {
+                return false;
+            }
+            let mut updated = old_ll.clone();
+            updated.text = new_clean_line[old_prefix_len..].to_owned();
+            updated
+        } else {
+            let Some(parsed) = parse_single_non_numbered_list_line(
+                new_clean_line,
+                line_idx,
+                is_list_note,
+                settings,
+            ) else {
+                return false;
+            };
+            parsed
+        }
+    } else {
         return false;
     };
     if new_list_line.marker.is_some() && cached.list_inline_parses.is_empty() {
@@ -1339,6 +1489,7 @@ pub fn build_note_decorations(
         list_lines,
         None,
         None,
+        None,
         links,
         caret_selection,
         expanded_links,
@@ -1346,7 +1497,149 @@ pub fn build_note_decorations(
         sum_line_calcs,
         find_matches,
         active_find_match,
+        420.0,
     )
+}
+
+fn compute_all_table_col_widths(text: &str, doc: &ParsedDocument) -> HashMap<usize, Vec<usize>> {
+    let mut map = HashMap::new();
+    let mut scan_pipes = Vec::new();
+    for line in &doc.lines {
+        if line.kind == LineKind::TableHeader {
+            let mut widths = Vec::new();
+            compute_table_col_widths(text, doc, line.line_index, &mut widths, &mut scan_pipes);
+            if !widths.is_empty() {
+                map.insert(line.line_index, widths);
+            }
+        }
+    }
+    map
+}
+
+fn table_pipe_overlaps_inline(
+    pipe_abs: usize,
+    line_code_spans: &[(Range<usize>, Range<usize>)],
+    line_doc_links: &[crate::engine::markdown::MarkdownLink],
+    line_doc_images: &[MarkdownImage],
+) -> bool {
+    let e = pipe_abs + 1;
+    line_code_spans.iter().any(|(o, _)| o.start < e && pipe_abs < o.end)
+        || line_doc_links
+            .iter()
+            .any(|l| l.full_range.start < e && pipe_abs < l.full_range.end)
+        || line_doc_images
+            .iter()
+            .any(|im| im.full_range.start < e && pipe_abs < im.full_range.end)
+}
+
+fn measure_table_cell_visible_width(
+    text: &str,
+    abs_start: usize,
+    abs_end: usize,
+    line_conceal_groups: &[ConcealGroup],
+) -> usize {
+    if abs_start >= abs_end {
+        return 0;
+    }
+    let raw = text.get(abs_start..abs_end).unwrap_or("");
+    let lead_trim = raw.len() - raw.trim_start().len();
+    let trimmed = raw[lead_trim..].trim_end();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let cell_s = abs_start + lead_trim;
+    let cell_e = cell_s + trimmed.len();
+    let mut vis = trimmed.chars().count();
+    for g in line_conceal_groups {
+        if g.reveal_range.end <= cell_s || g.reveal_range.start >= cell_e {
+            continue;
+        }
+        for r in &g.conceal_ranges {
+            let cs = r.start.max(cell_s);
+            let ce = r.end.min(cell_e);
+            if cs < ce {
+                if let Some(sub) = text.get(cs..ce) {
+                    vis = vis.saturating_sub(sub.chars().count());
+                }
+            }
+        }
+    }
+    vis
+}
+
+fn compute_table_col_widths(
+    text: &str,
+    doc: &ParsedDocument,
+    header_idx: usize,
+    col_widths: &mut Vec<usize>,
+    scan_pipes: &mut Vec<usize>,
+) {
+    col_widths.clear();
+    let mut row_idx = header_idx;
+    while let Some(row_line) = doc.lines.get(row_idx) {
+        if row_idx > header_idx && !row_line.kind.is_table() {
+            break;
+        }
+        if row_line.kind == LineKind::TableHeader || row_line.kind == LineKind::TableRow {
+            let ls = row_line.range.start;
+            let le = row_line.range.end;
+            let row_str = text.get(ls..le).unwrap_or("");
+            if let Some(pipes) = parse_table_row_pipes_into(row_str, scan_pipes) {
+                let cs0 = doc.inline_code_spans.partition_point(|(o, _)| o.end <= ls);
+                let cs1 = doc.inline_code_spans.partition_point(|(o, _)| o.start < le);
+                let line_code_spans = &doc.inline_code_spans[cs0..cs1];
+
+                let dl0 = doc.links.partition_point(|l| l.full_range.end <= ls);
+                let dl1 = doc.links.partition_point(|l| l.full_range.start < le);
+                let line_doc_links = &doc.links[dl0..dl1];
+
+                let di0 = doc.images.partition_point(|im| im.full_range.end <= ls);
+                let di1 = doc.images.partition_point(|im| im.full_range.start < le);
+                let line_doc_images = &doc.images[di0..di1];
+
+                let cg0 = doc
+                    .conceal_groups
+                    .partition_point(|g| g.line_index < row_idx);
+                let cg1 = doc
+                    .conceal_groups
+                    .partition_point(|g| g.line_index <= row_idx);
+                let line_cgs = &doc.conceal_groups[cg0..cg1];
+
+                let mut cell_start = ls + pipes.leading_pipe.map_or(0, |p| p + 1);
+                let row_end = pipes.trailing_pipe.map_or(le, |p| ls + p);
+                let mut col_idx = 0usize;
+
+                for &ip_rel in scan_pipes.iter() {
+                    let ip_abs = ls + ip_rel;
+                    if table_pipe_overlaps_inline(
+                        ip_abs,
+                        line_code_spans,
+                        line_doc_links,
+                        line_doc_images,
+                    ) {
+                        continue;
+                    }
+                    let w = measure_table_cell_visible_width(text, cell_start, ip_abs, line_cgs);
+                    if col_idx >= col_widths.len() {
+                        col_widths.push(w);
+                    } else if w > col_widths[col_idx] {
+                        col_widths[col_idx] = w;
+                    }
+                    cell_start = ip_abs + 1;
+                    col_idx += 1;
+                }
+                if cell_start <= row_end {
+                    let w = measure_table_cell_visible_width(text, cell_start, row_end, line_cgs);
+                    if col_idx >= col_widths.len() {
+                        col_widths.push(w);
+                    } else if w > col_widths[col_idx] {
+                        col_widths[col_idx] = w;
+                    }
+                }
+            }
+        }
+        row_idx += 1;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1359,6 +1652,7 @@ fn build_note_decorations_cached(
     list_lines: &[ParsedListLine],
     precomputed_list_inlines: Option<&[Option<InlineParseResult>]>,
     precomputed_code_tokens: Option<&[Option<Vec<CodeToken>>]>,
+    precomputed_table_widths: Option<&HashMap<usize, Vec<usize>>>,
     links: &[DetectedLink],
     caret_selection: (usize, usize),
     expanded_links: &HashSet<String>,
@@ -1366,6 +1660,7 @@ fn build_note_decorations_cached(
     sum_line_calcs: Option<&BTreeMap<usize, MathLineResult>>,
     find_matches: &[Range<usize>],
     active_find_match: Option<&Range<usize>>,
+    editor_w: f32,
 ) -> NoteDecorations {
     let mut deco = NoteDecorations {
         spans: Vec::with_capacity(doc.lines.len().saturating_mul(2)),
@@ -1385,10 +1680,19 @@ fn build_note_decorations_cached(
     let accent1 = hex_to_color(&theme.accent1_main);
     let accent3 = hex_to_color(&theme.accent3_main);
     let inline_code_bg = hex_to_color_alpha(&theme.background_fade, 200);
-    let table_header_bg = hex_to_color_alpha(&theme.type_highlight, 22);
-    let table_row_alt_bg = hex_to_color_alpha(&theme.type_highlight, 11);
+    let (table_header_bg, table_row_alt_bg) = if theme.is_dark_theme {
+        (
+            hex_to_color_alpha(&theme.type_highlight, 16),
+            hex_to_color_alpha(&theme.type_highlight, 9),
+        )
+    } else {
+        (
+            hex_to_color_alpha(&theme.type_main, 12),
+            hex_to_color_alpha(&theme.type_main, 7),
+        )
+    };
 
-    const TABLE_DIVIDER_POOL: &str = "────────────────────────────────────────────────";
+    const TABLE_DIVIDER_POOL: &str = "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────";
 
     let (find_bg, active_find_bg, active_find_fg) = if theme.is_dark_theme {
         (
@@ -1438,7 +1742,10 @@ fn build_note_decorations_cached(
     let mut doc_image_cursor = 0usize;
     let mut table_row_idx = 0usize;
     let mut table_pipe_buf: Vec<usize> = Vec::new();
+    let mut table_col_widths: Vec<usize> = Vec::new();
+    let mut table_scan_pipes: Vec<usize> = Vec::new();
     let mut fallback_inline_buf = String::new();
+    let table_divider_fit_chars = ((editor_w - 4.0).max(60.0) / (base_px * 0.61)).floor() as usize;
 
     for line in &doc.lines {
         let line_idx = line.line_index;
@@ -1449,6 +1756,7 @@ fn build_note_decorations_cached(
 
         if !line.kind.is_table() {
             table_row_idx = 0;
+            table_col_widths.clear();
         }
 
         // Line 0 keyword header
@@ -1532,12 +1840,7 @@ fn build_note_decorations_cached(
             if !trimmed.is_empty() {
                 let delim_range = (line_start + lead_ws)..(line_start + lead_ws + trimmed.len());
                 if !caret_intersects(caret_selection, &line.range) {
-                    let header_chars = line_idx
-                        .checked_sub(1)
-                        .and_then(|pi| doc.lines.get(pi))
-                        .and_then(|pl| text.get(pl.range.clone()))
-                        .map_or(0, |h| h.trim().chars().count());
-                    let divider_chars = header_chars.max(trimmed.chars().count()).clamp(12, 48);
+                    let divider_chars = table_divider_fit_chars.clamp(12, 160);
                     let divider_bytes = divider_chars * '─'.len_utf8();
                     deco.replacements.push((
                         delim_range.clone(),
@@ -1557,12 +1860,24 @@ fn build_note_decorations_cached(
         let is_table_row = line.kind == LineKind::TableRow;
         if is_table_header {
             table_row_idx = 0;
+            if let Some(cached_w) = precomputed_table_widths.and_then(|m| m.get(&line_idx)) {
+                table_col_widths.clear();
+                table_col_widths.extend_from_slice(cached_w);
+            } else {
+                compute_table_col_widths(
+                    text,
+                    doc,
+                    line_idx,
+                    &mut table_col_widths,
+                    &mut table_scan_pipes,
+                );
+            }
             if clean_len > 0 {
                 deco.line_fills.push(
                     LineFill::new(line_start, clean_end)
                         .bg(table_header_bg)
-                        .radius(4.0)
-                        .outset(6.0, 1.0),
+                        .radius(3.0)
+                        .outset(4.0, 1.0),
                 );
             }
         } else if is_table_row {
@@ -1570,8 +1885,8 @@ fn build_note_decorations_cached(
                 deco.line_fills.push(
                     LineFill::new(line_start, clean_end)
                         .bg(table_row_alt_bg)
-                        .radius(3.0)
-                        .outset(6.0, 0.5),
+                        .radius(2.0)
+                        .outset(4.0, 0.5),
                 );
             }
             table_row_idx += 1;
@@ -1899,6 +2214,10 @@ fn build_note_decorations_cached(
                     }
                 }
 
+                let line_cgs = &doc.conceal_groups[doc_cg_start..conceal_cursor];
+                let mut cell_start_abs = line_start + pipes.leading_pipe.map_or(0, |p| p + 1);
+                let mut col_idx = 0usize;
+
                 for &ip_rel in &table_pipe_buf {
                     let ip_abs = line_start + ip_rel;
                     let inline_c = &deco.concealed[concealed_start_idx..inline_concealed_end];
@@ -1906,10 +2225,37 @@ fn build_note_decorations_cached(
                         continue;
                     }
                     if !line_has_caret {
-                        deco.replacements
-                            .push((ip_abs..(ip_abs + 1), "│".to_owned()));
+                        let cell_vis = measure_table_cell_visible_width(
+                            text,
+                            cell_start_abs,
+                            ip_abs,
+                            line_cgs,
+                        );
+                        let target_w = table_col_widths.get(col_idx).copied().unwrap_or(cell_vis);
+                        let pad = target_w.saturating_sub(cell_vis);
+                        let has_sp_before = ip_rel > 0 && bytes[ip_rel - 1] == b' ';
+                        let has_sp_after = ip_rel + 1 < clean_len && bytes[ip_rel + 1] == b' ';
+                        let rep = if pad == 0 && has_sp_before && has_sp_after {
+                            "│".to_owned()
+                        } else {
+                            let mut s = String::with_capacity(pad + 5);
+                            if !has_sp_before {
+                                s.push(' ');
+                            }
+                            for _ in 0..pad {
+                                s.push(' ');
+                            }
+                            s.push('│');
+                            if !has_sp_after {
+                                s.push(' ');
+                            }
+                            s
+                        };
+                        deco.replacements.push((ip_abs..(ip_abs + 1), rep));
                     }
                     push_pipe_span(&mut deco.spans, ip_abs, pipe_color);
+                    cell_start_abs = ip_abs + 1;
+                    col_idx += 1;
                 }
 
                 if let Some(tp_rel) = pipes.trailing_pipe {
@@ -2232,6 +2578,7 @@ pub fn view_note_pane(
     active_find_match: Option<&Range<usize>>,
     state: &NotePaneState,
     cmd_held: bool,
+    editor_focused: bool,
 ) -> El {
     let fp = settings_parse_fingerprint(settings, currency_rates);
     let text_hash = hash_text(content);
@@ -2259,9 +2606,24 @@ pub fn view_note_pane(
     let avg_eval = parsed.avg_eval.as_ref();
     let count_eval = parsed.count_eval.as_ref();
 
-    let sel_a = clamp_char_boundary(content, state.edit.anchor);
-    let sel_b = clamp_char_boundary(content, state.edit.focus);
-    let caret_selection = (sel_a.min(sel_b), sel_a.max(sel_b));
+    let pad_x = if pane_width < 260.0 {
+        14.0
+    } else if pane_width <= 440.0 {
+        18.0
+    } else {
+        34.0
+    };
+    let pad_top = if pane_height < 360.0 { 8.0 } else { 16.0 };
+    let editor_w = (pane_width - pad_x * 2.0).max(1.0);
+    let editor_min_h = (pane_height - pad_top - 24.0).clamp(120.0, 260.0);
+
+    let caret_selection = if editor_focused {
+        let sel_a = clamp_char_boundary(content, state.edit.anchor);
+        let sel_b = clamp_char_boundary(content, state.edit.focus);
+        (sel_a.min(sel_b), sel_a.max(sel_b))
+    } else {
+        (usize::MAX, usize::MAX)
+    };
 
     let deco = build_note_decorations_cached(
         content,
@@ -2272,6 +2634,7 @@ pub fn view_note_pane(
         list_lines,
         Some(&parsed.list_inline_parses),
         Some(&parsed.code_line_tokens),
+        Some(&parsed.table_col_widths),
         links,
         caret_selection,
         &state.expanded_links,
@@ -2279,6 +2642,7 @@ pub fn view_note_pane(
         sum_eval.map(|s| &s.line_calcs),
         find_matches,
         active_find_match,
+        editor_w,
     );
 
     let bg_alpha = if settings.translucent_mode {
@@ -2326,16 +2690,6 @@ pub fn view_note_pane(
     };
     let note_id_key = note_id.as_str().to_owned();
 
-    let pad_x = if pane_width < 260.0 {
-        14.0
-    } else if pane_width <= 440.0 {
-        18.0
-    } else {
-        34.0
-    };
-    let pad_top = if pane_height < 360.0 { 8.0 } else { 16.0 };
-    let editor_w = (pane_width - pad_x * 2.0).max(1.0);
-    let editor_min_h = (pane_height - pad_top - 24.0).clamp(120.0, 260.0);
     let mut editor = text_input(&state.edit, text_style)
         .key(state.editor_key)
         .label(if is_secondary {
@@ -2675,7 +3029,7 @@ pub fn view_note_pane(
 
 const INLINE_IMAGE_MAX_H: f32 = 320.0;
 const INLINE_IMAGE_MIN_H: f32 = 48.0;
-const INLINE_IMAGE_MIN_CARD_W: f32 = 210.0;
+const INLINE_IMAGE_MIN_CARD_W: f32 = 220.0;
 
 /// Compute `(card_w, img_box_h)` for an inline image preview card from its intrinsic dimensions
 /// and available width. Shared by both the loading placeholder and loaded image card so card
@@ -2685,7 +3039,7 @@ pub(crate) fn compute_inline_image_card_layout(iw: f32, ih: f32, max_img_w: f32)
     compute_inline_image_card_layout_with_max_h(iw, ih, max_img_w, INLINE_IMAGE_MAX_H)
 }
 
-pub(crate) fn compute_inline_image_card_layout_with_max_h(
+fn compute_inline_image_display_size(
     iw: f32,
     ih: f32,
     max_img_w: f32,
@@ -2699,7 +3053,16 @@ pub(crate) fn compute_inline_image_card_layout_with_max_h(
         disp_h = cap_h;
         disp_w *= ratio;
     }
-    let img_box_h = disp_h.clamp(INLINE_IMAGE_MIN_H, cap_h).round();
+    (disp_w.round().max(1.0), disp_h.clamp(INLINE_IMAGE_MIN_H, cap_h).round())
+}
+
+pub(crate) fn compute_inline_image_card_layout_with_max_h(
+    iw: f32,
+    ih: f32,
+    max_img_w: f32,
+    max_img_h: f32,
+) -> (f32, f32) {
+    let (disp_w, img_box_h) = compute_inline_image_display_size(iw, ih, max_img_w, max_img_h);
     let card_w = disp_w.max(INLINE_IMAGE_MIN_CARD_W).min(max_img_w).round();
     (card_w, img_box_h)
 }
@@ -2754,14 +3117,14 @@ fn build_inline_image_widget(
         hex_to_color(&theme.background_fade)
     };
     let well_bg = if theme.is_dark_theme {
-        Color::srgba_u8(18, 20, 22, 242)
+        Color::srgba_u8(24, 27, 29, 242)
     } else {
-        Color::srgba_u8(0, 0, 0, 12)
+        Color::srgba_u8(0, 0, 0, 10)
     };
     let card_border = if theme.is_dark_theme {
-        Color::srgba_u8(255, 255, 255, 36)
+        Color::srgba_u8(255, 255, 255, 42)
     } else {
-        hex_to_color(&theme.type_hyper_light)
+        Color::srgba_u8(0, 0, 0, 30)
     };
     let pill_bg = if theme.is_dark_theme {
         Color::srgb_u8(44, 48, 52)
@@ -2796,8 +3159,8 @@ fn build_inline_image_widget(
     };
 
     let max_img_w = content_w.min(540.0);
-    let outer_pad_top = 2.0_f32;
-    let outer_pad_bot = 6.0_f32;
+    let outer_pad_top = 4.0_f32;
+    let outer_pad_bot = 12.0_f32;
     let outer_pad_v = outer_pad_top + outer_pad_bot;
     let footer_h = 30.0_f32;
     let md_range = img.full_range.clone();
@@ -3106,13 +3469,14 @@ fn build_inline_image_widget(
                       btn_border: Color,
                       hover_bg: Color,
                       min_w: f32,
-                      px_pad: f32| {
+                      px_pad: f32,
+                      compact_btn: bool| {
         el()
             .key(key)
             .role("button")
             .label(a11y.to_owned())
             .shrink_by(0.0)
-            .h(22.0)
+            .h(if compact_btn { 20.0 } else { 22.0 })
             .min_w(min_w)
             .px(px_pad)
             .center()
@@ -3121,7 +3485,11 @@ fn build_inline_image_widget(
             .border(1.0, btn_border)
             .hover(hover_bg)
             .cursor(Cursor::Pointer)
-            .child(text(label.to_owned()).font(ui_text_style(10.5, true)).color(tint))
+            .child(
+                text(label.to_owned())
+                    .font(ui_text_style(if compact_btn { 9.5 } else { 10.5 }, true))
+                    .color(tint),
+            )
     };
 
     let Some([iw, ih]) = decoded.intrinsic_size() else {
@@ -3182,8 +3550,9 @@ fn build_inline_image_widget(
                             danger.alpha(0.14),
                             danger.alpha(0.5),
                             danger.alpha(0.24),
-                            24.0,
-                            6.0,
+                            22.0,
+                            5.0,
+                            card_w < 275.0,
                         )
                         .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
                             s.remove_image_in_pane(is_secondary, range_for_remove.clone(), tx.t());
@@ -3227,6 +3596,7 @@ fn build_inline_image_widget(
         return None;
     }
 
+    let (disp_w, _) = compute_inline_image_display_size(iw, ih, max_img_w, max_img_h);
     let (card_w, img_box_h) =
         compute_inline_image_card_layout_with_max_h(iw, ih, max_img_w, max_img_h);
     let widget_h = img_box_h + footer_h + outer_pad_v + 2.0;
@@ -3244,7 +3614,7 @@ fn build_inline_image_widget(
     let range_for_remove = md_range.clone();
 
     let compact_footer = card_w < 275.0;
-    let btn_px = if compact_footer { 5.0 } else { 7.0 };
+    let btn_px = if compact_footer { 4.5 } else { 7.0 };
     let footer_caption = if card_w >= 430.0 {
         format!(
             "{alt_label} · {}×{}",
@@ -3259,14 +3629,14 @@ fn build_inline_image_widget(
         .key(format!("img-footer-{pane_id}-{idx}"))
         .w_full()
         .h(footer_h)
-        .px(8.0)
-        .gap(6.0)
+        .px(if compact_footer { 6.0 } else { 8.0 })
+        .gap(if compact_footer { 4.0 } else { 6.0 })
         .items_center()
         .justify_between()
         .fill(card_bg)
         .child(
             text(footer_caption)
-                .font(ui_text_style(11.0, false))
+                .font(ui_text_style(if compact_footer { 10.5 } else { 11.0 }, false))
                 .color(secondary_fg)
                 .truncate()
                 .shrink(),
@@ -3274,7 +3644,7 @@ fn build_inline_image_widget(
         .child(
             row()
                 .key(format!("img-actions-{pane_id}-{idx}"))
-                .gap(4.0)
+                .gap(if compact_footer { 3.0 } else { 4.0 })
                 .shrink_by(0.0)
                 .items_center()
                 .child(
@@ -3288,6 +3658,7 @@ fn build_inline_image_widget(
                         accent.alpha(0.18),
                         0.0,
                         btn_px,
+                        compact_footer,
                     )
                     .on_press(move |s: &mut RustNotesApp| {
                         s.open_image_lightbox(LightboxImage {
@@ -3309,6 +3680,7 @@ fn build_inline_image_widget(
                         accent.alpha(0.16),
                         0.0,
                         btn_px,
+                        compact_footer,
                     )
                     .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
                         tx.copy_image(&img_for_copy);
@@ -3326,6 +3698,7 @@ fn build_inline_image_widget(
                         accent.alpha(0.16),
                         0.0,
                         btn_px,
+                        compact_footer,
                     )
                     .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
                         s.ocr_image_at_path(&path_for_ocr, is_secondary, ocr_after_byte, tx.t());
@@ -3340,14 +3713,61 @@ fn build_inline_image_widget(
                         danger.alpha(0.14),
                         danger.alpha(0.5),
                         danger.alpha(0.24),
-                        24.0,
-                        6.0,
+                        if compact_footer { 20.0 } else { 24.0 },
+                        if compact_footer { 4.5 } else { 6.0 },
+                        compact_footer,
                     )
                     .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
                         s.remove_image_in_pane(is_secondary, range_for_remove.clone(), tx.t());
                     }),
                 ),
         );
+
+    let img_surface = if disp_w + 2.0 < card_w {
+        el()
+            .key(format!("img-surface-wrap-{pane_id}-{idx}"))
+            .w_full()
+            .h(img_box_h)
+            .fill(card_bg)
+            .center()
+            .child(
+                el()
+                    .key(format!("img-surface-{pane_id}-{idx}"))
+                    .role("button")
+                    .label(format!("Inspect image {alt_label}"))
+                    .w(disp_w)
+                    .h(img_box_h)
+                    .border(1.0, card_border)
+                    .pixels_fit(decoded.pixels(), SurfaceFit::Fit)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut RustNotesApp| {
+                        s.open_image_lightbox(LightboxImage {
+                            path: path_for_lightbox.clone(),
+                            alt: alt_for_lightbox.clone(),
+                            is_secondary,
+                            markdown_range: range_for_lightbox.clone(),
+                        });
+                    }),
+            )
+    } else {
+        el()
+            .key(format!("img-surface-{pane_id}-{idx}"))
+            .role("button")
+            .label(format!("Inspect image {alt_label}"))
+            .w_full()
+            .h(img_box_h)
+            .fill(well_bg)
+            .pixels_fit(decoded.pixels(), SurfaceFit::Fit)
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut RustNotesApp| {
+                s.open_image_lightbox(LightboxImage {
+                    path: path_for_lightbox.clone(),
+                    alt: alt_for_lightbox.clone(),
+                    is_secondary,
+                    markdown_range: range_for_lightbox.clone(),
+                });
+            })
+    };
 
     let card = col()
         .key(format!("img-card-{pane_id}-{idx}"))
@@ -3356,25 +3776,7 @@ fn build_inline_image_widget(
         .fill(card_bg)
         .border(1.0, card_border)
         .clip_rounded(9.0)
-        .child(
-            el()
-                .key(format!("img-surface-{pane_id}-{idx}"))
-                .role("button")
-                .label(format!("Inspect image {alt_label}"))
-                .w_full()
-                .h(img_box_h)
-                .fill(well_bg)
-                .pixels_fit(decoded.pixels(), SurfaceFit::Fit)
-                .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut RustNotesApp| {
-                    s.open_image_lightbox(LightboxImage {
-                        path: path_for_lightbox.clone(),
-                        alt: alt_for_lightbox.clone(),
-                        is_secondary,
-                        markdown_range: range_for_lightbox.clone(),
-                    });
-                }),
-        )
+        .child(img_surface)
         .child(el().w_full().h(1.0).fill(card_border))
         .child(footer);
 
@@ -5389,5 +5791,109 @@ mod tests {
             run_key("```rust\n    - not a bullet\n```", 26, Key::Enter, false),
             ("```rust\n    - not a bullet\n    \n```".to_string(), 31)
         );
+    }
+
+    #[test]
+    fn incremental_parse_handles_numbered_list_and_code_block_body_edits() {
+        let settings = Settings::default();
+        let rates = BTreeMap::new();
+        let fp = settings_parse_fingerprint(&settings, &rates);
+        let note_id = NoteId::new();
+        let initial = concat!(
+            "# Heading\n",
+            "1. First item\n",
+            "  1. Nested **item**\n",
+            "```rust\n",
+            "let x = 1;\n",
+            "```\n",
+            "Tail with [Doc](https://example.com)"
+        );
+        let mut cached = compute_note_parse(&note_id, initial, hash_text(initial), fp, &settings, &rates);
+
+        // 1. Edit body of nested numbered list item (after prefix) -> incremental fast path
+        let edit1 = initial.replace("Nested **item**", "Nested **item** ok");
+        assert!(try_update_note_parse_incremental(
+            &mut cached,
+            &note_id,
+            initial,
+            &edit1,
+            hash_text(&edit1),
+            fp,
+            &settings,
+            &rates
+        ));
+        let full1 = compute_note_parse(&note_id, &edit1, hash_text(&edit1), fp, &settings, &rates);
+        assert_eq!(cached.doc, full1.doc);
+        assert_eq!(cached.list_lines, full1.list_lines);
+        assert_eq!(cached.links, full1.links);
+        assert_eq!(cached.code_line_tokens, full1.code_line_tokens);
+
+        // 2. Edit body inside fenced code block -> incremental fast path
+        let edit2 = edit1.replace("let x = 1;", "let x = 42; // updated");
+        assert!(try_update_note_parse_incremental(
+            &mut cached,
+            &note_id,
+            &edit1,
+            &edit2,
+            hash_text(&edit2),
+            fp,
+            &settings,
+            &rates
+        ));
+        let full2 = compute_note_parse(&note_id, &edit2, hash_text(&edit2), fp, &settings, &rates);
+        assert_eq!(cached.doc, full2.doc);
+        assert_eq!(cached.list_lines, full2.list_lines);
+        assert_eq!(cached.links, full2.links);
+        assert_eq!(cached.code_line_tokens, full2.code_line_tokens);
+    }
+
+    #[test]
+    fn gfm_table_aligns_columns_and_spans_header_width() {
+        let settings = Settings::default();
+        let themes = ThemeRegistry::new(std::env::temp_dir().join("rustnotes-ed-tbl-align"));
+        let theme = themes.resolve("Shadow Moss");
+        let text = concat!(
+            "# Release Notes\n",
+            "| Metric | Value |\n",
+            "| --- | ---: |\n",
+            "| Latency | 2.1ms |"
+        );
+        let header = parse_header(text, &settings);
+        let doc = parse_document(text, false, false);
+        let list_lines = parse_list_lines_with_doc(text, false, false, &settings, &doc);
+        let links = detect_links_from_doc(text, &doc, false);
+        let expanded = HashSet::new();
+
+        let deco = build_note_decorations(
+            text,
+            &settings,
+            theme,
+            &header,
+            &doc,
+            &list_lines,
+            &links,
+            (usize::MAX, usize::MAX),
+            &expanded,
+            None,
+            None,
+            &[],
+            None,
+        );
+
+        let header_pipe = text.find("| Value").unwrap();
+        let row_pipe = text.find("| 2.1ms").unwrap();
+        let header_rep = deco
+            .replacements
+            .iter()
+            .find(|(r, _)| r.start == header_pipe)
+            .map(|(_, s)| s.as_str());
+        let row_rep = deco
+            .replacements
+            .iter()
+            .find(|(r, _)| r.start == row_pipe)
+            .map(|(_, s)| s.as_str());
+        // "Metric" (6) is 1 char shorter than "Latency" (7), so header pipe pads 1 space before `│`
+        assert_eq!(header_rep, Some(" │"));
+        assert_eq!(row_rep, Some("│"));
     }
 }

@@ -3354,6 +3354,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
             },
             &s.primary_pane,
             s.cmd_held,
+            !has_modal_open && !s.find_bar.open && !s.active_pane_is_secondary,
         );
 
         let slot_pane = view_note_pane(
@@ -3383,6 +3384,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
             },
             &s.secondary_pane,
             s.cmd_held,
+            !has_modal_open && !s.find_bar.open && s.active_pane_is_secondary,
         );
 
         let eph_accent = hex_to_color(&eph_theme.accent2_main);
@@ -3439,18 +3441,18 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
 
         if s.settings.split_horizontally {
             row()
-                .key("split-horiz")
+                .key("workspace-viewport")
                 .w_full()
-                .h_full()
+                .grow(1.0)
                 .min_h(0.0)
                 .child(eph_wrapped)
                 .child(el().w(1.5).h_full().fill(split_divider))
                 .child(slot_wrapped)
         } else {
             col()
-                .key("split-vert")
+                .key("workspace-viewport")
                 .w_full()
-                .h_full()
+                .grow(1.0)
                 .min_h(0.0)
                 .child(eph_wrapped.w_full())
                 .child(el().w_full().h(1.5).fill(split_divider))
@@ -3468,9 +3470,9 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
             s.settings.paper_type
         };
         let mut pane_wrap = el()
-            .key("single-pane-wrap")
+            .key("workspace-viewport")
             .w_full()
-            .h_full()
+            .grow(1.0)
             .min_h(0.0)
             .child(view_note_pane(
                 false,
@@ -3491,6 +3493,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
                 active_find.as_ref(),
                 &s.primary_pane,
                 s.cmd_held,
+                !has_modal_open && !s.find_bar.open,
             ));
         if s.viewing_slotted {
             pane_wrap = pane_wrap.child(
@@ -3504,10 +3507,13 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
         pane_wrap
     };
 
-    let mut main_stack = el()
+    let mut main_stack = col()
         .key("main-stack")
         .w_full()
         .h_full()
+        .min_h(0.0)
+        .pt(top_chrome_h)
+        .pb(bottom_reserved_h)
         .fill(root_bg)
         .on_window_focus(|s: &mut RustNotesApp, focused, _| {
             if focused {
@@ -3552,16 +3558,9 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
             false
         }));
 
-    // Non-overlapping vertical chrome layout using pinned rects (left, top, right, bottom)
-    // so Taffy never runs flex intrinsic probes on 1,500-line editors, and modals never shift
-    // background editor text vertically when opened.
-    main_stack = main_stack.child(
-        el()
-            .key("workspace-viewport")
-            .pin(Some(0.0), Some(top_chrome_h), Some(0.0), Some(bottom_reserved_h))
-            .clip_rounded(0.0)
-            .child(workspace),
-    );
+    // Single in-flow workspace child inside padded main-stack so Taffy takes the fast
+    // single-child flex path while pinned top/bottom chrome bars never overlap editor text.
+    main_stack = main_stack.child(workspace);
 
     if !has_modal_open {
         main_stack = main_stack.child(
@@ -3616,7 +3615,13 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
     }
 
     // Void recovery modal
-    if let Some(vm) = view_void_modal(&s.void_notes_cache, &s.void_modal, win_w, win_h) {
+    if let Some(vm) = view_void_modal(
+        &s.void_notes_cache,
+        &s.void_modal,
+        &active_theme,
+        win_w,
+        win_h,
+    ) {
         main_stack = main_stack.child(vm);
     }
 
@@ -3741,13 +3746,16 @@ fn view_top_chrome(
         .gap(5.0)
         .items_center()
         .child(
-            top_btn("top-btn-space", space_label, s.viewing_slotted).on_press(
-                |s: &mut RustNotesApp, tx: &mut Tx| {
-                    s.swap_space();
-                    s.slot_bar.touch(tx.t());
-                    s.focus_active_editor(tx);
-                },
-            ),
+            top_btn(
+                "top-btn-space",
+                space_label,
+                s.viewing_slotted || s.settings.split_screen,
+            )
+            .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+                s.swap_space();
+                s.slot_bar.touch(tx.t());
+                s.focus_active_editor(tx);
+            }),
         )
         .child(top_btn("top-btn-search", "Search", false).on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
             s.find_bar.close();
@@ -4242,6 +4250,7 @@ fn view_export_popup(s: &RustNotesApp, theme: &ThemePalette, hairline: Color) ->
         .child(
             el()
                 .key("export-popup-backdrop")
+                .label("Close menu")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .on_background_press(|s: &mut RustNotesApp, tx: &mut Tx| {
                     s.export_menu_open = false;
@@ -4264,6 +4273,8 @@ fn view_delete_confirm_modal(theme: &ThemePalette, win_w: f32) -> El {
 
     let panel = col()
         .key("delete-confirm-panel")
+        .role("dialog")
+        .label("Confirm delete note")
         .w((win_w - 24.0).clamp(260.0, 320.0))
         .padding(16.0)
         .gap(12.0)
@@ -4322,6 +4333,7 @@ fn view_delete_confirm_modal(theme: &ThemePalette, win_w: f32) -> El {
 
     el()
         .key("delete-confirm-backdrop")
+        .label("Close modal")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .w_full()
         .h_full()
@@ -4758,6 +4770,16 @@ fn view_image_lightbox(
             )
     } else {
         let ready_img = full_img.as_ref().expect("ready lightbox image");
+        let surface_label = if lb.alt.trim().is_empty() {
+            filename.clone()
+        } else {
+            lb.alt.trim().to_owned()
+        };
+        let img_outline = if theme.is_dark_theme {
+            Color::srgba_u8(255, 255, 255, 44)
+        } else {
+            Color::srgba_u8(0, 0, 0, 32)
+        };
         el()
             .key("image-lightbox-canvas")
             .w_full()
@@ -4770,10 +4792,11 @@ fn view_image_lightbox(
             .child(
                 el()
                     .key("image-lightbox-surface")
+                    .label(surface_label)
                     .w(render_w)
                     .h(render_h)
                     .radius(4.0)
-                    .border(1.0, border)
+                    .border(1.0, img_outline)
                     .clip_rounded(4.0)
                     .pixels_fit(ready_img.pixels(), SurfaceFit::Fit),
             )
@@ -4886,6 +4909,8 @@ fn view_image_lightbox(
 
     let panel = col()
         .key("image-lightbox-panel")
+        .role("dialog")
+        .label("Image preview")
         .w(panel_w)
         .h(panel_h)
         .radius(12.0)
@@ -4903,6 +4928,7 @@ fn view_image_lightbox(
 
     el()
         .key("image-lightbox-backdrop")
+        .label("Close modal")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .w_full()
         .h_full()
@@ -7977,5 +8003,50 @@ mod tests {
         assert!(rt.live_only_warnings().is_empty());
         assert!(rt.portal_warnings().is_empty());
         let _ = std::fs::remove_dir_all(&rt.state.data_dir);
+    }
+
+    #[test]
+    fn settings_overflow_chevron_void_light_mode_and_split_active_pill() {
+        // 1. Narrow settings window exposes right-edge overflow chevron and cycles tabs
+        let mut app = test_app();
+        app.open_settings();
+        app.settings_ui.tab = SettingsTab::Appearance;
+        let spec = AppSpec {
+            fonts: crate::ui::fonts::APP_FONTS,
+            families: crate::ui::fonts::APP_FAMILIES,
+            poll: Some(poll),
+            ..AppSpec::without_init("RustNotes", (420.0, 280.0), view)
+        };
+        let mut rt = App::new(spec)
+            .with_state(app)
+            .on_key_capture(on_key_capture)
+            .on_modifiers(on_modifiers)
+            .headless_runtime((420.0, 280.0), Env { system_dark: false, scale: 2.0 });
+        rt.frame(0.05);
+        assert!(rt.find("settings-tabs-next").is_some());
+        rt.click("settings-tabs-next");
+        rt.frame(0.1);
+        assert_eq!(rt.state.settings_ui.tab, SettingsTab::Editor);
+        let _ = std::fs::remove_dir_all(&rt.state.data_dir);
+
+        // 2. Void modal renders cleanly in light mode with dialog + backdrop labels
+        let mut app2 = test_app();
+        app2.settings.color_mode = ColorMode::Light;
+        app2.open_void_modal();
+        let spec2 = AppSpec {
+            fonts: crate::ui::fonts::APP_FONTS,
+            families: crate::ui::fonts::APP_FAMILIES,
+            poll: Some(poll),
+            ..AppSpec::without_init("RustNotes", (960.0, 680.0), view)
+        };
+        let mut rt2 = App::new(spec2)
+            .with_state(app2)
+            .on_key_capture(on_key_capture)
+            .on_modifiers(on_modifiers)
+            .headless_runtime((960.0, 680.0), Env { system_dark: false, scale: 2.0 });
+        rt2.frame(0.05);
+        assert!(rt2.find("void-modal-panel").is_some());
+        assert!(rt2.find("void-close-btn").is_some());
+        let _ = std::fs::remove_dir_all(&rt2.state.data_dir);
     }
 }

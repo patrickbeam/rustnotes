@@ -177,7 +177,7 @@ pub fn view_settings_modal(
     let compact = win_w < 520.0 || win_h < 360.0;
     let pad = if compact { 10.0 } else { 16.0 };
     let panel_w = (win_w - pad * 2.0).clamp(280.0, 760.0);
-    let panel_h = (win_h - pad * 2.0).clamp(220.0, 560.0);
+    let panel_h = (win_h - pad * 2.0).clamp(220.0, 620.0);
 
     // Compact single-row tab strip (horizontally scrollable on narrow windows, never wrapping)
     let mut tabs_row = row().key("settings-tabs").gap(3.0).items_center();
@@ -223,35 +223,78 @@ pub fn view_settings_modal(
         .scroll_edge_fade(10.0)
         .child(tabs_row);
 
-    let toolbar = row()
+    let done_bg = if c.is_dark {
+        Color::srgb_u8(62, 66, 70)
+    } else {
+        c.card_bg
+    };
+    let done_border = if c.is_dark {
+        Color::srgba_u8(255, 255, 255, 56)
+    } else {
+        Color::srgb_u8(172, 174, 186)
+    };
+
+    let mut toolbar = row()
         .key("settings-toolbar")
         .w_full()
         .px(if compact { 8.0 } else { 12.0 })
         .py(5.0)
-        .gap(8.0)
+        .gap(6.0)
         .items_center()
         .justify_between()
         .fill(c.toolbar_bg)
         .border_sides([0.0, 0.0, 1.0, 0.0], c.divider)
-        .child(tabs_strip)
-        .child(
+        .child(tabs_strip);
+
+    if win_w < 680.0 {
+        let current_tab = state.tab;
+        toolbar = toolbar.child(
             el()
-                .key("settings-close")
+                .key("settings-tabs-next")
                 .role("button")
-                .label("Close Settings")
+                .label("More settings tabs")
                 .shrink_by(0.0)
-                .px(10.0)
-                .py(4.0)
+                .size(22.0, 22.0)
+                .center()
                 .radius(6.0)
-                .fill(c.ctrl_bg)
+                .fill(done_bg)
+                .border(1.0, done_border)
                 .hover(c.accent.alpha(0.22))
                 .cursor(Cursor::Pointer)
-                .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
-                    s.settings_ui.open = false;
-                    s.focus_active_editor(tx);
+                .on_press(move |s: &mut RustNotesApp| {
+                    let idx = SettingsTab::ALL
+                        .iter()
+                        .position(|&t| t == current_tab)
+                        .unwrap_or(0);
+                    let next = SettingsTab::ALL[(idx + 1) % SettingsTab::ALL.len()];
+                    s.settings_ui.tab = next;
+                    if next == SettingsTab::Appearance {
+                        s.fonts.ensure_system_fonts_loaded();
+                    }
                 })
-                .child(text("Done").font(ui_text_style(11.0, true)).color(c.fg)),
+                .child(text("›").font(ui_text_style(13.0, true)).color(c.fg)),
         );
+    }
+
+    toolbar = toolbar.child(
+        el()
+            .key("settings-close")
+            .role("button")
+            .label("Close Settings")
+            .shrink_by(0.0)
+            .px(10.0)
+            .py(4.0)
+            .radius(6.0)
+            .fill(done_bg)
+            .border(1.0, done_border)
+            .hover(c.accent.alpha(0.22))
+            .cursor(Cursor::Pointer)
+            .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+                s.settings_ui.open = false;
+                s.focus_active_editor(tx);
+            })
+            .child(text("Done").font(ui_text_style(11.0, true)).color(c.fg)),
+    );
 
     let tab_body = match state.tab {
         SettingsTab::General => view_tab_general(settings, update_state, c),
@@ -277,13 +320,15 @@ pub fn view_settings_modal(
         .child(
             col()
                 .w_full()
-                .padding(if compact { 10.0 } else { 14.0 })
-                .gap(if compact { 10.0 } else { 12.0 })
+                .padding(if compact { 10.0 } else { 12.0 })
+                .gap(if compact { 9.0 } else { 10.0 })
                 .child(tab_body),
         );
 
     let panel = col()
         .key("settings-modal-panel")
+        .role("dialog")
+        .label("Settings")
         .w(panel_w)
         .h(panel_h)
         .max_w_frac(1.0)
@@ -306,6 +351,7 @@ pub fn view_settings_modal(
     Some(
         el()
             .key("settings-modal-backdrop")
+            .label("Close modal")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .w_full()
             .h_full()
@@ -836,7 +882,7 @@ fn view_font_card(
     let header_row = row()
         .w_full()
         .px(12.0)
-        .py(9.0)
+        .py(7.0)
         .gap(10.0)
         .items_center()
         .justify_between()
@@ -863,33 +909,27 @@ fn view_font_card(
     let preview_fg = hex_to_color(&active_theme.type_main);
     let preview_subtle = hex_to_color(&active_theme.type_subtle_plus);
     let preview_accent = hex_to_color(&active_theme.accent3_main);
-    let preview_size = settings.effective_font_px().clamp(12.0, 20.0);
+    let preview_size = settings.effective_font_px().clamp(12.0, 18.0);
 
     let preview_row = col()
         .w_full()
         .px(12.0)
-        .py(9.0)
+        .py(6.0)
         .child(
             col()
                 .key("font-live-preview")
                 .w_full()
-                .px(12.0)
-                .py(10.0)
-                .gap(4.0)
+                .px(10.0)
+                .py(7.0)
+                .gap(3.0)
                 .radius(7.0)
                 .fill(preview_bg)
                 .border(1.0, c.card_border)
                 .child(
-                    text(format!("{active_display} — Quick Note Preview"))
+                    text(format!("{active_display} — Quick Note Preview (0O 1lI -> !=)"))
                         .font(note_text_style(preview_size, true, false))
                         .color(preview_fg)
                         .truncate(),
-                )
-                .child(
-                    text("The quick brown fox jumps over 123 lazy dogs (0O 1lI -> !=)")
-                        .font(note_text_style((preview_size - 1.5).max(11.0), false, false))
-                        .color(preview_fg)
-                        .wrap(),
                 )
                 .child(
                     row()
@@ -1005,7 +1045,7 @@ fn view_font_card(
     let controls_row = row()
         .w_full()
         .px(12.0)
-        .py(8.0)
+        .py(6.0)
         .gap(8.0)
         .flex_wrap()
         .items_center()
@@ -1172,7 +1212,7 @@ fn view_tab_appearance(
     state: &SettingsUiState,
     c: SettingsColors,
 ) -> El {
-    let mut light_chips = row().gap(6.0).flex_wrap();
+    let mut light_chips = row().gap(5.0).flex_wrap();
     for th in themes.light_themes() {
         let active = settings.light_theme.eq_ignore_ascii_case(&th.name);
         let name = th.name.clone();
@@ -1183,8 +1223,8 @@ fn view_tab_appearance(
                 .key(format!("theme-light-{}", th.name))
                 .role("button")
                 .label(th.name.clone())
-                .px(9.0)
-                .py(5.0)
+                .px(8.0)
+                .py(4.0)
                 .radius(7.0)
                 .fill(bg_sw)
                 .border(if active { 2.0 } else { 1.0 }, if active { c.accent } else { c.card_border })
@@ -1197,7 +1237,7 @@ fn view_tab_appearance(
         );
     }
 
-    let mut dark_chips = row().gap(6.0).flex_wrap();
+    let mut dark_chips = row().gap(5.0).flex_wrap();
     for th in themes.dark_themes() {
         let active = settings.dark_theme.eq_ignore_ascii_case(&th.name);
         let name = th.name.clone();
@@ -1208,8 +1248,8 @@ fn view_tab_appearance(
                 .key(format!("theme-dark-{}", th.name))
                 .role("button")
                 .label(th.name.clone())
-                .px(9.0)
-                .py(5.0)
+                .px(8.0)
+                .py(4.0)
                 .radius(7.0)
                 .fill(bg_sw)
                 .border(if active { 2.0 } else { 1.0 }, if active { c.accent } else { c.card_border })
@@ -1336,16 +1376,16 @@ fn view_tab_appearance(
                 col()
                     .w_full()
                     .px(12.0)
-                    .py(9.0)
-                    .gap(6.0)
-                    .child(text("Light theme").font(ui_text_style(12.0, false)).color(c.subtle))
+                    .py(6.0)
+                    .gap(4.0)
+                    .child(text("Light theme").font(ui_text_style(11.5, false)).color(c.subtle))
                     .child(light_chips),
                 col()
                     .w_full()
                     .px(12.0)
-                    .py(9.0)
-                    .gap(6.0)
-                    .child(text("Dark theme").font(ui_text_style(12.0, false)).color(c.subtle))
+                    .py(6.0)
+                    .gap(4.0)
+                    .child(text("Dark theme").font(ui_text_style(11.5, false)).color(c.subtle))
                     .child(dark_chips),
                 choice_row(
                     "set-text-size",

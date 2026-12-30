@@ -3,6 +3,7 @@ use rune::{canvas_with, col, el, row, text, Color, Cursor, El, ScrollSpec, Shape
 use crate::domain::VoidNote;
 use crate::ui::app::RustNotesApp;
 use crate::ui::fonts::ui_text_style;
+use crate::ui::theme::ThemePalette;
 
 #[derive(Clone, Debug, Default)]
 pub struct VoidModalState {
@@ -11,10 +12,12 @@ pub struct VoidModalState {
     pub selected_idx: usize,
 }
 
-/// Centered cosmic nebula modal matching AntiNote's "THE VOID" recovery view.
+/// Centered cosmic nebula modal matching AntiNote's "THE VOID" recovery view,
+/// adapting cleanly to both dark and light themes with WCAG AA+ contrast.
 pub fn view_void_modal(
     void_notes: &[VoidNote],
     state: &VoidModalState,
+    theme: &ThemePalette,
     win_w: f32,
     win_h: f32,
 ) -> Option<El> {
@@ -22,30 +25,111 @@ pub fn view_void_modal(
         return None;
     }
 
+    let is_dark = theme.is_dark_theme;
     let compact = win_w < 520.0 || win_h < 360.0;
     let pad = if compact { 10.0 } else { 16.0 };
     let panel_w = (win_w - pad * 2.0).clamp(280.0, 470.0);
     let panel_h = (win_h - pad * 2.0).clamp(220.0, 400.0);
 
-    let fg_bright = Color::srgb_u8(232, 224, 240);
-    let fg_mid = Color::srgb_u8(168, 152, 184);
-    let fg_dim = Color::srgb_u8(130, 116, 148);
-    let hairline = Color::srgba_u8(170, 120, 200, 44);
-    let card_bg = Color::srgba_u8(26, 18, 36, 195);
-    let card_border = Color::srgba_u8(180, 130, 215, 36);
-    let danger_c = Color::srgb_u8(226, 98, 118);
+    let (
+        panel_bg,
+        panel_border,
+        scrim_bg,
+        fg_bright,
+        fg_mid,
+        fg_dim,
+        hairline,
+        card_bg,
+        card_border,
+        sel_bg,
+        sel_border,
+        restore_bg,
+        restore_hover,
+        restore_fg,
+        destroy_bg,
+        destroy_hover,
+        confirm_bg,
+        confirm_hover,
+        confirm_fg,
+        close_bg,
+        close_hover,
+        close_border,
+        danger_c,
+    ) = if is_dark {
+        (
+            Color::srgb_u8(10, 7, 16),
+            Color::srgba_u8(255, 255, 255, 38),
+            Color::srgba_u8(0, 0, 0, 165),
+            Color::srgb_u8(238, 232, 246),
+            Color::srgb_u8(198, 186, 214),
+            Color::srgb_u8(178, 164, 198),
+            Color::srgba_u8(186, 140, 218, 52),
+            Color::srgba_u8(28, 20, 40, 210),
+            Color::srgba_u8(188, 142, 224, 48),
+            Color::srgba_u8(54, 34, 78, 230),
+            Color::srgba_u8(204, 158, 242, 150),
+            Color::srgba_u8(124, 76, 174, 115),
+            Color::srgba_u8(146, 92, 200, 150),
+            Color::srgb_u8(244, 238, 252),
+            Color::srgba_u8(124, 34, 52, 105),
+            Color::srgba_u8(156, 42, 66, 145),
+            Color::srgba_u8(184, 42, 62, 205),
+            Color::srgba_u8(210, 54, 76, 228),
+            Color::WHITE,
+            Color::srgba_u8(38, 28, 54, 225),
+            Color::srgba_u8(58, 42, 80, 235),
+            Color::srgba_u8(196, 154, 232, 72),
+            Color::srgb_u8(248, 146, 162),
+        )
+    } else {
+        (
+            Color::srgb_u8(247, 244, 252),
+            Color::srgb_u8(202, 190, 220),
+            Color::srgba_u8(26, 20, 34, 100),
+            Color::srgb_u8(34, 22, 50),
+            Color::srgb_u8(70, 54, 92),
+            Color::srgb_u8(84, 66, 108),
+            Color::srgba_u8(124, 96, 160, 48),
+            Color::srgba_u8(255, 255, 255, 236),
+            Color::srgb_u8(206, 194, 224),
+            Color::srgba_u8(236, 226, 250, 245),
+            Color::srgb_u8(136, 86, 188),
+            Color::srgb_u8(102, 58, 156),
+            Color::srgb_u8(86, 46, 136),
+            Color::WHITE,
+            Color::srgba_u8(185, 28, 48, 24),
+            Color::srgba_u8(185, 28, 48, 42),
+            Color::srgb_u8(178, 28, 48),
+            Color::srgb_u8(152, 22, 40),
+            Color::WHITE,
+            Color::WHITE,
+            Color::srgb_u8(238, 232, 248),
+            Color::srgb_u8(182, 168, 204),
+            Color::srgb_u8(172, 24, 46),
+        )
+    };
 
     let nebula_bg = canvas_with(move |[w, h], _scale| {
         let cx = w * 0.5;
         let cy = h * 0.5;
         let radius_scale = (w.min(h) / 300.0).clamp(0.55, 1.0);
-        let lobes: [([f32; 2], f32, Color); 5] = [
-            ([-55.0, -25.0], 145.0, Color::srgba_u8(92, 22, 118, 42)),
-            ([62.0, -15.0], 135.0, Color::srgba_u8(84, 18, 110, 36)),
-            ([-25.0, 75.0], 155.0, Color::srgba_u8(104, 24, 130, 44)),
-            ([50.0, 68.0], 120.0, Color::srgba_u8(74, 14, 98, 34)),
-            ([0.0, 0.0], 92.0, Color::srgba_u8(6, 4, 10, 195)),
-        ];
+        let lobes: [([f32; 2], f32, Color); 5] = if is_dark {
+            [
+                ([-55.0, -25.0], 145.0, Color::srgba_u8(92, 22, 118, 44)),
+                ([62.0, -15.0], 135.0, Color::srgba_u8(84, 18, 110, 38)),
+                ([-25.0, 75.0], 155.0, Color::srgba_u8(104, 24, 130, 46)),
+                ([50.0, 68.0], 120.0, Color::srgba_u8(74, 14, 98, 36)),
+                ([0.0, 0.0], 92.0, Color::srgba_u8(10, 7, 16, 195)),
+            ]
+        } else {
+            [
+                ([-55.0, -25.0], 145.0, Color::srgba_u8(142, 92, 192, 24)),
+                ([62.0, -15.0], 135.0, Color::srgba_u8(118, 78, 178, 20)),
+                ([-25.0, 75.0], 155.0, Color::srgba_u8(158, 102, 204, 22)),
+                ([50.0, 68.0], 120.0, Color::srgba_u8(106, 72, 168, 18)),
+                ([0.0, 0.0], 92.0, Color::srgba_u8(247, 244, 252, 185)),
+            ]
+        };
         let mut sh = Shape::new();
         for ([ox, oy], r, c) in lobes {
             let sr = r * radius_scale;
@@ -56,6 +140,7 @@ pub fn view_void_modal(
         sh
     })
     .key("void-nebula-bg")
+    .label("Cosmic Void backdrop")
     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
 
     let soul_label = if void_notes.len() == 1 {
@@ -101,7 +186,7 @@ pub fn view_void_modal(
             )
             .child(
                 text("Deleted notes rest here until restored or expired.")
-                    .font(ui_text_style(11.0, false))
+                    .font(ui_text_style(11.5, false))
                     .color(fg_mid)
                     .wrap(),
             )
@@ -114,16 +199,8 @@ pub fn view_void_modal(
         let selected_idx = state.selected_idx.min(void_notes.len().saturating_sub(1));
         for (idx, vn) in void_notes.iter().enumerate() {
             let is_selected = idx == selected_idx;
-            let row_bg = if is_selected {
-                Color::srgba_u8(52, 32, 74, 225)
-            } else {
-                card_bg
-            };
-            let row_border = if is_selected {
-                Color::srgba_u8(196, 148, 235, 135)
-            } else {
-                card_border
-            };
+            let row_bg = if is_selected { sel_bg } else { card_bg };
+            let row_border = if is_selected { sel_border } else { card_border };
             let title = vn
                 .content
                 .lines()
@@ -174,8 +251,8 @@ pub fn view_void_modal(
                                 .px(10.0)
                                 .py(4.0)
                                 .radius(6.0)
-                                .fill(Color::srgba_u8(120, 74, 166, 95))
-                                .hover(Color::srgba_u8(140, 88, 192, 130))
+                                .fill(restore_bg)
+                                .hover(restore_hover)
                                 .cursor(Cursor::Pointer)
                                 .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
                                     s.restore_from_void(&id_restore, tx.t());
@@ -186,7 +263,7 @@ pub fn view_void_modal(
                                 .child(
                                     text("Restore")
                                         .font(ui_text_style(11.5, true))
-                                        .color(fg_bright),
+                                        .color(restore_fg),
                                 ),
                         )
                         .child(
@@ -197,15 +274,16 @@ pub fn view_void_modal(
                                 .px(8.0)
                                 .py(4.0)
                                 .radius(6.0)
-                                .fill(Color::srgba_u8(110, 32, 48, 85))
-                                .hover(Color::srgba_u8(145, 40, 62, 125))
+                                .fill(destroy_bg)
+                                .border(1.0, danger_c.alpha(0.45))
+                                .hover(destroy_hover)
                                 .cursor(Cursor::Pointer)
                                 .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
                                     s.destroy_void_note(&id_destroy, tx.t());
                                 })
                                 .child(
                                     text("Destroy")
-                                        .font(ui_text_style(11.5, false))
+                                        .font(ui_text_style(11.5, true))
                                         .color(danger_c),
                                 ),
                         ),
@@ -243,8 +321,8 @@ pub fn view_void_modal(
                         .px(10.0)
                         .py(5.0)
                         .radius(6.0)
-                        .fill(Color::srgba_u8(180, 42, 62, 180))
-                        .hover(Color::srgba_u8(206, 52, 74, 210))
+                        .fill(confirm_bg)
+                        .hover(confirm_hover)
                         .cursor(Cursor::Pointer)
                         .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
                             s.empty_void_all(tx.t());
@@ -252,7 +330,7 @@ pub fn view_void_modal(
                         .child(
                             text("Confirm Empty Void")
                                 .font(ui_text_style(11.5, true))
-                                .color(fg_bright),
+                                .color(confirm_fg),
                         ),
                 )
                 .child(
@@ -263,7 +341,8 @@ pub fn view_void_modal(
                         .px(8.0)
                         .py(5.0)
                         .radius(6.0)
-                        .fill(card_bg)
+                        .fill(close_bg)
+                        .border(1.0, close_border)
                         .cursor(Cursor::Pointer)
                         .on_press(|s: &mut RustNotesApp| {
                             s.void_modal.confirm_empty = false;
@@ -279,15 +358,16 @@ pub fn view_void_modal(
                     .px(10.0)
                     .py(5.0)
                     .radius(6.0)
-                    .fill(Color::srgba_u8(110, 32, 48, 85))
-                    .hover(Color::srgba_u8(145, 40, 62, 125))
+                    .fill(destroy_bg)
+                    .border(1.0, danger_c.alpha(0.45))
+                    .hover(destroy_hover)
                     .cursor(Cursor::Pointer)
                     .on_press(|s: &mut RustNotesApp| {
                         s.void_modal.confirm_empty = true;
                     })
                     .child(
                         text("Empty Void")
-                            .font(ui_text_style(11.5, false))
+                            .font(ui_text_style(11.5, true))
                             .color(danger_c),
                     ),
             );
@@ -311,8 +391,9 @@ pub fn view_void_modal(
                 .px(12.0)
                 .py(5.0)
                 .radius(6.0)
-                .fill(card_bg)
-                .hover(Color::srgba_u8(48, 34, 66, 220))
+                .fill(close_bg)
+                .border(1.0, close_border)
+                .hover(close_hover)
                 .cursor(Cursor::Pointer)
                 .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
                     s.void_modal.open = false;
@@ -324,14 +405,16 @@ pub fn view_void_modal(
 
     let panel = col()
         .key("void-modal-panel")
+        .role("dialog")
+        .label("The Void")
         .w(panel_w)
         .h(panel_h)
         .max_w_frac(1.0)
         .max_h_frac(1.0)
         .radius(14.0)
-        .fill(Color::srgb_u8(6, 4, 10))
-        .border(1.0, Color::srgba_u8(255, 255, 255, 30))
-        .shadow(10.0, 28.0, Color::srgba_u8(0, 0, 0, 150))
+        .fill(panel_bg)
+        .border(1.0, panel_border)
+        .shadow(10.0, 28.0, Color::srgba_u8(0, 0, 0, if is_dark { 150 } else { 75 }))
         .clip_rounded(14.0)
         .on_press(|_: &mut RustNotesApp| {})
         .child(header)
@@ -341,12 +424,13 @@ pub fn view_void_modal(
     Some(
         el()
             .key("void-modal-backdrop")
+            .label("Close modal")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .w_full()
             .h_full()
             .padding(pad)
             .center()
-            .fill(Color::srgba_u8(0, 0, 0, 165))
+            .fill(scrim_bg)
             .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
                 s.void_modal.open = false;
                 s.void_modal.confirm_empty = false;

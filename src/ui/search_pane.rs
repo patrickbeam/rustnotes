@@ -343,7 +343,7 @@ pub fn view_search_pane(
     let border = hex_to_color(&theme.type_hyper_light);
     let fg = hex_to_color(&theme.type_main);
     let subtle = hex_to_color(&theme.type_subtle);
-    let light = hex_to_color(&theme.type_light);
+    let meta_fg = hex_to_color(&theme.type_subtle_plus);
     let accent = hex_to_color(&theme.accent2_main);
     let now = Utc::now();
 
@@ -378,7 +378,7 @@ pub fn view_search_pane(
         .key(SEARCH_INPUT_KEY)
         .label("Search notes")
         .single_line()
-        .placeholder("Search notes...", light)
+        .placeholder("Search notes...", meta_fg.alpha(0.85))
         .color(fg)
         .caret(accent, accent.alpha(0.28))
         .grow(1.0)
@@ -388,11 +388,54 @@ pub fn view_search_pane(
         .py(4.0)
         .radius(6.0)
         .fill(fade)
-        .border(1.0, border)
+        .border(1.5, accent.alpha(0.82))
         .on_edit(|s: &mut RustNotesApp| &mut s.search_pane.query_edit)
         .on_input_change(|s: &mut RustNotesApp, _| {
             s.search_pane.selected_idx = 0;
         });
+
+    let view_toggle_label = if settings.search_card_view {
+        "Switch to List view (Grid active)"
+    } else {
+        "Switch to Grid view (List active)"
+    };
+    let view_seg = |label: &str, is_active: bool| {
+        el()
+            .px(if compact { 5.0 } else { 7.0 })
+            .h(20.0)
+            .center()
+            .radius(4.0)
+            .fill(if is_active {
+                accent.alpha(0.24)
+            } else {
+                Color::TRANSPARENT
+            })
+            .child(
+                text(label)
+                    .font(ui_text_style(if compact { 10.5 } else { 11.0 }, is_active))
+                    .color(if is_active { accent } else { meta_fg }),
+            )
+    };
+    let view_toggle_btn = row()
+        .key("search-view-toggle")
+        .role("button")
+        .label(view_toggle_label)
+        .shrink_by(0.0)
+        .h(26.0)
+        .px(2.0)
+        .gap(2.0)
+        .items_center()
+        .radius(6.0)
+        .fill(fade)
+        .border(1.0, accent.alpha(0.55))
+        .hover(accent.alpha(0.14))
+        .cursor(Cursor::Pointer)
+        .on_press(|s: &mut RustNotesApp| {
+            s.settings.search_card_view = !s.settings.search_card_view;
+            s.save_settings();
+        })
+        .child(view_seg("List", !settings.search_card_view))
+        .child(view_seg("Grid", settings.search_card_view));
 
     let mut top_row = row()
         .key("search-top-row")
@@ -415,17 +458,7 @@ pub fn view_search_pane(
                 }
             }),
         )
-        .child(
-            pill_btn(
-                "search-view-toggle",
-                if settings.search_card_view { "Grid" } else { "List" },
-                settings.search_card_view,
-            )
-            .on_press(|s: &mut RustNotesApp| {
-                s.settings.search_card_view = !s.settings.search_card_view;
-                s.save_settings();
-            }),
-        );
+        .child(view_toggle_btn);
 
     if !state.show_slotted {
         top_row = top_row.child(
@@ -640,7 +673,7 @@ pub fn view_search_pane(
                         .child(
                             text(rel.clone())
                                 .font(ui_text_style(10.5, false).mono())
-                                .color(light),
+                                .color(meta_fg),
                         ),
                 );
             }
@@ -659,7 +692,7 @@ pub fn view_search_pane(
                         .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
                             delete_ephemeral_in_search(s, &id_del, tx.t());
                         })
-                        .child(text("×").font(ui_text_style(12.0, true)).color(subtle)),
+                        .child(text("×").font(ui_text_style(12.0, true)).color(meta_fg)),
                 );
             }
 
@@ -669,14 +702,14 @@ pub fn view_search_pane(
                     card_top = card_top.child(
                         text(preview)
                             .font(ui_text_style(11.0, false).mono())
-                            .color(subtle)
+                            .color(meta_fg)
                             .truncate(),
                     );
                 }
                 item_el = item_el.child(card_top).child(
                     text(rel)
                         .font(ui_text_style(10.0, false).mono())
-                        .color(light),
+                        .color(meta_fg),
                 );
             } else {
                 item_el = item_el.child(top_line);
@@ -684,7 +717,7 @@ pub fn view_search_pane(
                     item_el = item_el.child(
                         text(preview)
                             .font(ui_text_style(11.0, false).mono())
-                            .color(subtle)
+                            .color(meta_fg)
                             .truncate(),
                     );
                 }
@@ -718,13 +751,15 @@ pub fn view_search_pane(
         .child(
             text(hint_text)
                 .font(ui_text_style(10.5, false))
-                .color(light)
+                .color(meta_fg)
                 .truncate(),
         );
     modal_children.push(footer);
 
     let mut panel = col()
         .key("search-pane-modal")
+        .role("dialog")
+        .label("Search notes")
         .w(panel_w)
         .h(panel_h)
         .max_w_frac(1.0)
@@ -745,6 +780,7 @@ pub fn view_search_pane(
     Some(
         el()
             .key("search-pane-backdrop")
+            .label("Close modal")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .w_full()
             .h_full()
