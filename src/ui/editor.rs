@@ -1692,7 +1692,7 @@ fn build_note_decorations_cached(
         )
     };
 
-    const TABLE_DIVIDER_POOL: &str = "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────";
+    const TABLE_DIVIDER_POOL: &str = "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────";
 
     let (find_bg, active_find_bg, active_find_fg) = if theme.is_dark_theme {
         (
@@ -1745,7 +1745,7 @@ fn build_note_decorations_cached(
     let mut table_col_widths: Vec<usize> = Vec::new();
     let mut table_scan_pipes: Vec<usize> = Vec::new();
     let mut fallback_inline_buf = String::new();
-    let table_divider_fit_chars = ((editor_w - 4.0).max(60.0) / (base_px * 0.61)).floor() as usize;
+    let table_divider_fit_chars = (editor_w.max(60.0) / (base_px * 0.602)).floor() as usize;
 
     for line in &doc.lines {
         let line_idx = line.line_index;
@@ -1840,7 +1840,7 @@ fn build_note_decorations_cached(
             if !trimmed.is_empty() {
                 let delim_range = (line_start + lead_ws)..(line_start + lead_ws + trimmed.len());
                 if !caret_intersects(caret_selection, &line.range) {
-                    let divider_chars = table_divider_fit_chars.clamp(12, 160);
+                    let divider_chars = table_divider_fit_chars.clamp(12, 200);
                     let divider_bytes = divider_chars * '─'.len_utf8();
                     deco.replacements.push((
                         delim_range.clone(),
@@ -1877,7 +1877,7 @@ fn build_note_decorations_cached(
                     LineFill::new(line_start, clean_end)
                         .bg(table_header_bg)
                         .radius(3.0)
-                        .outset(4.0, 1.0),
+                        .outset(0.0, 1.5),
                 );
             }
         } else if is_table_row {
@@ -1886,7 +1886,7 @@ fn build_note_decorations_cached(
                     LineFill::new(line_start, clean_end)
                         .bg(table_row_alt_bg)
                         .radius(2.0)
-                        .outset(4.0, 0.5),
+                        .outset(0.0, 0.5),
                 );
             }
             table_row_idx += 1;
@@ -2236,17 +2236,16 @@ fn build_note_decorations_cached(
                         let has_sp_before = ip_rel > 0 && bytes[ip_rel - 1] == b' ';
                         let has_sp_after = ip_rel + 1 < clean_len && bytes[ip_rel + 1] == b' ';
                         let rep = if pad == 0 && has_sp_before && has_sp_after {
-                            "│".to_owned()
+                            " │ ".to_owned()
                         } else {
-                            let mut s = String::with_capacity(pad + 5);
-                            if !has_sp_before {
-                                s.push(' ');
-                            }
-                            for _ in 0..pad {
+                            let pre_spaces = pad + if has_sp_before { 1 } else { 2 };
+                            let post_spaces = if has_sp_after { 1 } else { 2 };
+                            let mut s = String::with_capacity(pre_spaces + post_spaces + 3);
+                            for _ in 0..pre_spaces {
                                 s.push(' ');
                             }
                             s.push('│');
-                            if !has_sp_after {
+                            for _ in 0..post_spaces {
                                 s.push(' ');
                             }
                             s
@@ -5452,8 +5451,27 @@ mod tests {
             "pipe inside inline code span must not be replaced"
         );
         assert!(
-            away.replacements.iter().any(|(_, rep)| rep == "│"),
-            "inner pipes must render as '│'"
+            away.replacements.iter().any(|(_, rep)| rep == " │ "),
+            "inner pipes must render as balanced-padded ' │ ', got {:?}",
+            away.replacements
+        );
+        assert!(
+            away.line_fills
+                .iter()
+                .all(|lf| format!("{lf:?}").contains("outset_x: 0.0")),
+            "table line fills must align flush with editor width (outset_x == 0.0): {:?}",
+            away.line_fills
+        );
+        // Divider hairline fits full default editor_w (420px / (16 * 0.602) == 43 chars)
+        let delim_rep = away
+            .replacements
+            .iter()
+            .find(|(r, _)| r == &doc.lines[2].range)
+            .map(|(_, rep)| rep.chars().count())
+            .unwrap_or(0);
+        assert!(
+            (42..=45).contains(&delim_rep),
+            "expected full-width divider hairline (~43 chars at 420px), got {delim_rep}"
         );
         // Find highlight preserved inside table cell
         assert_eq!(away.highlights.len(), 1);
@@ -5892,8 +5910,9 @@ mod tests {
             .iter()
             .find(|(r, _)| r.start == row_pipe)
             .map(|(_, s)| s.as_str());
-        // "Metric" (6) is 1 char shorter than "Latency" (7), so header pipe pads 1 space before `│`
-        assert_eq!(header_rep, Some(" │"));
-        assert_eq!(row_rep, Some("│"));
+        // "Metric" (6) is 1 char shorter than "Latency" (7), so header pipe pads 1 extra space
+        // before `│` on top of balanced 2-space horizontal padding around `│`.
+        assert_eq!(header_rep, Some("  │ "));
+        assert_eq!(row_rep, Some(" │ "));
     }
 }
