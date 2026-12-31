@@ -60,7 +60,7 @@ pub fn view_void_modal(
         (
             Color::srgb_u8(10, 7, 16),
             Color::srgba_u8(255, 255, 255, 38),
-            Color::srgba_u8(0, 0, 0, 165),
+            Color::srgba_u8(0, 0, 0, 208),
             Color::srgb_u8(238, 232, 246),
             Color::srgb_u8(198, 186, 214),
             Color::srgb_u8(178, 164, 198),
@@ -86,7 +86,7 @@ pub fn view_void_modal(
         (
             Color::srgb_u8(247, 244, 252),
             Color::srgb_u8(202, 190, 220),
-            Color::srgba_u8(26, 20, 34, 100),
+            Color::srgba_u8(22, 16, 30, 155),
             Color::srgb_u8(34, 22, 50),
             Color::srgb_u8(70, 54, 92),
             Color::srgb_u8(84, 66, 108),
@@ -448,6 +448,7 @@ pub fn view_void_modal(
             .padding(pad)
             .center()
             .fill(scrim_bg)
+            .backdrop_blur(4.0)
             .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
                 s.void_modal.open = false;
                 s.void_modal.confirm_empty = false;

@@ -55,6 +55,7 @@ use crate::ui::search_pane::{
 use crate::ui::settings_ui::{view_settings_modal, SettingsTab, SettingsUiState};
 use crate::ui::slot_bar::{view_slot_bar, SlotBarState};
 use crate::ui::theme::{contrast_ink, hex_to_color, hex_to_color_alpha, ThemePalette, ThemeRegistry};
+use crate::ui::format_shortcut;
 use crate::ui::timer_view::{
     fire_timer_alert, view_fullscreen_timer, view_timer_pill, TimerUiState,
 };
@@ -3344,7 +3345,12 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
     let (win_w, win_h) = cx.window_size();
     let scale = cx.env().scale;
     let chrome_insets = cx.chrome_insets();
-    let titlebar_leading = chrome_insets.leading.max(cx.titlebar_inset());
+    let raw_leading = chrome_insets.leading.max(cx.titlebar_inset());
+    let titlebar_leading = if cfg!(target_os = "macos") || cx.titlebar_inset() > 70.0 {
+        raw_leading
+    } else {
+        0.0
+    };
     let active_theme = s.active_theme(system_dark);
 
     // Fullscreen timer mode takes over the canvas
@@ -3490,7 +3496,60 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
                 .fill(accent)
         };
 
-        let mut eph_wrapped = el()
+        let split_header = |key: &str, label: String, active: bool, t: &ThemePalette| {
+            let ac = hex_to_color(&t.accent2_main);
+            let ac_ink = contrast_ink(ac);
+            let bar_bg = if t.is_dark_theme {
+                hex_to_color(&t.background).mix(Color::WHITE, 0.04)
+            } else {
+                hex_to_color(&t.background_fade)
+            };
+            let line_c = if active {
+                ac
+            } else if t.is_dark_theme {
+                Color::srgba_u8(255, 255, 255, 24)
+            } else {
+                hex_to_color(&t.type_hyper_light)
+            };
+            let pill_bg = if active {
+                ac
+            } else if t.is_dark_theme {
+                Color::srgba_u8(46, 50, 52, 230)
+            } else {
+                hex_to_color(&t.background)
+            };
+            let pill_fg = if active {
+                ac_ink
+            } else {
+                hex_to_color(&t.type_subtle_plus)
+            };
+            row()
+                .key(key)
+                .w_full()
+                .h(24.0)
+                .shrink_by(0.0)
+                .px(10.0)
+                .items_center()
+                .justify_between()
+                .fill(bar_bg)
+                .border_sides([if active { 2.0 } else { 0.0 }, 0.0, 1.0, 0.0], line_c)
+                .child(
+                    el()
+                        .h(17.0)
+                        .px(6.0)
+                        .center()
+                        .radius(5.0)
+                        .fill(pill_bg)
+                        .child(
+                            text(label)
+                                .font(ui_text_style(10.0, active).mono())
+                                .color(pill_fg)
+                                .truncate(),
+                        ),
+                )
+        };
+
+        let mut eph_wrapped = col()
             .key("split-eph-wrap")
             .grow(1.0)
             .min_w(0.0)
@@ -3503,12 +3562,23 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
                     Color::TRANSPARENT
                 },
             )
+            .child(split_header(
+                "split-eph-badge",
+                "Notes".to_owned(),
+                !s.active_pane_is_secondary,
+                eph_theme,
+            ))
             .child(eph_pane);
         if !s.active_pane_is_secondary {
             eph_wrapped = eph_wrapped.child(active_indicator(eph_accent));
         }
 
-        let mut slot_wrapped = el()
+        let slot_badge_label = format!(
+            "Slot {} · {}",
+            s.active_slot.get() + 1,
+            s.active_slot.planet_name()
+        );
+        let mut slot_wrapped = col()
             .key("split-slot-wrap")
             .grow(1.0)
             .min_w(0.0)
@@ -3521,6 +3591,12 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
                     Color::TRANSPARENT
                 },
             )
+            .child(split_header(
+                "split-slot-badge",
+                slot_badge_label,
+                s.active_pane_is_secondary,
+                slot_theme,
+            ))
             .child(slot_pane);
         if s.active_pane_is_secondary {
             slot_wrapped = slot_wrapped.child(active_indicator(slot_accent));
@@ -3868,17 +3944,22 @@ fn view_top_chrome(
                 space_label,
                 s.viewing_slotted || s.settings.split_screen,
             )
+            .help(format!("Swap Notes & Slotted ({})", format_shortcut("T")))
             .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
                 s.swap_space();
                 s.slot_bar.touch(tx.t());
                 s.focus_active_editor(tx);
             }),
         )
-        .child(top_btn("top-btn-search", "Search", false).on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
-            s.find_bar.close();
-            s.search_pane.open_pane(s.viewing_slotted);
-            tx.focus(SEARCH_INPUT_KEY, false);
-        }));
+        .child(
+            top_btn("top-btn-search", "Search", false)
+                .help(format!("Search Notes ({})", format_shortcut("F")))
+                .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+                    s.find_bar.close();
+                    s.search_pane.open_pane(s.viewing_slotted);
+                    tx.focus(SEARCH_INPUT_KEY, false);
+                }),
+        );
 
     let center = if let Some(tp) = view_timer_pill(&s.timer, theme) {
         tp
@@ -3896,18 +3977,27 @@ fn view_top_chrome(
         );
     }
     let right = right
-        .child(top_btn("top-btn-void", "Void", false).on_press(|s: &mut RustNotesApp| {
-            s.open_void_modal();
-        }))
-        .child(top_btn("top-btn-settings", "Settings", false).on_press(|s: &mut RustNotesApp| {
-            s.open_settings();
-        }))
+        .child(
+            top_btn("top-btn-void", "Void", false)
+                .help("Open The Void (deleted notes)")
+                .on_press(|s: &mut RustNotesApp| {
+                    s.open_void_modal();
+                }),
+        )
+        .child(
+            top_btn("top-btn-settings", "Settings", false)
+                .help(format!("Open Settings ({})", format_shortcut(",")))
+                .on_press(|s: &mut RustNotesApp| {
+                    s.open_settings();
+                }),
+        )
         .child(
             top_btn(
                 "top-btn-pin",
                 if s.settings.pinned { "Pinned" } else { "Pin" },
                 s.settings.pinned,
             )
+            .help(format!("Toggle Always on Top ({})", format_shortcut("P")))
             .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
                 s.toggle_pin(tx.t());
             }),
@@ -4047,11 +4137,14 @@ fn view_bottom_chrome(
                 .key("bot-autopaste-pill")
                 .role("button")
                 .label("Stop AutoPaste")
+                .help("Stop AutoPaste capture")
+                .h(24.0)
                 .px(8.0)
-                .py(2.0)
-                .radius(10.0)
-                .fill(accent.alpha(0.22))
+                .center()
+                .radius(12.0)
+                .fill(accent)
                 .border(1.0, accent)
+                .hover(accent.brightness(1.06))
                 .cursor(Cursor::Pointer)
                 .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
                     s.autopaste.stop();
@@ -4060,27 +4153,32 @@ fn view_bottom_chrome(
                 .child(
                     text("AutoPaste ON ×")
                         .font(ui_text_style(10.5, true))
-                        .color(accent),
+                        .color(accent_ink),
                 ),
         );
     }
 
-    let circle_btn = |key: &str, glyph: &str, label: &str, active: bool| {
+    let circle_btn = |key: &str, glyph: &str, label: String, active: bool| {
         el()
             .key(key)
             .role("button")
-            .label(label)
+            .label(label.clone())
+            .help(label)
             .size(26.0, 26.0)
             .radius(13.0)
             .center()
-            .fill(if active { accent.alpha(0.24) } else { pill_bg })
+            .fill(if active { accent } else { pill_bg })
             .border(1.0, if active { accent } else { border })
-            .hover(accent.alpha(0.18))
+            .hover(if active {
+                accent.brightness(1.06)
+            } else {
+                accent.alpha(0.18)
+            })
             .cursor(Cursor::Pointer)
             .child(
                 text(glyph)
-                    .font(ui_text_style(12.0, true).mono())
-                    .color(if active { accent } else { fg }),
+                    .font(ui_text_style(13.0, true))
+                    .color(if active { accent_ink } else { fg }),
             )
     };
 
@@ -4126,6 +4224,13 @@ fn view_bottom_chrome(
     })
     .size(14.0, 14.0);
 
+    let img_btn_label = format!("Insert Image ({})", format_shortcut("Shift+I"));
+    let prev_btn_label = format!("Previous / Newer Note ({})", format_shortcut("["));
+    let next_btn_label = format!("Next / New Note at End ({})", format_shortcut("]"));
+    let split_btn_label = format!("Toggle Split Screen ({})", format_shortcut("Shift+T"));
+    let del_btn_label = format!("Delete Note ({})", format_shortcut("D"));
+    let export_btn_label = format!("Export & Actions ({})", format_shortcut("S"));
+
     let mut right = row()
         .gap(6.0)
         .items_center()
@@ -4133,7 +4238,8 @@ fn view_bottom_chrome(
             el()
                 .key("bot-btn-image")
                 .role("button")
-                .label("Insert Image (Cmd+Shift+I)")
+                .label(img_btn_label.clone())
+                .help(img_btn_label)
                 .size(26.0, 26.0)
                 .radius(13.0)
                 .center()
@@ -4147,7 +4253,7 @@ fn view_bottom_chrome(
                 .child(img_icon),
         )
         .child(
-            circle_btn("bot-btn-prev", "<", "Previous / Newer Note (Cmd+[)", false).on_press(
+            circle_btn("bot-btn-prev", "‹", prev_btn_label, false).on_press(
                 |s: &mut RustNotesApp, tx: &mut Tx| {
                     s.step_newer_or_create();
                     s.slot_bar.touch(tx.t());
@@ -4156,23 +4262,19 @@ fn view_bottom_chrome(
             ),
         )
         .child(
-            circle_btn(
-                "bot-btn-next",
-                ">",
-                "Next / New Note at End (Cmd+])",
-                false,
-            )
-            .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
-                s.step_older_or_create();
-                s.slot_bar.touch(tx.t());
-                s.focus_active_editor(tx);
-            }),
+            circle_btn("bot-btn-next", "›", next_btn_label, false).on_press(
+                |s: &mut RustNotesApp, tx: &mut Tx| {
+                    s.step_older_or_create();
+                    s.slot_bar.touch(tx.t());
+                    s.focus_active_editor(tx);
+                },
+            ),
         )
         .child({
             let split_active = s.settings.split_screen;
-            let pane_stroke = if split_active { accent } else { fg };
+            let pane_stroke = if split_active { accent_ink } else { fg };
             let pane_fill = if split_active {
-                accent.alpha(0.32)
+                accent_ink.alpha(0.22)
             } else {
                 Color::TRANSPARENT
             };
@@ -4196,17 +4298,18 @@ fn view_bottom_chrome(
             el()
                 .key("bot-btn-split")
                 .role("button")
-                .label("Toggle Split Screen (Cmd+Shift+T)")
+                .label(split_btn_label.clone())
+                .help(split_btn_label)
                 .size(26.0, 26.0)
                 .radius(13.0)
                 .center()
-                .fill(if split_active {
-                    accent.alpha(0.24)
-                } else {
-                    pill_bg
-                })
+                .fill(if split_active { accent } else { pill_bg })
                 .border(1.0, if split_active { accent } else { border })
-                .hover(accent.alpha(0.18))
+                .hover(if split_active {
+                    accent.brightness(1.06)
+                } else {
+                    accent.alpha(0.18)
+                })
                 .cursor(Cursor::Pointer)
                 .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
                     s.toggle_split_screen();
@@ -4251,7 +4354,8 @@ fn view_bottom_chrome(
             el()
                 .key("bot-btn-delete")
                 .role("button")
-                .label("Delete Note (Cmd+D)")
+                .label(del_btn_label.clone())
+                .help(del_btn_label)
                 .size(26.0, 26.0)
                 .radius(13.0)
                 .center()
@@ -4266,15 +4370,50 @@ fn view_bottom_chrome(
         );
     }
 
+    let export_icon_color = if s.export_menu_open { accent_ink } else { fg };
+    let export_icon = canvas_with(move |[w, h], _scale| {
+        let cx = w * 0.5;
+        let top = 2.0;
+        let mid_y = 6.2;
+        let bot = h - 2.0;
+        let left = 2.5;
+        let right = w - 2.5;
+        Shape::new()
+            // Upward arrow shaft + chevron
+            .line([cx, top], [cx, bot - 3.6], 1.3, LineCap::Round, export_icon_color)
+            .line([cx - 2.6, top + 2.6], [cx, top], 1.3, LineCap::Round, export_icon_color)
+            .line([cx + 2.6, top + 2.6], [cx, top], 1.3, LineCap::Round, export_icon_color)
+            // Tray base
+            .line([left, mid_y], [left, bot], 1.25, LineCap::Round, export_icon_color)
+            .line([left, bot], [right, bot], 1.25, LineCap::Round, export_icon_color)
+            .line([right, mid_y], [right, bot], 1.25, LineCap::Round, export_icon_color)
+    })
+    .size(14.0, 14.0);
+
     let right = right.child(
-        circle_btn("bot-btn-export", "^", "Export & Actions", s.export_menu_open).on_press(
-            |s: &mut RustNotesApp, tx: &mut Tx| {
+        el()
+            .key("bot-btn-export")
+            .role("button")
+            .label(export_btn_label.clone())
+            .help(export_btn_label)
+            .size(26.0, 26.0)
+            .radius(13.0)
+            .center()
+            .fill(if s.export_menu_open { accent } else { pill_bg })
+            .border(1.0, if s.export_menu_open { accent } else { border })
+            .hover(if s.export_menu_open {
+                accent.brightness(1.06)
+            } else {
+                accent.alpha(0.18)
+            })
+            .cursor(Cursor::Pointer)
+            .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
                 s.export_menu_open = !s.export_menu_open;
                 if !s.export_menu_open {
                     s.focus_active_editor(tx);
                 }
-            },
-        ),
+            })
+            .child(export_icon),
     );
 
     row()
@@ -4484,7 +4623,12 @@ fn view_delete_confirm_modal(theme: &ThemePalette, win_w: f32) -> El {
         .h_full()
         .padding(12.0)
         .center()
-        .fill(Color::srgba_u8(0, 0, 0, 150))
+        .fill(if theme.is_dark_theme {
+            Color::srgba_u8(0, 0, 0, 205)
+        } else {
+            Color::srgba_u8(20, 18, 16, 155)
+        })
+        .backdrop_blur(4.0)
         .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
             s.cancel_pending_delete(tx);
         })
@@ -5111,7 +5255,12 @@ fn view_image_lightbox(
         .w_full()
         .h_full()
         .center()
-        .fill(Color::srgba_u8(0, 0, 0, 165))
+        .fill(if theme.is_dark_theme {
+            Color::srgba_u8(0, 0, 0, 218)
+        } else {
+            Color::srgba_u8(18, 16, 14, 175)
+        })
+        .backdrop_blur(4.0)
         .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
             s.close_image_lightbox(tx);
         })
@@ -8672,5 +8821,54 @@ mod tests {
         assert!(rt_m.portal_warnings().is_empty());
         let _ = std::fs::remove_dir_all(&rt_m.state.data_dir);
         let _ = std::fs::remove_dir_all(&app.data_dir);
+    }
+
+    #[test]
+    fn issue17_platform_chrome_gutter_shortcuts_and_split_slot_badge() {
+        // 1. Without macOS titlebar inset (Linux/Windows default), top chrome uses 12px left padding
+        let mut app = test_app();
+        app.settings.split_screen = true;
+        let spec = AppSpec {
+            fonts: crate::ui::fonts::APP_FONTS,
+            families: crate::ui::fonts::APP_FAMILIES,
+            poll: Some(poll),
+            ..AppSpec::without_init("RustNotes", (420.0, 280.0), view)
+        };
+        let mut rt = App::new(spec)
+            .with_state(app)
+            .on_key_capture(on_key_capture)
+            .on_modifiers(on_modifiers)
+            .headless_runtime((420.0, 280.0), Env { system_dark: true, scale: 2.0 });
+        rt.frame(0.05);
+
+        let space_btn = element_info(&rt, "top-btn-space");
+        if cfg!(target_os = "macos") {
+            assert!(
+                space_btn.rect[0] >= 70.0,
+                "macOS top-btn-space x={} should preserve traffic-light gutter",
+                space_btn.rect[0]
+            );
+        } else {
+            assert!(
+                space_btn.rect[0] <= 16.0,
+                "non-macOS top-btn-space x={} should use compact 12px padding, not 86px gutter",
+                space_btn.rect[0]
+            );
+        }
+        // 2. Split screen mounts primary and secondary slot badges inside their panes
+        assert!(rt.find("split-eph-badge").is_some());
+        assert!(rt.find("split-slot-badge").is_some());
+
+        // 3. Cross-platform shortcut label helper matches host platform
+        let formatted = crate::ui::format_shortcut("F");
+        if cfg!(target_os = "macos") {
+            assert_eq!(formatted, "Cmd+F");
+        } else {
+            assert_eq!(formatted, "Ctrl+F");
+        }
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+        let _ = std::fs::remove_dir_all(&rt.state.data_dir);
     }
 }
