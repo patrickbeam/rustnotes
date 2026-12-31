@@ -1395,7 +1395,7 @@ impl NoteStore {
             for row in rows {
                 let (id, content, stack_order, deleted_s, created_s, updated_s, dirty_opt, base_hash, base_seq) =
                     row?;
-                let is_dirty = dirty_opt.map_or(true, |v| v != 0);
+                let is_dirty = dirty_opt != Some(0);
                 if !is_dirty || !seen.insert(id.clone()) {
                     continue;
                 }
@@ -1684,7 +1684,7 @@ fn apply_single_remote_record_tx(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let (local_dirty, base_hash, _local_seq, local_tomb) = match sync_row {
+    let (local_dirty, base_hash, local_seq, local_tomb) = match sync_row {
         Some((d, bh, seq, tb)) => (d != 0, bh, seq, tb),
         None => (false, None, 0, None),
     };
@@ -1770,7 +1770,10 @@ fn apply_single_remote_record_tx(
         }
     };
 
-    let remote_changed_from_base = base_hash.as_deref() != Some(remote.content_hash.as_str());
+    let remote_content_changed = base_hash.as_deref() != Some(remote.content_hash.as_str());
+    let remote_lifecycle_changed =
+        local_status != effective_status && remote.server_seq > local_seq;
+    let remote_changed_from_base = remote_content_changed || remote_lifecycle_changed;
     if local_dirty && !remote_changed_from_base {
         // Local dirty edits are already based on this exact remote version; keep local edits intact.
         tx.execute(
@@ -1842,6 +1845,13 @@ fn apply_single_remote_record_tx(
             }
         } else if local_updated_at >= remote_ts {
             // Local lifecycle state (Active vs Void/Purged) is newer; keep local & rebase server_seq.
+            let preserve_remote_active = matches!(
+                local_status,
+                SyncRecordStatus::Void | SyncRecordStatus::Purged
+            ) && effective_status == SyncRecordStatus::Active;
+            if preserve_remote_active {
+                insert_conflict_copy_tx(tx, "remote", &remote.content, remote.created_at)?;
+            }
             tx.execute(
                 "INSERT INTO sync_state (id, dirty, base_hash, server_seq, tombstone_at)
                  VALUES (?1, 1, ?2, ?3, ?4)
@@ -1857,9 +1867,18 @@ fn apply_single_remote_record_tx(
                 ],
             )?;
             return Ok(RemoteApplyResult {
-                changed: false,
-                conflict_created: false,
+                changed: preserve_remote_active,
+                conflict_created: preserve_remote_active,
             });
+        } else if local_status == SyncRecordStatus::Active
+            && matches!(
+                effective_status,
+                SyncRecordStatus::Void | SyncRecordStatus::Purged
+            )
+        {
+            // Remote Void/Purged is newer; preserve local offline edits as a conflict copy before applying.
+            insert_conflict_copy_tx(tx, "local", local_content, local_created_at)?;
+            conflict_created = true;
         }
     }
 
@@ -2784,5 +2803,229 @@ mod tests {
             .unwrap();
         assert_eq!(store.purge_void_before(cutoff).unwrap(), 1);
         assert!(store.list_void().unwrap().is_empty());
+    }
+
+    #[test]
+    fn active_vs_remote_void_preserves_local_offline_edit_as_conflict_copy() {
+        let mut store = NoteStore::open_in_memory().unwrap();
+        let note = store.create_ephemeral("Shared base content").unwrap();
+        let base_hash = sha256_hex(b"Shared base content");
+
+        // Mark initial note synced at server_seq = 1
+        let mut pushed = HashMap::new();
+        pushed.insert(
+            note.id.as_str().to_owned(),
+            (SyncRecordStatus::Active, base_hash.clone()),
+        );
+        store
+            .apply_sync_outcome(
+                "https://sync.example.com",
+                &pushed,
+                &[(note.id.as_str().to_owned(), 1)],
+                &[],
+                1,
+            )
+            .unwrap();
+
+        // User edits note offline
+        store
+            .update_note_content(&note.id, "Offline local edit that must survive")
+            .unwrap();
+
+        // Remote device deleted the base version to The Void at a newer timestamp
+        let future = Utc::now() + chrono::Duration::seconds(60);
+        let remote = SyncRemoteRecord {
+            id: note.id.clone(),
+            space: NoteSpace::Ephemeral,
+            status: SyncRecordStatus::Void,
+            content: "Shared base content".to_owned(),
+            content_hash: base_hash,
+            stack_order: note.stack_order,
+            created_at: note.created_at,
+            updated_at: future,
+            deleted_at: Some(future),
+            server_seq: 2,
+        };
+
+        let stats = store
+            .apply_sync_outcome(
+                "https://sync.example.com",
+                &HashMap::new(),
+                &[],
+                &[remote],
+                2,
+            )
+            .unwrap();
+
+        assert_eq!(stats.conflicts, 1);
+        assert!(store.get_note(&note.id).unwrap().is_none());
+        assert_eq!(store.list_void().unwrap().len(), 1);
+        assert_eq!(store.list_void().unwrap()[0].id, note.id);
+
+        let active_contents: Vec<String> = store
+            .list_ephemeral()
+            .unwrap()
+            .into_iter()
+            .map(|n| n.content)
+            .collect();
+        assert!(active_contents.iter().any(|c| {
+            c.contains("Conflict copy (local") && c.contains("Offline local edit that must survive")
+        }));
+    }
+
+    #[test]
+    fn active_vs_remote_purged_preserves_local_offline_edit_as_conflict_copy() {
+        let mut store = NoteStore::open_in_memory().unwrap();
+        let note = store.create_ephemeral("Shared base content").unwrap();
+        let base_hash = sha256_hex(b"Shared base content");
+
+        let mut pushed = HashMap::new();
+        pushed.insert(
+            note.id.as_str().to_owned(),
+            (SyncRecordStatus::Active, base_hash),
+        );
+        store
+            .apply_sync_outcome(
+                "https://sync.example.com",
+                &pushed,
+                &[(note.id.as_str().to_owned(), 1)],
+                &[],
+                1,
+            )
+            .unwrap();
+
+        store
+            .update_note_content(&note.id, "Offline edit vs purge")
+            .unwrap();
+
+        let future = Utc::now() + chrono::Duration::seconds(60);
+        let remote = SyncRemoteRecord {
+            id: note.id.clone(),
+            space: NoteSpace::Ephemeral,
+            status: SyncRecordStatus::Purged,
+            content: String::new(),
+            content_hash: sha256_hex(b""),
+            stack_order: note.stack_order,
+            created_at: note.created_at,
+            updated_at: future,
+            deleted_at: Some(future),
+            server_seq: 2,
+        };
+
+        let stats = store
+            .apply_sync_outcome(
+                "https://sync.example.com",
+                &HashMap::new(),
+                &[],
+                &[remote],
+                2,
+            )
+            .unwrap();
+
+        assert_eq!(stats.conflicts, 1);
+        assert!(store.get_note(&note.id).unwrap().is_none());
+        assert!(store.list_void().unwrap().is_empty());
+
+        let active_contents: Vec<String> = store
+            .list_ephemeral()
+            .unwrap()
+            .into_iter()
+            .map(|n| n.content)
+            .collect();
+        assert!(active_contents.iter().any(|c| {
+            c.contains("Conflict copy (local") && c.contains("Offline edit vs purge")
+        }));
+    }
+
+    #[test]
+    fn local_void_or_purged_newer_vs_remote_active_preserves_remote_edit_as_conflict_copy() {
+        for purge_locally in [false, true] {
+            let mut store = NoteStore::open_in_memory().unwrap();
+            let note = store.create_ephemeral("Shared base content").unwrap();
+            let base_hash = sha256_hex(b"Shared base content");
+
+            let mut pushed = HashMap::new();
+            pushed.insert(
+                note.id.as_str().to_owned(),
+                (SyncRecordStatus::Active, base_hash),
+            );
+            store
+                .apply_sync_outcome(
+                    "https://sync.example.com",
+                    &pushed,
+                    &[(note.id.as_str().to_owned(), 1)],
+                    &[],
+                    1,
+                )
+                .unwrap();
+
+            // Local device moves note to Void (or permanently purges it) with a newer timestamp
+            store.delete_to_void(&note.id).unwrap();
+            if purge_locally {
+                store.destroy_from_void(&note.id).unwrap();
+            }
+
+            // Remote device edited the note earlier than local deletion
+            let earlier = Utc::now() - chrono::Duration::seconds(60);
+            let remote_content = "Remote active edit that must survive";
+            let remote = SyncRemoteRecord {
+                id: note.id.clone(),
+                space: NoteSpace::Ephemeral,
+                status: SyncRecordStatus::Active,
+                content: remote_content.to_owned(),
+                content_hash: sha256_hex(remote_content.as_bytes()),
+                stack_order: note.stack_order,
+                created_at: note.created_at,
+                updated_at: earlier,
+                deleted_at: None,
+                server_seq: 2,
+            };
+
+            let stats = store
+                .apply_sync_outcome(
+                    "https://sync.example.com",
+                    &HashMap::new(),
+                    &[],
+                    &[remote],
+                    2,
+                )
+                .unwrap();
+
+            assert_eq!(stats.conflicts, 1);
+            assert_eq!(stats.pulled, 1);
+            assert!(store.get_note(&note.id).unwrap().is_none());
+            if purge_locally {
+                assert!(store.list_void().unwrap().is_empty());
+            } else {
+                assert_eq!(store.list_void().unwrap().len(), 1);
+                assert_eq!(store.list_void().unwrap()[0].id, note.id);
+            }
+
+            let active_contents: Vec<String> = store
+                .list_ephemeral()
+                .unwrap()
+                .into_iter()
+                .map(|n| n.content)
+                .collect();
+            assert!(active_contents.iter().any(|c| {
+                c.contains("Conflict copy (remote") && c.contains(remote_content)
+            }));
+
+            // Original record stays dirty with rebased base_server_seq = 2 so next push succeeds
+            let dirty = store.collect_dirty_sync_records().unwrap();
+            let orig_dirty = dirty
+                .iter()
+                .find(|r| r.id == note.id)
+                .expect("original record stays dirty");
+            assert_eq!(orig_dirty.base_server_seq, 2);
+            assert_eq!(
+                orig_dirty.status,
+                if purge_locally {
+                    SyncRecordStatus::Purged
+                } else {
+                    SyncRecordStatus::Void
+                }
+            );
+        }
     }
 }

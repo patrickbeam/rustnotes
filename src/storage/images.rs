@@ -234,7 +234,25 @@ pub fn resolve_image_path(data_dir: &Path, target: &str) -> Option<PathBuf> {
 }
 
 pub fn validate_managed_image_filename(filename: &str) -> bool {
-    if filename.is_empty() || filename.contains('/') || filename.contains('\\') {
+    if filename.is_empty() || filename.len() > 255 || filename.contains("..") {
+        return false;
+    }
+    let bytes = filename.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    let Some((stem, ext)) = filename.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty()
+        || stem.len() > 250
+        || !stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b' ' | b'(' | b')' | b'-'))
+    {
+        return false;
+    }
+    if !ext.bytes().all(|b| b.is_ascii_alphabetic()) || !is_supported_image_extension(ext) {
         return false;
     }
     let p = Path::new(filename);
@@ -242,7 +260,7 @@ pub fn validate_managed_image_filename(filename: &str) -> bool {
     matches!(
         (comps.next(), comps.next()),
         (Some(Component::Normal(_)), None)
-    ) && is_supported_image_file(p)
+    )
 }
 
 /// Save bytes under a specific managed image filename (`images/<filename>`) atomically.
@@ -1288,5 +1306,36 @@ mod tests {
         assert!(nested_png.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_managed_image_filename_matches_server_rules() {
+        assert!(validate_managed_image_filename("img-20260101-120000-abcd1234.png"));
+        assert!(validate_managed_image_filename("my diagram (1).png"));
+        assert!(validate_managed_image_filename("diagram.v2.JPG"));
+        assert!(validate_managed_image_filename(&format!(
+            "{}.png",
+            "a".repeat(250)
+        )));
+
+        assert!(!validate_managed_image_filename(""));
+        assert!(!validate_managed_image_filename(".hidden.png"));
+        assert!(!validate_managed_image_filename("..png"));
+        assert!(!validate_managed_image_filename("foo..bar.png"));
+        assert!(!validate_managed_image_filename("sub/img.png"));
+        assert!(!validate_managed_image_filename("sub\\img.png"));
+        assert!(!validate_managed_image_filename("bad\x00name.png"));
+        assert!(!validate_managed_image_filename("bad\nname.png"));
+        assert!(!validate_managed_image_filename(" leading.png"));
+        assert!(!validate_managed_image_filename("trailing.png "));
+        assert!(!validate_managed_image_filename("note.txt"));
+        assert!(!validate_managed_image_filename(&format!(
+            "{}.png",
+            "a".repeat(251)
+        )));
+        assert!(!validate_managed_image_filename(&format!(
+            "{}.png",
+            "a".repeat(252)
+        )));
     }
 }

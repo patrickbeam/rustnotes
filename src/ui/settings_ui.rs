@@ -2130,6 +2130,7 @@ fn view_tab_sync(
                     .fill(c.ctrl_bg)
                     .on_edit(|s: &mut RustNotesApp| &mut s.settings_ui.sync_token_edit)
                     .on_input_change(|s: &mut RustNotesApp, _| {
+                        s.settings_ui.sync_show_token = true;
                         s.settings.sync_auth_token =
                             s.settings_ui.sync_token_edit.text.trim().to_owned();
                         s.save_settings();
@@ -2164,8 +2165,9 @@ fn view_tab_sync(
                             .color(c.subtle),
                     ),
             )
-            .child(action_btn("sync-token-toggle", "Edit / Show", false, c, |s, _| {
+            .child(action_btn("sync-token-toggle", "Edit / Show", false, c, |s, tx| {
                 s.settings_ui.sync_show_token = true;
+                tx.focus("sync-token-input", false);
             }))
     };
 

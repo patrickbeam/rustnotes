@@ -213,6 +213,8 @@ pub struct SyncBatchResponse {
     pub uploaded_images: Vec<String>,
     pub downloaded_images: Vec<String>,
     pub had_conflicts: bool,
+    pub rejected_non_conflict: Vec<(String, String)>,
+    pub skipped_images: Vec<(String, u16)>,
     pub r2_disabled: bool,
 }
 
@@ -243,7 +245,7 @@ pub enum SyncState {
 pub enum SyncEvent {
     Completed {
         manual: bool,
-        result: Result<SyncBatchResponse, String>,
+        result: Box<Result<SyncBatchResponse, String>>,
     },
     HealthChecked {
         result: Result<HealthResponse, String>,
@@ -427,6 +429,19 @@ fn image_content_type(filename: &str) -> &'static str {
     }
 }
 
+fn percent_encode_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
 /// Phase 2 (background thread): execute HTTP push/pull and R2 image transfers.
 pub fn execute_sync_batch(
     batch: SyncBatchRequest,
@@ -437,6 +452,7 @@ pub fn execute_sync_batch(
     let auth_header = format!("Bearer {}", batch.config.auth_token);
 
     let mut uploaded_images = Vec::new();
+    let mut skipped_images = Vec::new();
     let mut r2_disabled = false;
 
     // 1. Upload referenced local images first so remote devices never see broken image links.
@@ -448,7 +464,8 @@ pub fn execute_sync_batch(
             if !validate_managed_image_filename(filename) {
                 continue;
             }
-            let url = format!("{}/v1/images/{filename}", batch.config.server_url);
+            let encoded = percent_encode_path_segment(filename);
+            let url = format!("{}/v1/images/{encoded}", batch.config.server_url);
 
             // Check if server already has this immutable image
             match img_agent
@@ -464,6 +481,10 @@ pub fn execute_sync_batch(
                 Err(ureq::Error::Status(501, _)) => {
                     r2_disabled = true;
                     break;
+                }
+                Err(ureq::Error::Status(status @ (400 | 413), _)) => {
+                    skipped_images.push((filename.clone(), status));
+                    continue;
                 }
                 Err(ureq::Error::Status(404, _)) => {
                     // Proceed to PUT
@@ -491,6 +512,10 @@ pub fn execute_sync_batch(
                     r2_disabled = true;
                     break;
                 }
+                Err(ureq::Error::Status(status @ (400 | 413), _)) => {
+                    skipped_images.push((filename.clone(), status));
+                }
+                Err(ureq::Error::Status(401 | 403, _)) => return Err(SyncError::Unauthorized),
                 Err(err) => return Err(map_ureq_error(err)),
             }
         }
@@ -501,6 +526,7 @@ pub fn execute_sync_batch(
     let mut accepted = Vec::new();
     let mut remote_by_id: HashMap<String, SyncRemoteRecord> = HashMap::new();
     let mut had_conflicts = false;
+    let mut rejected_non_conflict = Vec::new();
     let mut pending_push = Some(batch.push_items);
 
     let sync_url = format!("{}/v1/sync", batch.config.server_url);
@@ -527,16 +553,22 @@ pub fn execute_sync_batch(
             accepted.push((acc.id, acc.server_seq));
         }
         for rej in parsed.rejected {
-            had_conflicts = true;
-            if let Some(server_rec) = rej.server_record {
-                let rec = wire_to_remote_record(server_rec)?;
-                let key = rec.id.as_str().to_owned();
-                if remote_by_id
-                    .get(&key)
-                    .map_or(true, |prev| rec.server_seq >= prev.server_seq)
-                {
-                    remote_by_id.insert(key, rec);
+            if rej.reason == "conflict" {
+                if let Some(server_rec) = rej.server_record {
+                    had_conflicts = true;
+                    let rec = wire_to_remote_record(server_rec)?;
+                    let key = rec.id.as_str().to_owned();
+                    if remote_by_id
+                        .get(&key)
+                        .is_none_or(|prev| rec.server_seq >= prev.server_seq)
+                    {
+                        remote_by_id.insert(key, rec);
+                    }
+                } else {
+                    rejected_non_conflict.push((rej.id, rej.reason));
                 }
+            } else {
+                rejected_non_conflict.push((rej.id, rej.reason));
             }
         }
         for wire in parsed.changes {
@@ -544,7 +576,7 @@ pub fn execute_sync_batch(
             let key = rec.id.as_str().to_owned();
             if remote_by_id
                 .get(&key)
-                .map_or(true, |prev| rec.server_seq >= prev.server_seq)
+                .is_none_or(|prev| rec.server_seq >= prev.server_seq)
             {
                 remote_by_id.insert(key, rec);
             }
@@ -580,7 +612,8 @@ pub fn execute_sync_batch(
             if !validate_managed_image_filename(&filename) {
                 continue;
             }
-            let url = format!("{}/v1/images/{filename}", batch.config.server_url);
+            let encoded = percent_encode_path_segment(&filename);
+            let url = format!("{}/v1/images/{encoded}", batch.config.server_url);
             match img_agent
                 .get(&url)
                 .set("Authorization", &auth_header)
@@ -605,6 +638,9 @@ pub fn execute_sync_batch(
                 Err(ureq::Error::Status(404, _)) => {
                     // Image not on remote yet; don't abort note sync.
                 }
+                Err(ureq::Error::Status(status @ (400 | 413), _)) => {
+                    skipped_images.push((filename, status));
+                }
                 Err(ureq::Error::Status(401 | 403, _)) => return Err(SyncError::Unauthorized),
                 Err(err) => return Err(map_ureq_error(err)),
             }
@@ -620,6 +656,8 @@ pub fn execute_sync_batch(
         uploaded_images,
         downloaded_images,
         had_conflicts,
+        rejected_non_conflict,
+        skipped_images,
         r2_disabled,
     })
 }
@@ -704,11 +742,14 @@ mod tests {
         seq: i64,
         notes: HashMap<String, (SyncWireRecord, String)>, // id -> (record, last_device_id)
         images: HashMap<String, Vec<u8>>,
+        forced_reject_reason: Option<String>,
+        forced_image_status: HashMap<String, u16>,
+        seen_image_paths: Vec<String>,
     }
 
     struct MockSyncServer {
         url: String,
-        _state: Arc<Mutex<MockServerState>>,
+        state: Arc<Mutex<MockServerState>>,
         stop: Arc<std::sync::atomic::AtomicBool>,
     }
 
@@ -724,6 +765,9 @@ mod tests {
                 seq: 0,
                 notes: HashMap::new(),
                 images: HashMap::new(),
+                forced_reject_reason: None,
+                forced_image_status: HashMap::new(),
+                seen_image_paths: Vec::new(),
             }));
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let state_clone = state.clone();
@@ -746,10 +790,33 @@ mod tests {
 
             Self {
                 url: format!("http://{addr}"),
-                _state: state,
+                state,
                 stop,
             }
         }
+    }
+
+    fn percent_decode_segment(raw: &str) -> String {
+        let bytes = raw.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let (Ok(hex_str), true) = (
+                    std::str::from_utf8(&bytes[i + 1..i + 3]),
+                    bytes[i + 1].is_ascii_hexdigit() && bytes[i + 2].is_ascii_hexdigit(),
+                ) {
+                    if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                        out.push(val);
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
     }
 
     impl Drop for MockSyncServer {
@@ -833,6 +900,14 @@ mod tests {
             let mut pushed_ids = HashSet::new();
 
             for item in req.changes {
+                if let Some(reason) = st.forced_reject_reason.clone() {
+                    rejected.push(SyncRejectedItem {
+                        id: item.id.clone(),
+                        reason,
+                        server_record: None,
+                    });
+                    continue;
+                }
                 if let Some((existing, last_dev)) = st.notes.get(&item.id) {
                     if existing.server_seq > item.base_server_seq
                         && existing.content_hash != item.content_hash
@@ -891,25 +966,36 @@ mod tests {
             return;
         }
 
-        if let Some(fname) = path.strip_prefix("/v1/images/") {
+        if let Some(raw_fname) = path.strip_prefix("/v1/images/") {
+            st.seen_image_paths.push(path.to_owned());
+            let fname = percent_decode_segment(raw_fname);
             if !st.r2_enabled {
                 write_http_response(stream, 501, "Not Implemented", "application/json", br#"{"error":"r2_disabled"}"#);
                 return;
             }
+            if let Some(&forced_status) = st.forced_image_status.get(&fname) {
+                let reason = match forced_status {
+                    400 => "Bad Request",
+                    413 => "Payload Too Large",
+                    _ => "Error",
+                };
+                write_http_response(stream, forced_status, reason, "application/json", br#"{"error":"forced"}"#);
+                return;
+            }
             match method {
                 "HEAD" => {
-                    if st.images.contains_key(fname) {
+                    if st.images.contains_key(&fname) {
                         write_http_response(stream, 200, "OK", "application/octet-stream", b"");
                     } else {
                         write_http_response(stream, 404, "Not Found", "application/json", b"");
                     }
                 }
                 "PUT" => {
-                    st.images.insert(fname.to_owned(), body);
+                    st.images.insert(fname, body);
                     write_http_response(stream, 201, "Created", "application/json", br#"{"ok":true}"#);
                 }
                 "GET" => {
-                    if let Some(data) = st.images.get(fname) {
+                    if let Some(data) = st.images.get(&fname) {
                         write_http_response(stream, 200, "OK", "application/octet-stream", data);
                     } else {
                         write_http_response(stream, 404, "Not Found", "application/json", b"");
@@ -925,9 +1011,11 @@ mod tests {
 
     #[test]
     fn privacy_gate_blocks_sync_when_off() {
-        let mut s = Settings::default();
-        s.sync_server_url = "https://example.workers.dev".into();
-        s.sync_auth_token = "secret".into();
+        let mut s = Settings {
+            sync_server_url: "https://example.workers.dev".into(),
+            sync_auth_token: "secret".into(),
+            ..Default::default()
+        };
         assert!(matches!(
             SyncConfig::from_settings(&s),
             Err(SyncError::DisabledByPrivacyGate)
@@ -1063,6 +1151,109 @@ mod tests {
         assert!(a_contents
             .iter()
             .any(|c| c.contains("Conflict copy") && c.contains("Edit from MacBook")));
+
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn non_conflict_rejection_does_not_set_had_conflicts() {
+        let server = MockSyncServer::start("tok-rej", false);
+        server.state.lock().unwrap().forced_reject_reason =
+            Some("content_too_large".to_owned());
+        let cfg = SyncConfig::new(&server.url, "tok-rej", false).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("rustnotes-rej-{}", uuid::Uuid::new_v4()));
+        let mut store = NoteStore::open(&dir.join("notes.db")).unwrap();
+        let note = store.create_ephemeral("Oversized note").unwrap();
+
+        let batch = prepare_sync_batch(&mut store, &dir, &cfg).unwrap();
+        let resp = execute_sync_batch(batch, &dir).unwrap();
+        assert!(!resp.had_conflicts);
+        assert_eq!(
+            resp.rejected_non_conflict,
+            vec![(note.id.as_str().to_owned(), "content_too_large".to_owned())]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_sync_percent_encodes_spaces_and_skips_400_413_without_aborting_notes() {
+        assert_eq!(
+            percent_encode_path_segment("my diagram (1).png"),
+            "my%20diagram%20%281%29.png"
+        );
+        assert_eq!(
+            percent_encode_path_segment("img-20260101-abcd.png"),
+            "img-20260101-abcd.png"
+        );
+
+        let server = MockSyncServer::start("tok-img", true);
+        server
+            .state
+            .lock()
+            .unwrap()
+            .forced_image_status
+            .insert("too-big.png".to_owned(), 413);
+        server
+            .state
+            .lock()
+            .unwrap()
+            .forced_image_status
+            .insert("bad-img.png".to_owned(), 400);
+
+        let cfg = SyncConfig::new(&server.url, "tok-img", true).unwrap();
+        let dir_a = std::env::temp_dir().join(format!("rustnotes-imga-{}", uuid::Uuid::new_v4()));
+        let dir_b = std::env::temp_dir().join(format!("rustnotes-imgb-{}", uuid::Uuid::new_v4()));
+        let mut dev_a = NoteStore::open(&dir_a.join("notes.db")).unwrap();
+        let mut dev_b = NoteStore::open(&dir_b.join("notes.db")).unwrap();
+
+        let ok_bytes = b"\x89PNG\r\n\x1a\nspaced-image-bytes";
+        save_managed_image_bytes(&dir_a, "my diagram (1).png", ok_bytes).unwrap();
+        save_managed_image_bytes(&dir_a, "too-big.png", b"\x89PNG\r\n\x1a\nbig").unwrap();
+        save_managed_image_bytes(&dir_a, "bad-img.png", b"\x89PNG\r\n\x1a\nbad").unwrap();
+
+        let note = dev_a
+            .create_ephemeral(
+                "Note with images\n![ok](<images/my diagram (1).png>)\n![big](images/too-big.png)\n![bad](images/bad-img.png)",
+            )
+            .unwrap();
+
+        // Push from A: 413 and 400 images are skipped non-fatally while note and spaced image succeed
+        let batch_a = prepare_sync_batch(&mut dev_a, &dir_a, &cfg).unwrap();
+        let resp_a = execute_sync_batch(batch_a, &dir_a).unwrap();
+        assert_eq!(resp_a.accepted.len(), 1);
+        assert_eq!(resp_a.uploaded_images, vec!["my diagram (1).png".to_owned()]);
+        assert_eq!(resp_a.skipped_images.len(), 2);
+        assert!(resp_a.skipped_images.contains(&("too-big.png".to_owned(), 413)));
+        assert!(resp_a.skipped_images.contains(&("bad-img.png".to_owned(), 400)));
+        commit_sync_batch(&mut dev_a, &resp_a).unwrap();
+
+        // Verify the wire path was percent-encoded
+        assert!(server
+            .state
+            .lock()
+            .unwrap()
+            .seen_image_paths
+            .iter()
+            .any(|p| p == "/v1/images/my%20diagram%20%281%29.png"));
+
+        // Pull on B: note pulls cleanly, spaced image downloads, 413 & 400 downloads skip non-fatally
+        let batch_b = prepare_sync_batch(&mut dev_b, &dir_b, &cfg).unwrap();
+        let resp_b = execute_sync_batch(batch_b, &dir_b).unwrap();
+        assert_eq!(resp_b.downloaded_images, vec!["my diagram (1).png".to_owned()]);
+        assert_eq!(resp_b.skipped_images.len(), 2);
+        commit_sync_batch(&mut dev_b, &resp_b).unwrap();
+
+        assert_eq!(
+            dev_b.get_note(&note.id).unwrap().unwrap().content,
+            note.content
+        );
+        assert_eq!(
+            fs::read(dir_b.join(IMAGES_DIR_NAME).join("my diagram (1).png")).unwrap(),
+            ok_bytes
+        );
 
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
