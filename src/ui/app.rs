@@ -8842,11 +8842,19 @@ mod tests {
         rt.frame(0.05);
 
         let space_btn = element_info(&rt, "top-btn-space");
-        assert!(
-            space_btn.rect[0] <= 16.0,
-            "non-macOS top-btn-space x={} should use compact 12px padding, not 86px gutter",
-            space_btn.rect[0]
-        );
+        if cfg!(target_os = "macos") {
+            assert!(
+                space_btn.rect[0] >= 70.0,
+                "macOS top-btn-space x={} should preserve traffic-light gutter",
+                space_btn.rect[0]
+            );
+        } else {
+            assert!(
+                space_btn.rect[0] <= 16.0,
+                "non-macOS top-btn-space x={} should use compact 12px padding, not 86px gutter",
+                space_btn.rect[0]
+            );
+        }
         // 2. Split screen mounts primary and secondary slot badges inside their panes
         assert!(rt.find("split-eph-badge").is_some());
         assert!(rt.find("split-slot-badge").is_some());
