@@ -2579,6 +2579,7 @@ pub fn view_note_pane(
     state: &NotePaneState,
     cmd_held: bool,
     editor_focused: bool,
+    compact_inline_images: bool,
 ) -> El {
     let fp = settings_parse_fingerprint(settings, currency_rates);
     let text_hash = hash_text(content);
@@ -2850,7 +2851,7 @@ pub fn view_note_pane(
     if !doc.images.is_empty() {
         let content_w = (pane_width - pad_x * 2.0).max(180.0);
         let max_img_h = if pane_height < 300.0 {
-            84.0
+            72.0
         } else if pane_height < 360.0 {
             130.0
         } else {
@@ -2868,6 +2869,7 @@ pub fn view_note_pane(
                 max_img_h,
                 scale,
                 theme,
+                compact_inline_images,
             ) {
                 editor = editor.line_widget(img.full_range.start, widget_h, widget_el);
             }
@@ -3071,8 +3073,19 @@ pub(crate) fn compute_inline_image_card_layout_with_max_h(
     max_img_h: f32,
 ) -> (f32, f32) {
     let (disp_w, img_box_h) = compute_inline_image_display_size(iw, ih, max_img_w, max_img_h);
-    let card_w = disp_w.max(INLINE_IMAGE_MIN_CARD_W).min(max_img_w).round();
+    let card_w = if inline_image_uses_horizontal_card(disp_w, img_box_h, max_img_w) {
+        let side_w = (max_img_w - disp_w - 1.0).clamp(160.0, 224.0).round();
+        (disp_w + 1.0 + side_w).min(max_img_w).round()
+    } else {
+        disp_w.max(INLINE_IMAGE_MIN_CARD_W).min(max_img_w).round()
+    };
     (card_w, img_box_h)
+}
+
+fn inline_image_uses_horizontal_card(disp_w: f32, img_box_h: f32, max_img_w: f32) -> bool {
+    disp_w + 16.0 < INLINE_IMAGE_MIN_CARD_W
+        && img_box_h <= 140.0
+        && max_img_w >= disp_w + 160.0
 }
 
 /// Mirror `rune::ImageCache::file_scaled` downscaling for large raster images so the loading
@@ -3108,6 +3121,7 @@ fn build_inline_image_widget(
     max_img_h: f32,
     scale: f32,
     theme: &ThemePalette,
+    compact_inline_images: bool,
 ) -> Option<(f32, El)> {
     let path = resolve_image_path(data_dir, &img.url)?;
     let alt_label = if img.alt.trim().is_empty() {
@@ -3199,11 +3213,18 @@ fn build_inline_image_widget(
     if !path.exists() {
         let rel_path = img.url.clone();
         let copy_path_val = rel_path.clone();
+        let detail_text = if img.alt.trim().is_empty() {
+            rel_path.clone()
+        } else {
+            format!("{} · {rel_path}", img.alt.trim())
+        };
+        let relocate_range = md_range.clone();
+        let relocate_alt = img.alt.trim().to_owned();
         let remove_range = md_range.clone();
         let path_for_retry = path.clone();
-        let card_w = max_img_w.min(520.0);
-        let stacked = card_w < 360.0;
-        let card_h = if stacked { 80.0 } else { 54.0 };
+        let card_w = content_w.min(720.0);
+        let stacked = card_w < 540.0;
+        let card_h = if stacked { 84.0 } else { 54.0 };
 
         let info_block = row()
             .grow(1.0)
@@ -3232,7 +3253,7 @@ fn build_inline_image_widget(
                             .truncate(),
                     )
                     .child(
-                        text(rel_path)
+                        text(detail_text)
                             .font(ui_text_style(10.5, false).mono())
                             .color(secondary_fg)
                             .truncate(),
@@ -3245,13 +3266,32 @@ fn build_inline_image_widget(
             .items_center()
             .child(
                 status_pill_btn(
+                    format!("img-missing-relocate-{pane_id}-{idx}"),
+                    "Relocate",
+                    "Relocate missing image file",
+                    accent,
+                    pill_bg,
+                    accent.alpha(0.55),
+                    accent.alpha(0.2),
+                )
+                .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                    s.open_relocate_image_picker(
+                        is_secondary,
+                        relocate_range.clone(),
+                        relocate_alt.clone(),
+                        tx,
+                    );
+                }),
+            )
+            .child(
+                status_pill_btn(
                     format!("img-missing-retry-{pane_id}-{idx}"),
                     "Retry",
                     "Retry missing image",
-                    accent,
+                    fg,
                     pill_bg,
-                    accent.alpha(0.5),
-                    accent.alpha(0.18),
+                    pill_border,
+                    accent.alpha(0.16),
                 )
                 .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
                     s.images.invalidate(&path_for_retry);
@@ -3339,8 +3379,8 @@ fn build_inline_image_widget(
         let detail_line = format!("{rel_path} · {err}");
         let remove_range = md_range.clone();
         let path_for_retry = path.clone();
-        let card_w = max_img_w.min(520.0);
-        let stacked = card_w < 360.0;
+        let card_w = content_w.min(720.0);
+        let stacked = card_w < 460.0;
         let card_h = if stacked { 80.0 } else { 54.0 };
 
         let info_block = row()
@@ -3500,9 +3540,181 @@ fn build_inline_image_widget(
             )
     };
 
+    if compact_inline_images {
+        let strip_h = 46.0_f32;
+        let strip_pad_bot = 6.0_f32;
+        let strip_w = max_img_w.min(540.0);
+        let range_for_remove = md_range.clone();
+        let path_for_lightbox = path.clone();
+        let alt_for_lightbox = alt_label.clone();
+        let range_for_lightbox = md_range.clone();
+        let path_for_expand = path.clone();
+        let alt_for_expand = alt_label.clone();
+        let range_for_expand = md_range.clone();
+        let path_for_ocr = path.clone();
+        let ocr_after_byte = md_range.end;
+
+        let thumb = if decoded.intrinsic_size().is_some() {
+            el()
+                .key(format!("img-surface-{pane_id}-{idx}"))
+                .role("button")
+                .label(format!("Inspect image {alt_label}"))
+                .size(50.0, 34.0)
+                .shrink_by(0.0)
+                .radius(5.0)
+                .border(1.0, card_border)
+                .clip_rounded(5.0)
+                .fill(well_bg)
+                .pixels_fit(decoded.pixels(), SurfaceFit::Fit)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut RustNotesApp| {
+                    s.open_image_lightbox(LightboxImage {
+                        path: path_for_lightbox.clone(),
+                        alt: alt_for_lightbox.clone(),
+                        is_secondary,
+                        markdown_range: range_for_lightbox.clone(),
+                    });
+                })
+        } else {
+            el()
+                .key(format!("img-loading-surface-{pane_id}-{idx}"))
+                .size(50.0, 34.0)
+                .shrink_by(0.0)
+                .radius(5.0)
+                .fill(well_bg)
+                .center()
+                .child(text("…").font(ui_text_style(11.0, false)).color(secondary_fg))
+        };
+
+        let meta_caption = match decoded.intrinsic_size() {
+            Some([iw, ih]) => format!("{alt_label} · {}×{}", iw.round() as u32, ih.round() as u32),
+            None => format!("Loading {alt_label}…"),
+        };
+
+        let mut actions = row()
+            .key(format!("img-actions-{pane_id}-{idx}"))
+            .gap(4.0)
+            .shrink_by(0.0)
+            .items_center()
+            .child(
+                action_btn(
+                    format!("img-expand-{pane_id}-{idx}"),
+                    "Expand",
+                    "Expand image in lightbox",
+                    accent,
+                    pill_bg,
+                    accent.alpha(0.45),
+                    accent.alpha(0.18),
+                    24.0,
+                    6.0,
+                    true,
+                )
+                .on_press(move |s: &mut RustNotesApp| {
+                    s.open_image_lightbox(LightboxImage {
+                        path: path_for_expand.clone(),
+                        alt: alt_for_expand.clone(),
+                        is_secondary,
+                        markdown_range: range_for_expand.clone(),
+                    });
+                }),
+            );
+        if decoded.intrinsic_size().is_some() {
+            let img_for_copy = decoded.clone();
+            actions = actions
+                .child(
+                    action_btn(
+                        format!("img-copy-{pane_id}-{idx}"),
+                        "Copy",
+                        "Copy image to clipboard",
+                        fg,
+                        pill_bg,
+                        pill_border,
+                        accent.alpha(0.16),
+                        24.0,
+                        6.0,
+                        true,
+                    )
+                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                        tx.copy_image(&img_for_copy);
+                        s.show_toast("Copied image", tx.t());
+                    }),
+                )
+                .child(
+                    action_btn(
+                        format!("img-ocr-{pane_id}-{idx}"),
+                        "OCR",
+                        "Extract text from image with OCR",
+                        fg,
+                        pill_bg,
+                        pill_border,
+                        accent.alpha(0.16),
+                        24.0,
+                        6.0,
+                        true,
+                    )
+                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                        s.ocr_image_at_path(&path_for_ocr, is_secondary, ocr_after_byte, tx.t());
+                    }),
+                );
+        }
+        actions = actions.child(
+            action_btn(
+                format!("img-del-{pane_id}-{idx}"),
+                "×",
+                "Remove image from note",
+                danger,
+                danger.alpha(0.14),
+                danger.alpha(0.5),
+                danger.alpha(0.24),
+                24.0,
+                5.0,
+                true,
+            )
+            .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                s.remove_image_in_pane(is_secondary, range_for_remove.clone(), tx.t());
+            }),
+        );
+
+        let card = row()
+            .key(format!("img-card-{pane_id}-{idx}"))
+            .w(strip_w)
+            .h(strip_h)
+            .px(8.0)
+            .gap(8.0)
+            .items_center()
+            .justify_between()
+            .radius(8.0)
+            .fill(card_bg)
+            .border(1.0, card_border)
+            .child(
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .items_center()
+                    .child(thumb)
+                    .child(
+                        text(meta_caption)
+                            .font(ui_text_style(11.0, false))
+                            .color(fg)
+                            .truncate()
+                            .shrink(),
+                    ),
+            )
+            .child(actions);
+
+        let wrap = el()
+            .key(format!("img-widget-{pane_id}-{idx}"))
+            .w_full()
+            .pt(outer_pad_top)
+            .pb(strip_pad_bot)
+            .child(card);
+        return Some((strip_h + outer_pad_top + strip_pad_bot, wrap));
+    }
+
     let Some([iw, ih]) = decoded.intrinsic_size() else {
         let probed = images.probe_dimensions(&path);
-        let (card_w, img_box_h, dim_hint) = match probed {
+        let (disp_w, card_w, img_box_h, dim_hint) = match probed {
             Some((pw, ph)) if pw > 0 && ph > 0 => {
                 let is_svg = path
                     .extension()
@@ -3514,82 +3726,138 @@ fn build_inline_image_widget(
                     let max_px = (800.0 * scale.max(1.0)).round().clamp(1.0, 8192.0) as u32;
                     simulate_file_scaled_dims(pw, ph, max_px)
                 };
+                let (dw, _) = compute_inline_image_display_size(ew, eh, max_img_w, max_img_h);
                 let (cw, bh) =
                     compute_inline_image_card_layout_with_max_h(ew, eh, max_img_w, max_img_h);
-                (cw, bh, Some((pw, ph)))
+                (dw, cw, bh, Some((pw, ph)))
             }
-            _ => (max_img_w.min(280.0).round(), 92.0_f32.min(max_img_h), None),
+            _ => {
+                let cw = max_img_w.min(280.0).round();
+                (cw, cw, 92.0_f32.min(max_img_h), None)
+            }
         };
-        let widget_h = img_box_h + footer_h + outer_pad_v + 2.0;
         let range_for_remove = md_range.clone();
         let footer_label = match dim_hint {
             Some((w, h)) if card_w >= 430.0 => format!("Loading {alt_label}… · {w}×{h}"),
             _ => format!("Loading {alt_label}…"),
         };
 
-        let loading_footer = row()
-            .key(format!("img-footer-{pane_id}-{idx}"))
-            .w_full()
-            .h(footer_h)
-            .px(8.0)
-            .gap(6.0)
-            .items_center()
-            .justify_between()
-            .fill(card_bg)
-            .child(
-                text(footer_label)
-                    .font(ui_text_style(10.5, false))
-                    .color(secondary_fg)
-                    .truncate()
-                    .shrink(),
-            )
-            .child(
-                row()
-                    .key(format!("img-actions-{pane_id}-{idx}"))
-                    .gap(4.0)
-                    .shrink_by(0.0)
-                    .items_center()
-                    .child(
-                        action_btn(
-                            format!("img-del-{pane_id}-{idx}"),
-                            "×",
-                            "Remove image from note",
-                            danger,
-                            danger.alpha(0.14),
-                            danger.alpha(0.5),
-                            danger.alpha(0.24),
-                            22.0,
-                            5.0,
-                            card_w < 275.0,
-                        )
-                        .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
-                            s.remove_image_in_pane(is_secondary, range_for_remove.clone(), tx.t());
-                        }),
-                    ),
-            );
+        let del_btn = action_btn(
+            format!("img-del-{pane_id}-{idx}"),
+            "×",
+            "Remove image from note",
+            danger,
+            danger.alpha(0.14),
+            danger.alpha(0.5),
+            danger.alpha(0.24),
+            24.0,
+            5.0,
+            card_w < 275.0,
+        )
+        .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+            s.remove_image_in_pane(is_secondary, range_for_remove.clone(), tx.t());
+        });
 
-        let card = col()
-            .key(format!("img-card-{pane_id}-{idx}"))
-            .w(card_w)
-            .radius(9.0)
-            .fill(card_bg)
-            .border(1.0, card_border)
-            .clip_rounded(9.0)
-            .child(
-                el()
-                    .key(format!("img-loading-surface-{pane_id}-{idx}"))
-                    .w_full()
-                    .h(img_box_h)
-                    .fill(well_bg)
-                    .center()
-                    .child(
-                        text("Loading…")
-                            .font(ui_text_style(11.5, false))
-                            .color(secondary_fg),
-                    ),
-            )
-            .child(el().w_full().h(1.0).fill(card_border))
-            .child(loading_footer);
+        let horizontal = inline_image_uses_horizontal_card(disp_w, img_box_h, max_img_w);
+        let (widget_h, card) = if horizontal {
+            let card_h = img_box_h + 2.0;
+            let h_card = row()
+                .key(format!("img-card-{pane_id}-{idx}"))
+                .w(card_w)
+                .h(card_h)
+                .radius(9.0)
+                .fill(card_bg)
+                .border(1.0, card_border)
+                .clip_rounded(9.0)
+                .child(
+                    el()
+                        .key(format!("img-loading-surface-{pane_id}-{idx}"))
+                        .w(disp_w)
+                        .h(img_box_h)
+                        .shrink_by(0.0)
+                        .fill(well_bg)
+                        .center()
+                        .child(
+                            text("Loading…")
+                                .font(ui_text_style(11.0, false))
+                                .color(secondary_fg),
+                        ),
+                )
+                .child(el().w(1.0).h_full().fill(card_border))
+                .child(
+                    col()
+                        .key(format!("img-footer-{pane_id}-{idx}"))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h_full()
+                        .px(8.0)
+                        .py(6.0)
+                        .justify_between()
+                        .fill(card_bg)
+                        .child(
+                            text(footer_label)
+                                .font(ui_text_style(10.5, false))
+                                .color(secondary_fg)
+                                .truncate(),
+                        )
+                        .child(
+                            row()
+                                .key(format!("img-actions-{pane_id}-{idx}"))
+                                .gap(4.0)
+                                .items_center()
+                                .child(del_btn),
+                        ),
+                );
+            (card_h + outer_pad_v, h_card)
+        } else {
+            let loading_footer = row()
+                .key(format!("img-footer-{pane_id}-{idx}"))
+                .w_full()
+                .h(footer_h)
+                .px(8.0)
+                .gap(6.0)
+                .items_center()
+                .justify_between()
+                .fill(card_bg)
+                .child(
+                    text(footer_label)
+                        .font(ui_text_style(10.5, false))
+                        .color(secondary_fg)
+                        .truncate()
+                        .shrink(),
+                )
+                .child(
+                    row()
+                        .key(format!("img-actions-{pane_id}-{idx}"))
+                        .gap(4.0)
+                        .shrink_by(0.0)
+                        .items_center()
+                        .child(del_btn),
+                );
+            let v_card = col()
+                .key(format!("img-card-{pane_id}-{idx}"))
+                .w(card_w)
+                .radius(9.0)
+                .fill(card_bg)
+                .border(1.0, card_border)
+                .clip_rounded(9.0)
+                .child(
+                    el()
+                        .key(format!("img-loading-surface-{pane_id}-{idx}"))
+                        .w_full()
+                        .h(img_box_h)
+                        .fill(well_bg)
+                        .center()
+                        .child(
+                            text("Loading…")
+                                .font(ui_text_style(11.5, false))
+                                .color(secondary_fg),
+                        ),
+                )
+                .child(el().w_full().h(1.0).fill(card_border))
+                .child(loading_footer);
+            (img_box_h + footer_h + outer_pad_v + 2.0, v_card)
+        };
 
         let wrap = el()
             .key(format!("img-widget-{pane_id}-{idx}"))
@@ -3607,7 +3875,7 @@ fn build_inline_image_widget(
     let (disp_w, _) = compute_inline_image_display_size(iw, ih, max_img_w, max_img_h);
     let (card_w, img_box_h) =
         compute_inline_image_card_layout_with_max_h(iw, ih, max_img_w, max_img_h);
-    let widget_h = img_box_h + footer_h + outer_pad_v + 2.0;
+    let horizontal = inline_image_uses_horizontal_card(disp_w, img_box_h, max_img_w);
 
     let path_for_lightbox = path.clone();
     let alt_for_lightbox = alt_label.clone();
@@ -3621,9 +3889,9 @@ fn build_inline_image_widget(
     let ocr_after_byte = md_range.end;
     let range_for_remove = md_range.clone();
 
-    let compact_footer = card_w < 275.0;
+    let compact_footer = horizontal || card_w < 275.0;
     let btn_px = if compact_footer { 4.5 } else { 7.0 };
-    let footer_caption = if card_w >= 430.0 {
+    let footer_caption = if !horizontal && card_w >= 430.0 {
         format!(
             "{alt_label} · {}×{}",
             iw.round() as u32,
@@ -3633,111 +3901,97 @@ fn build_inline_image_widget(
         alt_label.clone()
     };
 
-    let footer = row()
-        .key(format!("img-footer-{pane_id}-{idx}"))
-        .w_full()
-        .h(footer_h)
-        .px(if compact_footer { 6.0 } else { 8.0 })
-        .gap(if compact_footer { 4.0 } else { 6.0 })
+    let actions_bar = row()
+        .key(format!("img-actions-{pane_id}-{idx}"))
+        .gap(if compact_footer { 3.0 } else { 4.0 })
+        .shrink_by(0.0)
         .items_center()
-        .justify_between()
-        .fill(card_bg)
         .child(
-            text(footer_caption)
-                .font(ui_text_style(if compact_footer { 10.5 } else { 11.0 }, false))
-                .color(secondary_fg)
-                .truncate()
-                .shrink(),
+            action_btn(
+                format!("img-expand-{pane_id}-{idx}"),
+                "Expand",
+                "Expand image in lightbox",
+                accent,
+                pill_bg,
+                accent.alpha(0.45),
+                accent.alpha(0.18),
+                24.0,
+                btn_px,
+                compact_footer,
+            )
+            .on_press(move |s: &mut RustNotesApp| {
+                s.open_image_lightbox(LightboxImage {
+                    path: path_for_expand.clone(),
+                    alt: alt_for_expand.clone(),
+                    is_secondary,
+                    markdown_range: range_for_expand.clone(),
+                });
+            }),
         )
         .child(
-            row()
-                .key(format!("img-actions-{pane_id}-{idx}"))
-                .gap(if compact_footer { 3.0 } else { 4.0 })
-                .shrink_by(0.0)
-                .items_center()
-                .child(
-                    action_btn(
-                        format!("img-expand-{pane_id}-{idx}"),
-                        "Expand",
-                        "Expand image in lightbox",
-                        accent,
-                        pill_bg,
-                        accent.alpha(0.45),
-                        accent.alpha(0.18),
-                        0.0,
-                        btn_px,
-                        compact_footer,
-                    )
-                    .on_press(move |s: &mut RustNotesApp| {
-                        s.open_image_lightbox(LightboxImage {
-                            path: path_for_expand.clone(),
-                            alt: alt_for_expand.clone(),
-                            is_secondary,
-                            markdown_range: range_for_expand.clone(),
-                        });
-                    }),
-                )
-                .child(
-                    action_btn(
-                        format!("img-copy-{pane_id}-{idx}"),
-                        "Copy",
-                        "Copy image to clipboard",
-                        fg,
-                        pill_bg,
-                        pill_border,
-                        accent.alpha(0.16),
-                        0.0,
-                        btn_px,
-                        compact_footer,
-                    )
-                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
-                        tx.copy_image(&img_for_copy);
-                        s.show_toast("Copied image", tx.t());
-                    }),
-                )
-                .child(
-                    action_btn(
-                        format!("img-ocr-{pane_id}-{idx}"),
-                        "OCR",
-                        "Extract text from image with OCR",
-                        fg,
-                        pill_bg,
-                        pill_border,
-                        accent.alpha(0.16),
-                        0.0,
-                        btn_px,
-                        compact_footer,
-                    )
-                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
-                        s.ocr_image_at_path(&path_for_ocr, is_secondary, ocr_after_byte, tx.t());
-                    }),
-                )
-                .child(
-                    action_btn(
-                        format!("img-del-{pane_id}-{idx}"),
-                        "×",
-                        "Remove image from note",
-                        danger,
-                        danger.alpha(0.14),
-                        danger.alpha(0.5),
-                        danger.alpha(0.24),
-                        if compact_footer { 20.0 } else { 24.0 },
-                        if compact_footer { 4.5 } else { 6.0 },
-                        compact_footer,
-                    )
-                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
-                        s.remove_image_in_pane(is_secondary, range_for_remove.clone(), tx.t());
-                    }),
-                ),
+            action_btn(
+                format!("img-copy-{pane_id}-{idx}"),
+                "Copy",
+                "Copy image to clipboard",
+                fg,
+                pill_bg,
+                pill_border,
+                accent.alpha(0.16),
+                24.0,
+                btn_px,
+                compact_footer,
+            )
+            .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                tx.copy_image(&img_for_copy);
+                s.show_toast("Copied image", tx.t());
+            }),
+        )
+        .child(
+            action_btn(
+                format!("img-ocr-{pane_id}-{idx}"),
+                "OCR",
+                "Extract text from image with OCR",
+                fg,
+                pill_bg,
+                pill_border,
+                accent.alpha(0.16),
+                24.0,
+                btn_px,
+                compact_footer,
+            )
+            .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                s.ocr_image_at_path(&path_for_ocr, is_secondary, ocr_after_byte, tx.t());
+            }),
+        )
+        .child(
+            action_btn(
+                format!("img-del-{pane_id}-{idx}"),
+                "×",
+                "Remove image from note",
+                danger,
+                danger.alpha(0.14),
+                danger.alpha(0.5),
+                danger.alpha(0.24),
+                24.0,
+                if compact_footer { 4.5 } else { 6.0 },
+                compact_footer,
+            )
+            .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                s.remove_image_in_pane(is_secondary, range_for_remove.clone(), tx.t());
+            }),
         );
 
-    let img_surface = if disp_w + 2.0 < card_w {
-        el()
-            .key(format!("img-surface-wrap-{pane_id}-{idx}"))
-            .w_full()
-            .h(img_box_h)
+    let (widget_h, card) = if horizontal {
+        let card_h = img_box_h + 2.0;
+        let dims_line = format!("{} × {}", iw.round() as u32, ih.round() as u32);
+        let h_card = row()
+            .key(format!("img-card-{pane_id}-{idx}"))
+            .w(card_w)
+            .h(card_h)
+            .radius(9.0)
             .fill(card_bg)
-            .center()
+            .border(1.0, card_border)
+            .clip_rounded(9.0)
             .child(
                 el()
                     .key(format!("img-surface-{pane_id}-{idx}"))
@@ -3745,7 +3999,8 @@ fn build_inline_image_widget(
                     .label(format!("Inspect image {alt_label}"))
                     .w(disp_w)
                     .h(img_box_h)
-                    .border(1.0, card_border)
+                    .shrink_by(0.0)
+                    .fill(well_bg)
                     .pixels_fit(decoded.pixels(), SurfaceFit::Fit)
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut RustNotesApp| {
@@ -3757,36 +4012,115 @@ fn build_inline_image_widget(
                         });
                     }),
             )
+            .child(el().w(1.0).h_full().fill(card_border))
+            .child(
+                col()
+                    .key(format!("img-footer-{pane_id}-{idx}"))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .gap(4.0)
+                    .justify_between()
+                    .fill(card_bg)
+                    .child(
+                        col()
+                            .w_full()
+                            .gap(1.0)
+                            .child(
+                                text(footer_caption)
+                                    .font(ui_text_style(11.0, true))
+                                    .color(fg)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(dims_line)
+                                    .font(ui_text_style(10.0, false).mono())
+                                    .color(secondary_fg)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(actions_bar),
+            );
+        (card_h + outer_pad_v, h_card)
     } else {
-        el()
-            .key(format!("img-surface-{pane_id}-{idx}"))
-            .role("button")
-            .label(format!("Inspect image {alt_label}"))
+        let footer = row()
+            .key(format!("img-footer-{pane_id}-{idx}"))
             .w_full()
-            .h(img_box_h)
-            .fill(well_bg)
-            .pixels_fit(decoded.pixels(), SurfaceFit::Fit)
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut RustNotesApp| {
-                s.open_image_lightbox(LightboxImage {
-                    path: path_for_lightbox.clone(),
-                    alt: alt_for_lightbox.clone(),
-                    is_secondary,
-                    markdown_range: range_for_lightbox.clone(),
-                });
-            })
-    };
+            .h(footer_h)
+            .px(if compact_footer { 6.0 } else { 8.0 })
+            .gap(if compact_footer { 4.0 } else { 6.0 })
+            .items_center()
+            .justify_between()
+            .fill(card_bg)
+            .child(
+                text(footer_caption)
+                    .font(ui_text_style(if compact_footer { 10.5 } else { 11.0 }, false))
+                    .color(secondary_fg)
+                    .truncate()
+                    .shrink(),
+            )
+            .child(actions_bar);
 
-    let card = col()
-        .key(format!("img-card-{pane_id}-{idx}"))
-        .w(card_w)
-        .radius(9.0)
-        .fill(card_bg)
-        .border(1.0, card_border)
-        .clip_rounded(9.0)
-        .child(img_surface)
-        .child(el().w_full().h(1.0).fill(card_border))
-        .child(footer);
+        let img_surface = if disp_w + 2.0 < card_w {
+            el()
+                .key(format!("img-surface-wrap-{pane_id}-{idx}"))
+                .w_full()
+                .h(img_box_h)
+                .fill(card_bg)
+                .center()
+                .child(
+                    el()
+                        .key(format!("img-surface-{pane_id}-{idx}"))
+                        .role("button")
+                        .label(format!("Inspect image {alt_label}"))
+                        .w(disp_w)
+                        .h(img_box_h)
+                        .border(1.0, card_border)
+                        .pixels_fit(decoded.pixels(), SurfaceFit::Fit)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut RustNotesApp| {
+                            s.open_image_lightbox(LightboxImage {
+                                path: path_for_lightbox.clone(),
+                                alt: alt_for_lightbox.clone(),
+                                is_secondary,
+                                markdown_range: range_for_lightbox.clone(),
+                            });
+                        }),
+                )
+        } else {
+            el()
+                .key(format!("img-surface-{pane_id}-{idx}"))
+                .role("button")
+                .label(format!("Inspect image {alt_label}"))
+                .w_full()
+                .h(img_box_h)
+                .fill(well_bg)
+                .pixels_fit(decoded.pixels(), SurfaceFit::Fit)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut RustNotesApp| {
+                    s.open_image_lightbox(LightboxImage {
+                        path: path_for_lightbox.clone(),
+                        alt: alt_for_lightbox.clone(),
+                        is_secondary,
+                        markdown_range: range_for_lightbox.clone(),
+                    });
+                })
+        };
+
+        let v_card = col()
+            .key(format!("img-card-{pane_id}-{idx}"))
+            .w(card_w)
+            .radius(9.0)
+            .fill(card_bg)
+            .border(1.0, card_border)
+            .clip_rounded(9.0)
+            .child(img_surface)
+            .child(el().w_full().h(1.0).fill(card_border))
+            .child(footer);
+        (img_box_h + footer_h + outer_pad_v + 2.0, v_card)
+    };
 
     let wrap = el()
         .key(format!("img-widget-{pane_id}-{idx}"))
