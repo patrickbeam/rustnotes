@@ -8,8 +8,8 @@ use std::time::Duration;
 use rune::{App, AppHandle, AppSpec, Titlebar};
 use rustnotes::domain::Settings;
 use rustnotes::integrations::{
-    check_for_update, execute_url_action, install_update, parse_antinote_url, InstallTarget,
-    UpdateCheckOutcome, UrlAction, UrlActionOutcome, CURRENT_VERSION,
+    check_for_update, execute_url_action, install_update, parse_antinote_url, run_sync_once,
+    InstallTarget, SyncConfig, UpdateCheckOutcome, UrlAction, UrlActionOutcome, CURRENT_VERSION,
 };
 use rustnotes::storage::{create_backup, NoteStore};
 use rustnotes::ui::app::{
@@ -30,6 +30,7 @@ struct CliArgs {
     show_version: bool,
     check_update: bool,
     apply_update: bool,
+    run_sync: bool,
     rune_args: Vec<String>,
 }
 
@@ -69,6 +70,7 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, St
             "-V" | "--version" => args.show_version = true,
             "--check-update" => args.check_update = true,
             "--update" => args.apply_update = true,
+            "--sync" => args.run_sync = true,
             // Forward Rune's built-in headless tooling flags (`--snap`, `--tree`, `--scene`, etc.)
             "--snap" | "--tree" | "--scene" | "--size" | "--scale" | "--at" | "--script"
             | "--frames" | "--every" | "--strip" | "--video" | "--trace" | "--window"
@@ -288,6 +290,7 @@ fn print_help() {
          \t--scene <NAME>        Load a built-in scene (bullets, math, search, settings, void)\n\
          \t--check-update        Check GitHub Releases for a newer version\n\
          \t--update              Download, verify, and install the latest release\n\
+         \t--sync                Run a one-shot cloud sync against the configured Worker\n\
          \t-V, --version         Print version information\n\
          \t-h, --help            Print this help message"
     );
@@ -314,6 +317,46 @@ fn main() {
 
     let custom_data_dir = args.data_dir.clone();
     let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+
+    if args.run_sync {
+        if let Err(err) = std::fs::create_dir_all(&data_dir) {
+            eprintln!("error: failed to create data directory: {err}");
+            std::process::exit(1);
+        }
+        let mut store = match NoteStore::open(&data_dir.join("notes.db")) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("error: failed to open DB: {err}");
+                std::process::exit(1);
+            }
+        };
+        let settings = store.load_settings().unwrap_or_default();
+        let cfg = match SyncConfig::from_settings_ignoring_gate(&settings) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(1);
+            }
+        };
+        match run_sync_once(&mut store, &data_dir, &cfg) {
+            Ok(sum) => {
+                println!(
+                    "Synced: {} pushed, {} pulled, {} conflicts, {} images up, {} images down (cursor {})",
+                    sum.pushed,
+                    sum.pulled,
+                    sum.conflicts,
+                    sum.images_uploaded,
+                    sum.images_downloaded,
+                    sum.cursor
+                );
+                return;
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
 
     if args.check_update {
         match check_for_update() {
@@ -569,6 +612,9 @@ mod tests {
         .unwrap();
         assert!(apply.apply_update);
         assert_eq!(apply.data_dir, Some(PathBuf::from("/tmp/rn-upd")));
+
+        let sync = parse_cli_args(["rustnotes", "--sync"].into_iter().map(String::from)).unwrap();
+        assert!(sync.run_sync);
     }
 
     #[test]

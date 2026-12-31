@@ -1,6 +1,7 @@
 pub mod currency;
 pub mod export;
 pub mod ocr;
+pub mod sync;
 pub mod updater;
 pub mod url_scheme;
 
@@ -11,6 +12,11 @@ pub use export::{
     export_to_txt, prepare_export_content,
 };
 pub use ocr::{is_supported_image_path, ocr_image_bytes, ocr_image_file, OcrError};
+pub use sync::{
+    commit_sync_batch, execute_sync_batch, prepare_sync_batch, run_sync_once, test_connection,
+    HealthResponse, SyncBatchRequest, SyncBatchResponse, SyncConfig, SyncCycleSummary, SyncError,
+    SyncEvent, SyncState, SYNC_TOKEN_ENV, SYNC_URL_ENV,
+};
 pub use updater::{
     check_for_update, check_for_update_at, fetch_latest_update, install_update, parse_sha256sums,
     resolved_releases_api_url, select_latest_update, sha256_file, sha256_hex,

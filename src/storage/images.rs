@@ -245,6 +245,28 @@ pub fn validate_managed_image_filename(filename: &str) -> bool {
     ) && is_supported_image_file(p)
 }
 
+/// Save bytes under a specific managed image filename (`images/<filename>`) atomically.
+pub fn save_managed_image_bytes(
+    data_dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, ImageStoreError> {
+    if !validate_managed_image_filename(filename) {
+        return Err(ImageStoreError::UnsupportedFormat(filename.to_owned()));
+    }
+    if bytes.is_empty() {
+        return Err(ImageStoreError::EmptyImage);
+    }
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(ImageStoreError::TooLarge(bytes.len()));
+    }
+
+    let images_dir = data_dir.join(IMAGES_DIR_NAME);
+    fs::create_dir_all(&images_dir)?;
+
+    Ok(write_file_atomic(&images_dir, filename, bytes)?)
+}
+
 /// Delete unreferenced managed image files inside `data_dir/images/`.
 ///
 /// Only regular files whose filenames pass `validate_managed_image_filename` and are not in
@@ -277,6 +299,7 @@ pub fn cleanup_orphan_images(data_dir: &Path, keep_filenames: &HashSet<String>) 
     }
     deleted
 }
+
 /// Extract unique managed image filenames (`img-...png`) referenced via Markdown `![alt](images/...)`.
 pub fn extract_managed_image_filenames(content: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -329,6 +352,7 @@ pub fn extract_managed_image_filenames(content: &str) -> Vec<String> {
     }
     out
 }
+
 /// Extract a safe managed relative path (`images/<filename>`) if `target` points into `images/`.
 pub fn managed_image_rel_path(target: &str) -> Option<String> {
     let trimmed = target.trim();

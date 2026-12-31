@@ -1,11 +1,58 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::domain::{Note, NoteId, NoteSpace, Settings, SlotIndex, VoidNote};
+use crate::integrations::updater::sha256_hex;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncRecordStatus {
+    Active,
+    Void,
+    Purged,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncLocalRecord {
+    pub id: NoteId,
+    pub space: NoteSpace,
+    pub status: SyncRecordStatus,
+    pub content: String,
+    pub content_hash: String,
+    pub stack_order: i64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub deleted_at: Option<DateTime<Utc>>,
+    pub base_server_seq: i64,
+    pub base_hash: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncRemoteRecord {
+    pub id: NoteId,
+    pub space: NoteSpace,
+    pub status: SyncRecordStatus,
+    pub content: String,
+    pub content_hash: String,
+    pub stack_order: i64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub deleted_at: Option<DateTime<Utc>>,
+    pub server_seq: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncApplyStats {
+    pub pushed: usize,
+    pub pulled: usize,
+    pub conflicts: usize,
+    pub remote_changed_ids: Vec<NoteId>,
+}
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -109,6 +156,23 @@ impl NoteStore {
                 value TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS sync_state (
+                id TEXT PRIMARY KEY,
+                dirty INTEGER NOT NULL DEFAULT 1,
+                base_hash TEXT,
+                server_seq INTEGER NOT NULL DEFAULT 0,
+                tombstone_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_sync_state_dirty
+                ON sync_state (dirty) WHERE dirty = 1;
+
+            CREATE TABLE IF NOT EXISTS sync_uploaded_images (
+                filename TEXT NOT NULL,
+                server_url TEXT NOT NULL,
+                uploaded_at TEXT NOT NULL,
+                PRIMARY KEY (server_url, filename)
+            );
+
             CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
                 title,
                 content,
@@ -157,14 +221,21 @@ impl NoteStore {
 
         let mut valid_slots = 0usize;
         {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT slot_index FROM notes WHERE slot_index IS NOT NULL")?;
-            let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+            let mut stmt = self.conn.prepare(
+                "SELECT n.slot_index, n.id, s.id IS NOT NULL
+                 FROM notes n
+                 LEFT JOIN sync_state s ON s.id = n.id
+                 WHERE n.slot_index IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?))
+            })?;
             for row in rows {
-                let slot_raw = row?;
-                if u8::try_from(slot_raw).ok().and_then(SlotIndex::new).is_some() {
-                    valid_slots += 1;
+                let (slot_raw, id, has_sync) = row?;
+                if let Some(slot) = u8::try_from(slot_raw).ok().and_then(SlotIndex::new) {
+                    if id == NoteId::for_slot(slot).as_str() && has_sync {
+                        valid_slots += 1;
+                    }
                 }
             }
         }
@@ -187,29 +258,63 @@ impl NoteStore {
 
         if valid_slots != SlotIndex::ALL.len() {
             for slot in SlotIndex::ALL {
-                let exists: bool = tx
+                let canonical_id = NoteId::for_slot(slot);
+                let existing: Option<(String, String)> = tx
                     .query_row(
-                        "SELECT 1 FROM notes WHERE slot_index = ?1",
+                        "SELECT id, content FROM notes WHERE slot_index = ?1",
                         params![slot.get() as i64],
-                        |_| Ok(true),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
-                    .optional()?
-                    .unwrap_or(false);
+                    .optional()?;
 
-                if !exists {
-                    let id = NoteId::new();
-                    tx.execute(
-                        "INSERT INTO notes (id, slot_index, content, stack_order, created_at, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                        params![
-                            id.as_str(),
-                            slot.get() as i64,
-                            slot.default_title(),
-                            slot.get() as i64,
-                            &now,
-                            &now
-                        ],
-                    )?;
+                match existing {
+                    Some((old_id, content)) => {
+                        if old_id != canonical_id.as_str() {
+                            tx.execute(
+                                "UPDATE notes SET id = ?1 WHERE slot_index = ?2",
+                                params![canonical_id.as_str(), slot.get() as i64],
+                            )?;
+                            tx.execute(
+                                "UPDATE OR REPLACE sync_state SET id = ?1 WHERE id = ?2",
+                                params![canonical_id.as_str(), &old_id],
+                            )?;
+                        }
+                        let has_sync: bool = tx
+                            .query_row(
+                                "SELECT 1 FROM sync_state WHERE id = ?1",
+                                params![canonical_id.as_str()],
+                                |_| Ok(true),
+                            )
+                            .optional()?
+                            .unwrap_or(false);
+                        if !has_sync {
+                            let dirty = if content == slot.default_title() { 0 } else { 1 };
+                            tx.execute(
+                                "INSERT OR IGNORE INTO sync_state (id, dirty, base_hash, server_seq, tombstone_at)
+                                 VALUES (?1, ?2, NULL, 0, NULL)",
+                                params![canonical_id.as_str(), dirty],
+                            )?;
+                        }
+                    }
+                    None => {
+                        tx.execute(
+                            "INSERT INTO notes (id, slot_index, content, stack_order, created_at, updated_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                            params![
+                                canonical_id.as_str(),
+                                slot.get() as i64,
+                                slot.default_title(),
+                                slot.get() as i64,
+                                &now,
+                                &now
+                            ],
+                        )?;
+                        tx.execute(
+                            "INSERT OR IGNORE INTO sync_state (id, dirty, base_hash, server_seq, tombstone_at)
+                             VALUES (?1, 0, NULL, 0, NULL)",
+                            params![canonical_id.as_str()],
+                        )?;
+                    }
                 }
             }
         }
@@ -220,6 +325,11 @@ impl NoteStore {
                 "INSERT INTO notes (id, slot_index, content, stack_order, created_at, updated_at)
                  VALUES (?1, NULL, '', 1, ?2, ?3)",
                 params![id.as_str(), &now, &now],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO sync_state (id, dirty, base_hash, server_seq, tombstone_at)
+                 VALUES (?1, 0, NULL, 0, NULL)",
+                params![id.as_str()],
             )?;
         }
 
@@ -302,6 +412,8 @@ impl NoteStore {
              VALUES (?1, NULL, ?2, ?3, ?4, ?5)",
             params![id.as_str(), content, next_order, &now_str, &now_str],
         )?;
+        let dirty = if content.trim().is_empty() { 0 } else { 1 };
+        mark_sync_dirty_conn(&self.conn, id.as_str(), dirty)?;
 
         Ok(Note {
             id,
@@ -328,6 +440,8 @@ impl NoteStore {
              VALUES (?1, NULL, ?2, ?3, ?4, ?5)",
             params![id.as_str(), content, next_order, &now_str, &now_str],
         )?;
+        let dirty = if content.trim().is_empty() { 0 } else { 1 };
+        mark_sync_dirty_conn(&self.conn, id.as_str(), dirty)?;
 
         Ok(Note {
             id,
@@ -341,11 +455,28 @@ impl NoteStore {
 
     pub fn update_note_content(&self, id: &NoteId, content: &str) -> Result<(), StoreError> {
         let now_str = format_ts(Utc::now());
-        self.conn.execute(
-            "UPDATE notes SET content = ?1, updated_at = ?2 WHERE id = ?3",
-            params![content, &now_str, id.as_str()],
-        )?;
-        Ok(())
+        self.conn.execute_batch("SAVEPOINT update_note_content")?;
+        let res = (|| -> Result<(), StoreError> {
+            self.conn.execute(
+                "UPDATE notes SET content = ?1, updated_at = ?2 WHERE id = ?3",
+                params![content, &now_str, id.as_str()],
+            )?;
+            mark_sync_dirty_conn(&self.conn, id.as_str(), 1)?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.conn
+                    .execute_batch("RELEASE SAVEPOINT update_note_content")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT update_note_content; RELEASE SAVEPOINT update_note_content;",
+                );
+                Err(err)
+            }
+        }
     }
 
     pub fn promote_to_front(&self, id: &NoteId) -> Result<bool, StoreError> {
@@ -372,6 +503,7 @@ impl NoteStore {
             "UPDATE notes SET stack_order = ?1 WHERE id = ?2 AND slot_index IS NULL",
             params![next_order, id.as_str()],
         )?;
+        mark_sync_dirty_conn(&self.conn, id.as_str(), 1)?;
         Ok(true)
     }
 
@@ -412,6 +544,7 @@ impl NoteStore {
                 "UPDATE notes SET stack_order = ?1 WHERE id = ?2 AND slot_index IS NULL",
                 params![next_order, id.as_str()],
             )?;
+            mark_sync_dirty_conn(&tx, id.as_str(), 1)?;
             next_order += 1;
         }
 
@@ -457,6 +590,7 @@ impl NoteStore {
                 "UPDATE notes SET stack_order = ?1 WHERE id = ?2 AND slot_index IS NULL",
                 params![new_order, id],
             )?;
+            mark_sync_dirty_conn(&tx, id, 1)?;
         }
 
         tx.commit()?;
@@ -505,6 +639,24 @@ impl NoteStore {
             "DELETE FROM notes WHERE id = ?1 AND slot_index IS NULL",
             params![id.as_str()],
         )?;
+        if affected > 0 {
+            let synced_before: Option<(i64, Option<String>)> = self
+                .conn
+                .query_row(
+                    "SELECT server_seq, base_hash FROM sync_state WHERE id = ?1",
+                    params![id.as_str()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if matches!(synced_before, Some((seq, _)) if seq > 0)
+                || matches!(synced_before, Some((_, Some(_))))
+            {
+                mark_sync_tombstone_conn(&self.conn, id.as_str(), Utc::now())?;
+            } else {
+                self.conn
+                    .execute("DELETE FROM sync_state WHERE id = ?1", params![id.as_str()])?;
+            }
+        }
         Ok(affected > 0)
     }
 
@@ -559,6 +711,7 @@ impl NoteStore {
         )?;
 
         tx.execute("DELETE FROM the_void WHERE id = ?1", params![id.as_str()])?;
+        mark_sync_dirty_conn(&tx, id.as_str(), 1)?;
         tx.commit()?;
 
         Ok(Some(Note {
@@ -575,11 +728,27 @@ impl NoteStore {
         let affected = self
             .conn
             .execute("DELETE FROM the_void WHERE id = ?1", params![id.as_str()])?;
+        if affected > 0 {
+            mark_sync_tombstone_conn(&self.conn, id.as_str(), Utc::now())?;
+        }
         Ok(affected > 0)
     }
 
     pub fn empty_void(&self) -> Result<usize, StoreError> {
+        let ids: Vec<String> = {
+            let mut stmt = self.conn.prepare("SELECT id FROM the_void")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            out
+        };
         let affected = self.conn.execute("DELETE FROM the_void", [])?;
+        let now = Utc::now();
+        for id in ids {
+            mark_sync_tombstone_conn(&self.conn, &id, now)?;
+        }
         Ok(affected)
     }
 
@@ -672,10 +841,15 @@ impl NoteStore {
         self.conn.execute_batch("SAVEPOINT purge_void_before")?;
         let res = (|| -> Result<usize, StoreError> {
             let mut purged = 0;
+            let now = Utc::now();
             for id in &ids_to_purge {
-                purged += self
+                let n = self
                     .conn
                     .execute("DELETE FROM the_void WHERE id = ?1", params![id])?;
+                if n > 0 {
+                    mark_sync_tombstone_conn(&self.conn, id, now)?;
+                    purged += n;
+                }
             }
             Ok(purged)
         })();
@@ -975,6 +1149,848 @@ impl NoteStore {
         )?;
         Ok(())
     }
+
+    /// Returns this machine's persistent sync device ID, generating one on first use.
+    pub fn device_id(&self) -> Result<String, StoreError> {
+        if let Some(existing) = self.get_meta("sync_device_id")? {
+            if !existing.trim().is_empty() {
+                return Ok(existing);
+            }
+        }
+        let generated = uuid::Uuid::new_v4().to_string();
+        self.set_meta("sync_device_id", &generated)?;
+        Ok(generated)
+    }
+
+    /// Ensures sync metadata is scoped to `server_url`. If the URL changed since the last
+    /// sync, resets the cursor and marks local non-default notes dirty so the new server
+    /// receives a clean full sync.
+    pub fn ensure_sync_server(&mut self, server_url: &str) -> Result<bool, StoreError> {
+        let normalized = server_url.trim().trim_end_matches('/');
+        let previous = self.get_meta("sync_server_url")?;
+        if previous.as_deref() == Some(normalized) {
+            return Ok(false);
+        }
+        self.reset_sync_state()?;
+        self.set_meta("sync_server_url", normalized)?;
+        Ok(true)
+    }
+
+    pub fn sync_cursor(&self, server_url: &str) -> Result<i64, StoreError> {
+        let normalized = server_url.trim().trim_end_matches('/');
+        if self.get_meta("sync_server_url")?.as_deref() != Some(normalized) {
+            return Ok(0);
+        }
+        let raw = self.get_meta("sync_cursor")?;
+        Ok(raw.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0))
+    }
+
+    pub fn last_sync_at(&self) -> Result<Option<DateTime<Utc>>, StoreError> {
+        match self.get_meta("sync_last_at")? {
+            Some(raw) => Ok(parse_ts(&raw).ok()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn reset_sync_state(&mut self) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM sync_state", [])?;
+        tx.execute("DELETE FROM sync_uploaded_images", [])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('sync_cursor', '0')",
+            [],
+        )?;
+
+        // Mark all non-default notes as dirty and default/empty untouched notes as clean.
+        let note_rows: Vec<(String, Option<i64>, String)> = {
+            let mut stmt = tx.prepare("SELECT id, slot_index, content FROM notes")?;
+            let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row?);
+            }
+            out
+        };
+        for (id, slot_opt, content) in note_rows {
+            let dirty = match slot_opt.and_then(|raw| u8::try_from(raw).ok().and_then(SlotIndex::new)) {
+                Some(slot) => i64::from(content != slot.default_title()),
+                None => i64::from(!content.trim().is_empty()),
+            };
+            tx.execute(
+                "INSERT INTO sync_state (id, dirty, base_hash, server_seq, tombstone_at)
+                 VALUES (?1, ?2, NULL, 0, NULL)",
+                params![id, dirty],
+            )?;
+        }
+
+        let void_ids: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT id FROM the_void")?;
+            let mapped = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row?);
+            }
+            out
+        };
+        for id in void_ids {
+            tx.execute(
+                "INSERT OR REPLACE INTO sync_state (id, dirty, base_hash, server_seq, tombstone_at)
+                 VALUES (?1, 1, NULL, 0, NULL)",
+                params![id],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn pending_sync_count(&self) -> Result<usize, StoreError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM (
+                SELECT n.id
+                FROM notes n
+                LEFT JOIN sync_state s ON s.id = n.id
+                WHERE (s.dirty IS NOT NULL AND s.dirty != 0)
+                   OR (s.dirty IS NULL AND (
+                       (n.slot_index IS NULL AND trim(n.content, ' ' || char(9) || char(10) || char(13)) != '')
+                       OR (n.slot_index IS NOT NULL AND n.content != CASE n.slot_index
+                           WHEN 0 THEN 'Zeus'
+                           WHEN 1 THEN 'Athena'
+                           WHEN 2 THEN 'Apollo'
+                           WHEN 3 THEN 'Artemis'
+                           WHEN 4 THEN 'Hermes'
+                           WHEN 5 THEN 'Poseidon'
+                           WHEN 6 THEN 'Hera'
+                           WHEN 7 THEN 'Demeter'
+                           WHEN 8 THEN 'Hades'
+                           ELSE ''
+                       END)
+                   ))
+                UNION
+                SELECT v.id
+                FROM the_void v
+                LEFT JOIN sync_state s ON s.id = v.id
+                WHERE s.dirty IS NULL OR s.dirty != 0
+                UNION
+                SELECT s.id
+                FROM sync_state s
+                WHERE s.dirty = 1 AND s.tombstone_at IS NOT NULL
+            )",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn is_image_uploaded(&self, server_url: &str, filename: &str) -> Result<bool, StoreError> {
+        let normalized = server_url.trim().trim_end_matches('/');
+        let exists: bool = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM sync_uploaded_images WHERE server_url = ?1 AND filename = ?2",
+                params![normalized, filename],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        Ok(exists)
+    }
+
+    pub fn mark_image_uploaded(&self, server_url: &str, filename: &str) -> Result<(), StoreError> {
+        let normalized = server_url.trim().trim_end_matches('/');
+        let now = format_ts(Utc::now());
+        self.conn.execute(
+            "INSERT OR REPLACE INTO sync_uploaded_images (filename, server_url, uploaded_at)
+             VALUES (?1, ?2, ?3)",
+            params![filename, normalized, &now],
+        )?;
+        Ok(())
+    }
+
+    /// Collect all locally modified active notes, void notes, and tombstones that need to be pushed.
+    pub fn collect_dirty_sync_records(&self) -> Result<Vec<SyncLocalRecord>, StoreError> {
+        let mut records = Vec::new();
+        let mut seen = HashSet::new();
+
+        // 1. Active notes that are marked dirty or untracked & non-default
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT n.id, n.slot_index, n.content, n.stack_order, n.created_at, n.updated_at,
+                        s.dirty, s.base_hash, COALESCE(s.server_seq, 0)
+                 FROM notes n
+                 LEFT JOIN sync_state s ON s.id = n.id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, i64>(8)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, slot_opt, content, stack_order, created_s, updated_s, dirty_opt, base_hash, base_seq) =
+                    row?;
+                let space = match slot_opt {
+                    None => NoteSpace::Ephemeral,
+                    Some(raw) => match u8::try_from(raw).ok().and_then(SlotIndex::new) {
+                        Some(slot) => NoteSpace::Slotted(slot),
+                        None => return Err(StoreError::InvalidSlot(raw)),
+                    },
+                };
+                let is_dirty = match dirty_opt {
+                    Some(v) => v != 0,
+                    None => match space {
+                        NoteSpace::Ephemeral => !content.trim().is_empty(),
+                        NoteSpace::Slotted(slot) => content != slot.default_title(),
+                    },
+                };
+                if !is_dirty {
+                    continue;
+                }
+                seen.insert(id.clone());
+                let content_hash = sha256_hex(content.as_bytes());
+                records.push(SyncLocalRecord {
+                    id: NoteId(id),
+                    space,
+                    status: SyncRecordStatus::Active,
+                    content,
+                    content_hash,
+                    stack_order,
+                    created_at: parse_ts(&created_s)?,
+                    updated_at: parse_ts(&updated_s)?,
+                    deleted_at: None,
+                    base_server_seq: base_seq,
+                    base_hash,
+                });
+            }
+        }
+
+        // 2. Void notes that are dirty or untracked
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT v.id, v.content, v.original_stack_order, v.deleted_at, v.created_at, v.updated_at,
+                        s.dirty, s.base_hash, COALESCE(s.server_seq, 0)
+                 FROM the_void v
+                 LEFT JOIN sync_state s ON s.id = v.id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, i64>(8)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, content, stack_order, deleted_s, created_s, updated_s, dirty_opt, base_hash, base_seq) =
+                    row?;
+                let is_dirty = dirty_opt.map_or(true, |v| v != 0);
+                if !is_dirty || !seen.insert(id.clone()) {
+                    continue;
+                }
+                let content_hash = sha256_hex(content.as_bytes());
+                records.push(SyncLocalRecord {
+                    id: NoteId(id),
+                    space: NoteSpace::Ephemeral,
+                    status: SyncRecordStatus::Void,
+                    content,
+                    content_hash,
+                    stack_order,
+                    created_at: parse_ts(&created_s)?,
+                    updated_at: parse_ts(&updated_s)?,
+                    deleted_at: Some(parse_ts(&deleted_s)?),
+                    base_server_seq: base_seq,
+                    base_hash,
+                });
+            }
+        }
+
+        // 3. Purged tombstones (in sync_state with dirty = 1 and tombstone_at IS NOT NULL)
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, base_hash, server_seq, tombstone_at
+                 FROM sync_state
+                 WHERE dirty = 1 AND tombstone_at IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, base_hash, base_seq, tomb_s) = row?;
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                let tomb_ts = parse_ts(&tomb_s)?;
+                records.push(SyncLocalRecord {
+                    id: NoteId(id),
+                    space: NoteSpace::Ephemeral,
+                    status: SyncRecordStatus::Purged,
+                    content: String::new(),
+                    content_hash: sha256_hex(b""),
+                    stack_order: 0,
+                    created_at: tomb_ts,
+                    updated_at: tomb_ts,
+                    deleted_at: Some(tomb_ts),
+                    base_server_seq: base_seq,
+                    base_hash,
+                });
+            }
+        }
+
+        Ok(records)
+    }
+
+    /// Atomically apply the results of a sync round-trip (accepted pushes + pulled remote records).
+    pub fn apply_sync_outcome(
+        &mut self,
+        server_url: &str,
+        pushed: &HashMap<String, (SyncRecordStatus, String)>,
+        accepted: &[(String, i64)],
+        remote_records: &[SyncRemoteRecord],
+        new_cursor: i64,
+    ) -> Result<SyncApplyStats, StoreError> {
+        let normalized_url = server_url.trim().trim_end_matches('/');
+        let tx = self.conn.transaction()?;
+        let mut stats = SyncApplyStats::default();
+
+        // 1. Mark accepted pushed records as synced unless edited again while in flight.
+        for (id, new_seq) in accepted {
+            stats.pushed += 1;
+            let (pushed_status, pushed_hash) = match pushed.get(id) {
+                Some(v) => v,
+                None => continue,
+            };
+            let (cur_status, cur_hash) = current_record_status_and_hash_tx(&tx, id)?;
+            let unchanged_during_flight =
+                cur_status == *pushed_status && cur_hash.as_deref() == Some(pushed_hash.as_str());
+            let next_dirty = i64::from(!unchanged_during_flight);
+            let tomb_opt: Option<String> = if cur_status == SyncRecordStatus::Purged {
+                Some(format_ts(Utc::now()))
+            } else {
+                None
+            };
+            tx.execute(
+                "INSERT INTO sync_state (id, dirty, base_hash, server_seq, tombstone_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(id) DO UPDATE SET
+                    dirty = excluded.dirty,
+                    base_hash = excluded.base_hash,
+                    server_seq = MAX(sync_state.server_seq, excluded.server_seq),
+                    tombstone_at = COALESCE(sync_state.tombstone_at, excluded.tombstone_at)",
+                params![id, next_dirty, pushed_hash, new_seq, tomb_opt],
+            )?;
+        }
+
+        // 2. Apply pulled remote records (including conflict server_records) with zero-data-loss merge.
+        for remote in remote_records {
+            let applied = apply_single_remote_record_tx(&tx, remote)?;
+            if applied.changed {
+                stats.pulled += 1;
+                stats.remote_changed_ids.push(remote.id.clone());
+            }
+            if applied.conflict_created {
+                stats.conflicts += 1;
+            }
+        }
+
+        // 3. Ensure at least one ephemeral note always exists locally.
+        let eph_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM notes WHERE slot_index IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        if eph_count == 0 {
+            let now_str = format_ts(Utc::now());
+            let fresh_id = NoteId::new();
+            tx.execute(
+                "INSERT INTO notes (id, slot_index, content, stack_order, created_at, updated_at)
+                 VALUES (?1, NULL, '', 1, ?2, ?3)",
+                params![fresh_id.as_str(), &now_str, &now_str],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO sync_state (id, dirty, base_hash, server_seq, tombstone_at)
+                 VALUES (?1, 0, NULL, 0, NULL)",
+                params![fresh_id.as_str()],
+            )?;
+        }
+
+        // 4. Advance cursor and last_sync_at.
+        let prev_cursor: i64 = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'sync_cursor'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let final_cursor = prev_cursor.max(new_cursor);
+        let now_str = format_ts(Utc::now());
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('sync_server_url', ?1)",
+            params![normalized_url],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('sync_cursor', ?1)",
+            params![final_cursor.to_string()],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('sync_last_at', ?1)",
+            params![&now_str],
+        )?;
+
+        tx.commit()?;
+        Ok(stats)
+    }
+}
+
+fn mark_sync_dirty_conn(conn: &Connection, id: &str, dirty: i64) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO sync_state (id, dirty, base_hash, server_seq, tombstone_at)
+         VALUES (?1, ?2, NULL, 0, NULL)
+         ON CONFLICT(id) DO UPDATE SET
+            dirty = CASE WHEN excluded.dirty != 0 THEN 1 ELSE sync_state.dirty END,
+            tombstone_at = NULL",
+        params![id, dirty],
+    )?;
+    Ok(())
+}
+
+fn mark_sync_tombstone_conn(
+    conn: &Connection,
+    id: &str,
+    deleted_at: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    let ts = format_ts(deleted_at);
+    conn.execute(
+        "INSERT INTO sync_state (id, dirty, base_hash, server_seq, tombstone_at)
+         VALUES (?1, 1, NULL, 0, ?2)
+         ON CONFLICT(id) DO UPDATE SET
+            dirty = 1,
+            tombstone_at = excluded.tombstone_at",
+        params![id, &ts],
+    )?;
+    Ok(())
+}
+
+fn current_record_status_and_hash_tx(
+    tx: &Transaction<'_>,
+    id: &str,
+) -> Result<(SyncRecordStatus, Option<String>), StoreError> {
+    if let Some(content) = tx
+        .query_row(
+            "SELECT content FROM notes WHERE id = ?1",
+            params![id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        return Ok((SyncRecordStatus::Active, Some(sha256_hex(content.as_bytes()))));
+    }
+    if let Some(content) = tx
+        .query_row(
+            "SELECT content FROM the_void WHERE id = ?1",
+            params![id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        return Ok((SyncRecordStatus::Void, Some(sha256_hex(content.as_bytes()))));
+    }
+    Ok((SyncRecordStatus::Purged, Some(sha256_hex(b""))))
+}
+
+struct RemoteApplyResult {
+    changed: bool,
+    conflict_created: bool,
+}
+
+fn insert_conflict_copy_tx(
+    tx: &Transaction<'_>,
+    label: &str,
+    content: &str,
+    created_at: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    if content.trim().is_empty() {
+        return Ok(());
+    }
+    let now = Utc::now();
+    let stamp = now.format("%Y-%m-%d %H:%M UTC");
+    let copy_content = format!("// Conflict copy ({label}, {stamp})\n{content}");
+    let next_order: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(stack_order), 0) + 1 FROM notes WHERE slot_index IS NULL",
+        [],
+        |r| r.get(0),
+    )?;
+    let copy_id = NoteId::new();
+    let created_str = format_ts(created_at);
+    let updated_str = format_ts(now);
+    tx.execute(
+        "INSERT INTO notes (id, slot_index, content, stack_order, created_at, updated_at)
+         VALUES (?1, NULL, ?2, ?3, ?4, ?5)",
+        params![
+            copy_id.as_str(),
+            &copy_content,
+            next_order,
+            &created_str,
+            &updated_str
+        ],
+    )?;
+    mark_sync_dirty_conn(tx, copy_id.as_str(), 1)?;
+    Ok(())
+}
+
+fn apply_single_remote_record_tx(
+    tx: &Transaction<'_>,
+    remote: &SyncRemoteRecord,
+) -> Result<RemoteApplyResult, StoreError> {
+    // Resolve canonical ID & slot for slotted notes
+    let resolved_slot = remote
+        .space
+        .slot()
+        .or_else(|| remote.id.slot_from_canonical());
+    let target_id = match resolved_slot {
+        Some(slot) => NoteId::for_slot(slot),
+        None => remote.id.clone(),
+    };
+
+    // Never allow a remote record to move/purge a slotted note out of `notes`.
+    let effective_status = if resolved_slot.is_some() {
+        SyncRecordStatus::Active
+    } else {
+        remote.status
+    };
+
+    let sync_row: Option<(i64, Option<String>, i64, Option<String>)> = tx
+        .query_row(
+            "SELECT dirty, base_hash, server_seq, tombstone_at FROM sync_state WHERE id = ?1",
+            params![target_id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let (local_dirty, base_hash, _local_seq, local_tomb) = match sync_row {
+        Some((d, bh, seq, tb)) => (d != 0, bh, seq, tb),
+        None => (false, None, 0, None),
+    };
+
+    // Inspect local active / void state
+    let local_note: Option<(Option<i64>, String, i64, String, String)> = tx
+        .query_row(
+            "SELECT slot_index, content, stack_order, created_at, updated_at FROM notes WHERE id = ?1",
+            params![target_id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let local_void: Option<(String, i64, String, String, String)> = if local_note.is_none() {
+        tx.query_row(
+            "SELECT content, original_stack_order, deleted_at, created_at, updated_at FROM the_void WHERE id = ?1",
+            params![target_id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?
+    } else {
+        None
+    };
+
+    let (local_status, local_content, local_updated_at, local_created_at) =
+        if let Some((_, ref c, _, ref ca, ref ua)) = local_note {
+            (
+                SyncRecordStatus::Active,
+                c.as_str(),
+                parse_ts(ua)?,
+                parse_ts(ca)?,
+            )
+        } else if let Some((ref c, _, ref da, ref ca, _)) = local_void {
+            (
+                SyncRecordStatus::Void,
+                c.as_str(),
+                parse_ts(da)?,
+                parse_ts(ca)?,
+            )
+        } else if let Some(ref tb) = local_tomb {
+            let ts = parse_ts(tb)?;
+            (SyncRecordStatus::Purged, "", ts, ts)
+        } else {
+            (SyncRecordStatus::Purged, "", remote.created_at, remote.created_at)
+        };
+
+    let local_hash = sha256_hex(local_content.as_bytes());
+    let local_is_untouched_default_slot = resolved_slot
+        .is_some_and(|slot| local_status == SyncRecordStatus::Active && local_content == slot.default_title());
+
+    // Already converged?
+    if local_status == effective_status && local_hash == remote.content_hash {
+        tx.execute(
+            "INSERT INTO sync_state (id, dirty, base_hash, server_seq, tombstone_at)
+             VALUES (?1, 0, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+                dirty = 0,
+                base_hash = excluded.base_hash,
+                server_seq = MAX(sync_state.server_seq, excluded.server_seq),
+                tombstone_at = excluded.tombstone_at",
+            params![
+                target_id.as_str(),
+                &remote.content_hash,
+                remote.server_seq,
+                if effective_status == SyncRecordStatus::Purged {
+                    Some(format_ts(remote.deleted_at.unwrap_or(remote.updated_at)))
+                } else {
+                    None
+                }
+            ],
+        )?;
+        return Ok(RemoteApplyResult {
+            changed: false,
+            conflict_created: false,
+        });
+    }
+
+    // Check for true local/remote divergence
+    let mut conflict_created = false;
+    let remote_ts = match effective_status {
+        SyncRecordStatus::Active => remote.updated_at,
+        SyncRecordStatus::Void | SyncRecordStatus::Purged => {
+            remote.deleted_at.unwrap_or(remote.updated_at)
+        }
+    };
+
+    let remote_changed_from_base = base_hash.as_deref() != Some(remote.content_hash.as_str());
+    if local_dirty && !remote_changed_from_base {
+        // Local dirty edits are already based on this exact remote version; keep local edits intact.
+        tx.execute(
+            "INSERT INTO sync_state (id, dirty, base_hash, server_seq, tombstone_at)
+             VALUES (?1, 1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+                dirty = 1,
+                base_hash = excluded.base_hash,
+                server_seq = MAX(sync_state.server_seq, excluded.server_seq)",
+            params![
+                target_id.as_str(),
+                &remote.content_hash,
+                remote.server_seq,
+                local_tomb
+            ],
+        )?;
+        return Ok(RemoteApplyResult {
+            changed: false,
+            conflict_created: false,
+        });
+    }
+
+    let has_local_conflict =
+        local_dirty && !local_is_untouched_default_slot && remote_changed_from_base;
+
+    if has_local_conflict {
+        if local_status == SyncRecordStatus::Active && effective_status == SyncRecordStatus::Active {
+            let remote_is_default_slot =
+                resolved_slot.is_some_and(|slot| remote.content == slot.default_title());
+            if remote_is_default_slot {
+                // Local real edits win cleanly over a remote untouched default slot title.
+                tx.execute(
+                    "INSERT INTO sync_state (id, dirty, base_hash, server_seq, tombstone_at)
+                     VALUES (?1, 1, ?2, ?3, NULL)
+                     ON CONFLICT(id) DO UPDATE SET
+                        dirty = 1,
+                        base_hash = excluded.base_hash,
+                        server_seq = MAX(sync_state.server_seq, excluded.server_seq),
+                        tombstone_at = NULL",
+                    params![target_id.as_str(), &remote.content_hash, remote.server_seq],
+                )?;
+                return Ok(RemoteApplyResult {
+                    changed: false,
+                    conflict_created: false,
+                });
+            }
+
+            if local_updated_at >= remote_ts {
+                // Local wins; preserve remote content as a conflict copy and bump server_seq so next push succeeds.
+                insert_conflict_copy_tx(tx, "remote", &remote.content, remote.created_at)?;
+                tx.execute(
+                    "INSERT INTO sync_state (id, dirty, base_hash, server_seq, tombstone_at)
+                     VALUES (?1, 1, ?2, ?3, NULL)
+                     ON CONFLICT(id) DO UPDATE SET
+                        dirty = 1,
+                        base_hash = excluded.base_hash,
+                        server_seq = MAX(sync_state.server_seq, excluded.server_seq),
+                        tombstone_at = NULL",
+                    params![target_id.as_str(), &remote.content_hash, remote.server_seq],
+                )?;
+                return Ok(RemoteApplyResult {
+                    changed: true,
+                    conflict_created: true,
+                });
+            } else {
+                // Remote wins; preserve local content as a conflict copy before applying remote.
+                insert_conflict_copy_tx(tx, "local", local_content, local_created_at)?;
+                conflict_created = true;
+            }
+        } else if local_updated_at >= remote_ts {
+            // Local lifecycle state (Active vs Void/Purged) is newer; keep local & rebase server_seq.
+            tx.execute(
+                "INSERT INTO sync_state (id, dirty, base_hash, server_seq, tombstone_at)
+                 VALUES (?1, 1, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET
+                    dirty = 1,
+                    base_hash = excluded.base_hash,
+                    server_seq = MAX(sync_state.server_seq, excluded.server_seq)",
+                params![
+                    target_id.as_str(),
+                    &remote.content_hash,
+                    remote.server_seq,
+                    local_tomb
+                ],
+            )?;
+            return Ok(RemoteApplyResult {
+                changed: false,
+                conflict_created: false,
+            });
+        }
+    }
+
+    // Apply remote state cleanly into local SQLite.
+    let created_str = format_ts(remote.created_at);
+    let updated_str = format_ts(remote.updated_at);
+    match effective_status {
+        SyncRecordStatus::Active => {
+            tx.execute(
+                "DELETE FROM the_void WHERE id = ?1",
+                params![target_id.as_str()],
+            )?;
+            if let Some(slot) = resolved_slot {
+                tx.execute(
+                    "INSERT INTO notes (id, slot_index, content, stack_order, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(slot_index) DO UPDATE SET
+                        id = excluded.id,
+                        content = excluded.content,
+                        created_at = excluded.created_at,
+                        updated_at = excluded.updated_at",
+                    params![
+                        target_id.as_str(),
+                        slot.get() as i64,
+                        &remote.content,
+                        slot.get() as i64,
+                        &created_str,
+                        &updated_str
+                    ],
+                )?;
+            } else {
+                let stack_order = if local_note.is_some() {
+                    remote.stack_order
+                } else {
+                    let max_local: i64 = tx.query_row(
+                        "SELECT COALESCE(MAX(stack_order), 0) FROM notes WHERE slot_index IS NULL",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    remote.stack_order.max(max_local + 1)
+                };
+                tx.execute(
+                    "INSERT INTO notes (id, slot_index, content, stack_order, created_at, updated_at)
+                     VALUES (?1, NULL, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(id) DO UPDATE SET
+                        content = excluded.content,
+                        stack_order = excluded.stack_order,
+                        created_at = excluded.created_at,
+                        updated_at = excluded.updated_at",
+                    params![
+                        target_id.as_str(),
+                        &remote.content,
+                        stack_order,
+                        &created_str,
+                        &updated_str
+                    ],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO sync_state (id, dirty, base_hash, server_seq, tombstone_at)
+                 VALUES (?1, 0, ?2, ?3, NULL)
+                 ON CONFLICT(id) DO UPDATE SET
+                    dirty = 0,
+                    base_hash = excluded.base_hash,
+                    server_seq = MAX(sync_state.server_seq, excluded.server_seq),
+                    tombstone_at = NULL",
+                params![target_id.as_str(), &remote.content_hash, remote.server_seq],
+            )?;
+        }
+        SyncRecordStatus::Void => {
+            tx.execute(
+                "DELETE FROM notes WHERE id = ?1 AND slot_index IS NULL",
+                params![target_id.as_str()],
+            )?;
+            let deleted_str = format_ts(remote.deleted_at.unwrap_or(remote.updated_at));
+            tx.execute(
+                "INSERT OR REPLACE INTO the_void
+                    (id, content, original_stack_order, deleted_at, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    target_id.as_str(),
+                    &remote.content,
+                    remote.stack_order,
+                    &deleted_str,
+                    &created_str,
+                    &updated_str
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO sync_state (id, dirty, base_hash, server_seq, tombstone_at)
+                 VALUES (?1, 0, ?2, ?3, NULL)
+                 ON CONFLICT(id) DO UPDATE SET
+                    dirty = 0,
+                    base_hash = excluded.base_hash,
+                    server_seq = MAX(sync_state.server_seq, excluded.server_seq),
+                    tombstone_at = NULL",
+                params![target_id.as_str(), &remote.content_hash, remote.server_seq],
+            )?;
+        }
+        SyncRecordStatus::Purged => {
+            tx.execute(
+                "DELETE FROM notes WHERE id = ?1 AND slot_index IS NULL",
+                params![target_id.as_str()],
+            )?;
+            tx.execute(
+                "DELETE FROM the_void WHERE id = ?1",
+                params![target_id.as_str()],
+            )?;
+            let tomb_str = format_ts(remote.deleted_at.unwrap_or(remote.updated_at));
+            tx.execute(
+                "INSERT INTO sync_state (id, dirty, base_hash, server_seq, tombstone_at)
+                 VALUES (?1, 0, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET
+                    dirty = 0,
+                    base_hash = excluded.base_hash,
+                    server_seq = MAX(sync_state.server_seq, excluded.server_seq),
+                    tombstone_at = excluded.tombstone_at",
+                params![
+                    target_id.as_str(),
+                    &remote.content_hash,
+                    remote.server_seq,
+                    &tomb_str
+                ],
+            )?;
+        }
+    }
+
+    Ok(RemoteApplyResult {
+        changed: true,
+        conflict_created,
+    })
 }
 
 fn move_ephemeral_to_void_tx(
@@ -1014,6 +2030,7 @@ fn move_ephemeral_to_void_tx(
         "DELETE FROM notes WHERE id = ?1 AND slot_index IS NULL",
         params![id.as_str()],
     )?;
+    mark_sync_dirty_conn(tx, id.as_str(), 1)?;
     Ok(true)
 }
 
@@ -1619,6 +2636,13 @@ mod tests {
                 CREATE TABLE meta (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
+                );
+                CREATE TABLE sync_state (
+                    id TEXT PRIMARY KEY,
+                    dirty INTEGER NOT NULL DEFAULT 1,
+                    base_hash TEXT,
+                    server_seq INTEGER NOT NULL DEFAULT 0,
+                    tombstone_at TEXT
                 );",
             )
             .unwrap();
@@ -1644,6 +2668,80 @@ mod tests {
         assert_eq!(hits[1].id.as_str(), "legacy-2");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_sync_count_matches_collect_dirty_sync_records_across_states() {
+        let mut store = NoteStore::open_in_memory().unwrap();
+        assert_eq!(
+            store.pending_sync_count().unwrap(),
+            store.collect_dirty_sync_records().unwrap().len()
+        );
+        assert_eq!(store.pending_sync_count().unwrap(), 0);
+
+        // Active dirty notes + empty note + modified slot
+        let n1 = store.create_ephemeral("Active dirty note 1").unwrap();
+        let n2 = store.create_ephemeral("Active dirty note 2").unwrap();
+        let _empty = store.create_ephemeral("   \n\t ").unwrap();
+        let slotted = store.list_slotted().unwrap();
+        store
+            .update_note_content(&slotted[0].id, "Modified Zeus")
+            .unwrap();
+        assert_eq!(
+            store.pending_sync_count().unwrap(),
+            store.collect_dirty_sync_records().unwrap().len()
+        );
+        assert_eq!(store.pending_sync_count().unwrap(), 3);
+
+        // Raw-SQL untracked rows (no sync_state entry)
+        let ts = format_ts(Utc::now());
+        store
+            .conn
+            .execute(
+                "INSERT INTO notes (id, slot_index, content, stack_order, created_at, updated_at)
+                 VALUES ('untracked-nonempty', NULL, 'Raw SQL note', 100, ?1, ?1)",
+                params![&ts],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO notes (id, slot_index, content, stack_order, created_at, updated_at)
+                 VALUES ('untracked-empty', NULL, '  \n ', 101, ?1, ?1)",
+                params![&ts],
+            )
+            .unwrap();
+        assert_eq!(
+            store.pending_sync_count().unwrap(),
+            store.collect_dirty_sync_records().unwrap().len()
+        );
+        assert_eq!(store.pending_sync_count().unwrap(), 4);
+
+        // Void note + purged tombstone
+        store.delete_to_void(&n1.id).unwrap();
+        store.delete_to_void(&n2.id).unwrap();
+        store.destroy_from_void(&n2.id).unwrap();
+        assert_eq!(
+            store.pending_sync_count().unwrap(),
+            store.collect_dirty_sync_records().unwrap().len()
+        );
+
+        // Mark all currently dirty records synced cleanly
+        let dirty_records = store.collect_dirty_sync_records().unwrap();
+        let mut pushed = HashMap::new();
+        let mut accepted = Vec::new();
+        for (idx, rec) in dirty_records.iter().enumerate() {
+            pushed.insert(
+                rec.id.as_str().to_owned(),
+                (rec.status, rec.content_hash.clone()),
+            );
+            accepted.push((rec.id.as_str().to_owned(), (idx + 1) as i64));
+        }
+        store
+            .apply_sync_outcome("https://sync.example.com", &pushed, &accepted, &[], 10)
+            .unwrap();
+        assert_eq!(store.collect_dirty_sync_records().unwrap().len(), 0);
+        assert_eq!(store.pending_sync_count().unwrap(), 0);
     }
 
     #[test]

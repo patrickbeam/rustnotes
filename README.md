@@ -54,6 +54,7 @@ Command-line flags:
 - `-V, --version` prints the installed version (`rustnotes <version>`).
 - `--check-update` checks GitHub Releases for a newer stable release.
 - `--update` downloads, verifies (`SHA256SUMS.txt`), and atomically installs the latest release for the current binary or macOS `.app` bundle.
+- `--sync` runs a one-shot cloud sync against the configured Cloudflare Worker (or `RUSTNOTES_SYNC_URL` / `RUSTNOTES_SYNC_TOKEN`).
 
 ## Features
 
@@ -71,7 +72,8 @@ Command-line flags:
 - **Inline images and screenshots.** Paste screenshots directly from the clipboard (`Cmd/Ctrl+V`), drag and drop `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.bmp`, or `.svg` files onto a note, or pick files with `Cmd/Ctrl+Shift+I` (or the bottom bar image button). Images are stored locally in `images/` as Markdown (`![alt](images/...)`), render inline inside the editor, and support click-to-zoom lightbox preview, copy back to clipboard, one-click offline OCR with `tesseract`, and bundling into ZIP exports.
 - **Local OCR and export.** Extract plain text offline from clipboard or embedded images with `tesseract`. Export notes to `.txt`, `.md`, `.pdf`, `.zip` (all notes plus attached images), Obsidian, Bear, or custom URL schemes (`{CONTENT}`, `{TITLE}`, `{DATE}`).
 - **In-app and CLI updates.** Check for and install signed GitHub Releases from Settings > General, the macOS app menu (`Check for Updates…`), or the CLI (`--check-update`, `--update`). Archives are verified against `SHA256SUMS.txt`, checked for path traversal before extraction, and swapped atomically before relaunch.
-- **Privacy gates and backups.** All network features (including automatic update checks on launch) default to off and live in Settings > Privacy with a one-click Turn Everything Off switch. SQLite backups use the WAL-safe online backup API with configurable retention and one-click restore.
+- **Cross-platform cloud sync (macOS & Linux).** Optional self-hosted sync backed by a Cloudflare Worker + D1 + R2 ([`sync-server/README.md`](sync-server/README.md)). Syncs ephemeral notes, all 9 slotted notes, The Void, and inline images with automatic conflict copies (zero data loss) and stays off by default under Settings > Privacy.
+- **Privacy gates and backups.** All network features (including cloud sync and automatic update checks on launch) default to off and live in Settings > Privacy with a one-click Turn Everything Off switch. SQLite backups use the WAL-safe online backup API with configurable retention and one-click restore.
 
 ## Keyboard Shortcuts
 
@@ -121,7 +123,7 @@ bind = ALT, A, exec, /path/to/rustnotes --url antinote://x-callback-url/hotkey
 
 ## Platform Notes and Limitations
 
-- **Cloud sync.** iCloud sync is macOS/iOS-only and is not implemented. Notes stay local in SQLite (`notes.db`).
+- **Cloud sync.** Cross-platform sync between macOS and Linux is supported via a self-hosted Cloudflare Worker + D1 + R2 backend (free tier) — see [`sync-server/README.md`](sync-server/README.md) for 5-minute setup instructions. iCloud sync is not implemented, and notes stay 100% local in SQLite (`notes.db`) unless Cloud Sync is enabled in Settings > Sync.
 - **Menu bar, tray, and launch at login.** Native macOS menu-bar dropdown, tray icon, and login-item modes are not implemented.
 - **Offline OCR.** Screenshot-to-text shells out to local `tesseract` instead of Apple Vision. Install `tesseract` on Linux/macOS to use image OCR.
 - **Wayland window management.** Global hotkeys, always-on-top pinning, hide/show toggling, and window translucency depend on compositor support (for example, Hyprland `bind` and `windowrulev2` rules).

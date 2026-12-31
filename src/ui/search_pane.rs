@@ -511,6 +511,7 @@ pub fn view_search_pane(
                                 if !ids.is_empty() {
                                     let _ = s.store.promote_many_to_front(&ids);
                                     s.reload_notes();
+                                    s.mark_local_sync_dirty();
                                     s.search_pane.selected_ids.clear();
                                     s.search_pane.select_mode = false;
                                     s.show_toast("Promoted selected notes", tx.t());
@@ -526,6 +527,7 @@ pub fn view_search_pane(
                                 if !ids.is_empty() {
                                     let _ = s.store.delete_many_to_void(&ids);
                                     s.reload_notes();
+                                    s.mark_local_sync_dirty();
                                     s.search_pane.selected_ids.clear();
                                     s.search_pane.select_mode = false;
                                     s.show_toast("Moved selected notes to The Void", tx.t());
@@ -898,6 +900,7 @@ pub fn handle_search_pane_key(
                 if ev.mods.shift && !s.search_pane.show_slotted {
                     let _ = s.store.promote_to_front(target_id);
                     s.reload_notes();
+                    s.mark_local_sync_dirty();
                     s.show_toast("Promoted note to front", tx.t());
                 } else {
                     let id = target_id.clone();
