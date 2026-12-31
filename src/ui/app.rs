@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,31 +16,32 @@ use rune::{
 
 use crate::domain::{
     ColorMode, ExportDestination, KeywordKind, Note, NoteId, NoteSpace, Settings, SlotIndex,
-    VoidNote,
+    TextSize, VoidNote,
 };
 use crate::engine::autopaste::AutoPasteState;
 use crate::engine::find::{replace_all, replace_one};
 use crate::engine::keyword::parse_header;
-use crate::engine::math::{evaluate_math_note_with_start, MathContext};
 use crate::engine::timer::{TimerCommand, TimerState, TimerStatus};
 use crate::extensions::{CommandType, ExtensionRegistry};
 use crate::integrations::{
     build_bear_url, build_custom_url, build_obsidian_url, check_for_update_at, execute_url_action,
-    export_all_to_zip_with_images, export_to_markdown, export_to_pdf, export_to_txt,
-    fetch_daily_rates, install_update, ocr_image_bytes, ocr_image_file,
-    resolved_releases_api_url, spawn_relaunch_helper, InstallTarget, UpdateCheckOutcome,
+    export_all_to_zip_full, export_to_markdown, export_to_pdf, export_to_txt, fetch_daily_rates,
+    install_update, ocr_image_bytes, ocr_image_file, resolved_releases_api_url,
+    spawn_relaunch_helper, InstallTarget, UpdateCheckOutcome,
     UpdateEvent, UpdateState, UrlAction, UrlActionOutcome, RELEASES_PAGE_URL,
 };
 use crate::storage::{
-    create_backup, format_image_markdown, import_image_file, insert_image_markdown,
-    is_supported_image_file, list_backups, remove_image_markdown, restore_backup, save_image_bytes,
-    should_auto_backup, NoteStore, SUPPORTED_IMAGE_EXTENSIONS,
+    create_backup, extract_managed_image_filenames, format_image_markdown, import_image_file,
+    insert_image_markdown, is_supported_image_extension, is_supported_image_file, list_backups,
+    remove_image_markdown, restore_backup, save_image_bytes, should_auto_backup,
+    validate_sqlite_backup, NoteStore,
+    IMAGES_DIR_NAME, MAX_IMAGE_BYTES, SUPPORTED_IMAGE_EXTENSIONS,
 };
 use crate::ui::editor::{
     apply_extension_result, apply_list_check_trigger, apply_slash_keyword_result,
     line_bounds_at_byte, start_timer_from_cmd, sync_editor_blocks,
-    sync_editor_blocks_from_parsed, update_popup_states, view_note_pane, CursorPlacement,
-    NotePaneState, PRIMARY_EDITOR_KEY, SECONDARY_EDITOR_KEY,
+    sync_editor_blocks_from_parsed, view_note_pane, CursorPlacement, NotePaneState,
+    PRIMARY_EDITOR_KEY, SECONDARY_EDITOR_KEY,
 };
 use crate::ui::find_bar::{view_find_bar, FindBarState, FIND_INPUT_KEY};
 use crate::ui::fonts::{
@@ -58,25 +59,117 @@ use crate::ui::timer_view::{
 };
 use crate::ui::void_modal::{view_void_modal, VoidModalState};
 
+const INLINE_IMAGE_CACHE_CAPACITY: usize = 64;
+const FULL_IMAGE_CACHE_CAPACITY: usize = 8;
+
+fn scale_key(scale: f32) -> u32 {
+    let s = if scale.is_finite() { scale } else { 1.0 };
+    (s.max(1.0) * 100.0).round() as u32
+}
+
+struct LruImageMap {
+    entries: HashMap<(PathBuf, u32), (Image, u64)>,
+    tick: u64,
+    capacity: usize,
+}
+
+impl LruImageMap {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn get(&mut self, key: &(PathBuf, u32)) -> Option<Image> {
+        if self.entries.contains_key(key) {
+            let tick = self.next_tick();
+            if let Some((img, entry_tick)) = self.entries.get_mut(key) {
+                *entry_tick = tick;
+                return Some(img.clone());
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, key: (PathBuf, u32), img: Image) {
+        let tick = self.next_tick();
+        if let Some(slot) = self.entries.get_mut(&key) {
+            *slot = (img, tick);
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            if let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&lru_key);
+            } else {
+                break;
+            }
+        }
+        self.entries.insert(key, (img, tick));
+    }
+
+    fn remove_path(&mut self, path: &Path) -> Vec<Image> {
+        let mut removed = Vec::new();
+        self.entries.retain(|(p, _), (img, _)| {
+            if p == path {
+                removed.push(img.clone());
+                false
+            } else {
+                true
+            }
+        });
+        removed
+    }
+}
+
 pub struct AppImageCache {
     cache: ImageCache,
-    handles: Mutex<HashMap<PathBuf, Image>>,
-    full_handle: Mutex<Option<(PathBuf, Image)>>,
+    handles: Mutex<LruImageMap>,
+    full_handles: Mutex<LruImageMap>,
     pending: Mutex<Vec<Image>>,
+    dims_cache: Mutex<HashMap<PathBuf, Option<(u32, u32)>>>,
 }
 
 impl AppImageCache {
     pub fn new(waker: Waker) -> Self {
         Self {
             cache: ImageCache::new(waker),
-            handles: Mutex::new(HashMap::new()),
-            full_handle: Mutex::new(None),
+            handles: Mutex::new(LruImageMap::new(INLINE_IMAGE_CACHE_CAPACITY)),
+            full_handles: Mutex::new(LruImageMap::new(FULL_IMAGE_CACHE_CAPACITY)),
             pending: Mutex::new(Vec::new()),
+            dims_cache: Mutex::new(HashMap::new()),
         }
     }
 
+    pub fn probe_dimensions(&self, path: &Path) -> Option<(u32, u32)> {
+        {
+            let map = self.dims_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&cached) = map.get(path) {
+                return cached;
+            }
+        }
+        let probed = crate::storage::probe_image_dimensions(path);
+        let mut map = self.dims_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 256 {
+            map.clear();
+        }
+        map.insert(path.to_path_buf(), probed);
+        probed
+    }
+
     fn track_if_pending(&self, img: &Image) {
-        if !img.is_ready() {
+        if !img.is_ready() && img.error().is_none() {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             let id = img.id();
             if !pending.iter().any(|p| p.id() == id) {
@@ -93,23 +186,23 @@ impl AppImageCache {
             return (false, false);
         }
         let before = pending.len();
-        pending.retain(|img| !img.is_ready());
+        pending.retain(|img| !img.is_ready() && img.error().is_none());
         let newly_ready = pending.len() < before;
         let still_pending = !pending.is_empty();
         (newly_ready, still_pending)
     }
 
     pub fn get_or_load(&self, path: &Path, scale: f32) -> Image {
+        let s_key = scale_key(scale);
+        let effective_scale = (s_key as f32) / 100.0;
+        let key = (path.to_path_buf(), s_key);
         let img = {
             let mut map = self.handles.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = map.get(path) {
-                existing.clone()
+            if let Some(existing) = map.get(&key) {
+                existing
             } else {
-                if map.len() >= 64 {
-                    map.clear();
-                }
-                let img = self.cache.file_scaled(path, 800.0, scale.max(1.0));
-                map.insert(path.to_path_buf(), img.clone());
+                let img = self.cache.file_scaled(path, 800.0, effective_scale);
+                map.insert(key, img.clone());
                 img
             }
         };
@@ -118,19 +211,16 @@ impl AppImageCache {
     }
 
     pub fn load_full(&self, path: &Path, scale: f32) -> Image {
+        let s_key = scale_key(scale);
+        let effective_scale = (s_key as f32) / 100.0;
+        let key = (path.to_path_buf(), s_key);
         let img = {
-            let mut slot = self.full_handle.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((cached_path, img)) = slot.as_ref() {
-                if cached_path == path {
-                    img.clone()
-                } else {
-                    let img = self.cache.file(path, 1600.0, scale.max(1.0));
-                    *slot = Some((path.to_path_buf(), img.clone()));
-                    img
-                }
+            let mut map = self.full_handles.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&key) {
+                existing
             } else {
-                let img = self.cache.file(path, 1600.0, scale.max(1.0));
-                *slot = Some((path.to_path_buf(), img.clone()));
+                let img = self.cache.file(path, 1600.0, effective_scale);
+                map.insert(key, img.clone());
                 img
             }
         };
@@ -139,14 +229,95 @@ impl AppImageCache {
     }
 
     pub fn invalidate(&self, path: &Path) {
-        let mut map = self.handles.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(path);
-        let mut slot = self.full_handle.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.as_ref().is_some_and(|(p, _)| p == path) {
-            *slot = None;
+        let mut removed_ids = Vec::new();
+        {
+            let mut map = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+            for img in map.remove_path(path) {
+                removed_ids.push(img.id());
+            }
+        }
+        {
+            let mut map = self.full_handles.lock().unwrap_or_else(|e| e.into_inner());
+            for img in map.remove_path(path) {
+                removed_ids.push(img.id());
+            }
+        }
+        if !removed_ids.is_empty() {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.retain(|p| !removed_ids.contains(&p.id()));
+        }
+        let mut dims = self.dims_cache.lock().unwrap_or_else(|e| e.into_inner());
+        dims.remove(path);
+    }
+
+    #[cfg(test)]
+    fn inline_len(&self) -> usize {
+        self.handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
+    }
+
+    #[cfg(test)]
+    fn inline_contains(&self, path: &Path, scale: f32) -> bool {
+        let key = (path.to_path_buf(), scale_key(scale));
+        self.handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .contains_key(&key)
+    }
+
+    #[cfg(test)]
+    fn full_len(&self) -> usize {
+        self.full_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
+    }
+
+    #[cfg(test)]
+    fn full_contains(&self, path: &Path, scale: f32) -> bool {
+        let key = (path.to_path_buf(), scale_key(scale));
+        self.full_handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .contains_key(&key)
+    }
+}
+
+fn collect_removed_managed_images(
+    old_content: &str,
+    new_content: &str,
+    out: &mut HashSet<String>,
+) {
+    if old_content == new_content || !old_content.contains("![") {
+        return;
+    }
+    let old_imgs = extract_managed_image_filenames(old_content);
+    if old_imgs.is_empty() {
+        return;
+    }
+    let new_imgs: HashSet<String> = extract_managed_image_filenames(new_content)
+        .into_iter()
+        .collect();
+    for fname in old_imgs {
+        if !new_imgs.contains(&fname) {
+            out.insert(fname);
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LightboxZoom {
+    Fit,
+    Scale(f32),
+}
+
+const LIGHTBOX_ZOOM_STEPS: &[f32] = &[0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
 
 #[derive(Clone, Debug)]
 pub struct LightboxImage {
@@ -162,6 +333,41 @@ pub struct IpcRequest {
     pub claimed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
+enum BackgroundWorkResult {
+    Ocr {
+        target_note_id: NoteId,
+        is_secondary: bool,
+        insert_after_byte: Option<usize>,
+        source_label: &'static str,
+        result: Result<String, String>,
+    },
+    ImagesImported {
+        target_note_id: NoteId,
+        is_secondary: bool,
+        cursor_byte: usize,
+        selection: Option<(usize, usize)>,
+        imported: Vec<(String, String)>,
+        errors: Vec<String>,
+    },
+}
+
+#[derive(Clone)]
+struct UiWakeHandle {
+    waker: Option<Waker>,
+    app_handle: Option<AppHandle<RustNotesApp>>,
+}
+
+impl UiWakeHandle {
+    fn wake(&self) {
+        if let Some(w) = &self.waker {
+            w();
+        }
+        if let Some(h) = &self.app_handle {
+            h.update(|_, tx| tx.request_poll());
+        }
+    }
+}
+
 pub struct AppLaunchConfig {
     pub data_dir: PathBuf,
     pub custom_data_dir: Option<PathBuf>,
@@ -171,6 +377,8 @@ pub struct AppLaunchConfig {
     pub exit_after_ms: Option<u64>,
     pub ipc_rx: Option<Receiver<IpcRequest>>,
 }
+
+const DIRTY_NOTE_DEBOUNCE: Duration = Duration::from_millis(250);
 
 pub struct RustNotesApp {
     pub store: NoteStore,
@@ -186,6 +394,8 @@ pub struct RustNotesApp {
     pub slotted: Vec<Note>,
     pub active_slot: SlotIndex,
     pub viewing_slotted: bool,
+    pub dirty_notes: HashMap<NoteId, Instant>,
+    dirty_wake_at: Option<f64>,
 
     pub primary_pane: NotePaneState,
     pub secondary_pane: NotePaneState,
@@ -209,7 +419,14 @@ pub struct RustNotesApp {
     pub toast: Option<(String, f64)>,
     pub confirm_delete_id: Option<NoteId>,
     pub images: AppImageCache,
+    image_waker: Option<Waker>,
     pub lightbox_image: Option<LightboxImage>,
+    pub lightbox_zoom: LightboxZoom,
+    bg_tx: Sender<BackgroundWorkResult>,
+    bg_rx: Receiver<BackgroundWorkResult>,
+    pending_bg_jobs: usize,
+    pending_image_imports: usize,
+    protected_undo_images: HashSet<String>,
     pub top_chrome_hovered: bool,
     pub bottom_chrome_hovered: bool,
     pub export_menu_open: bool,
@@ -313,6 +530,7 @@ impl RustNotesApp {
         let mut primary_pane = NotePaneState::new("primary");
         primary_pane.request_focus = true;
         let (update_tx, update_rx) = std::sync::mpsc::channel();
+        let (bg_tx, bg_rx) = std::sync::mpsc::channel();
 
         let mut app = Self {
             store,
@@ -327,6 +545,8 @@ impl RustNotesApp {
             slotted,
             active_slot: SlotIndex::ALL[0],
             viewing_slotted,
+            dirty_notes: HashMap::new(),
+            dirty_wake_at: None,
             primary_pane,
             secondary_pane: NotePaneState::new("secondary"),
             active_pane_is_secondary: false,
@@ -345,7 +565,14 @@ impl RustNotesApp {
             toast: None,
             confirm_delete_id: None,
             images: AppImageCache::new(Arc::new(|| {})),
+            image_waker: None,
             lightbox_image: None,
+            lightbox_zoom: LightboxZoom::Fit,
+            bg_tx,
+            bg_rx,
+            pending_bg_jobs: 0,
+            pending_image_imports: 0,
+            protected_undo_images: HashSet::new(),
             top_chrome_hovered: false,
             bottom_chrome_hovered: false,
             export_menu_open: false,
@@ -372,6 +599,7 @@ impl RustNotesApp {
             debug_log: config.debug,
         };
         app.sync_panes_to_notes();
+        app.cleanup_orphan_images();
         Ok(app)
     }
 
@@ -381,9 +609,18 @@ impl RustNotesApp {
             let eph_content = self.current_ephemeral().content.clone();
             let slot_id = self.current_slotted().id.clone();
             let slot_content = self.current_slotted().content.clone();
-            self.primary_pane.bind_note(&eph_id, &eph_content, &self.settings);
-            self.secondary_pane
-                .bind_note(&slot_id, &slot_content, &self.settings);
+            self.primary_pane.bind_note(
+                &eph_id,
+                &eph_content,
+                &self.settings,
+                &self.currency_rates,
+            );
+            self.secondary_pane.bind_note(
+                &slot_id,
+                &slot_content,
+                &self.settings,
+                &self.currency_rates,
+            );
         } else {
             let (id, content) = if self.viewing_slotted {
                 let n = self.current_slotted();
@@ -392,7 +629,8 @@ impl RustNotesApp {
                 let n = self.current_ephemeral();
                 (n.id.clone(), n.content.clone())
             };
-            self.primary_pane.bind_note(&id, &content, &self.settings);
+            self.primary_pane
+                .bind_note(&id, &content, &self.settings, &self.currency_rates);
         }
     }
 
@@ -404,14 +642,17 @@ impl RustNotesApp {
         }
         self.sync_panes_to_notes();
         if let Some(id) = self.primary_pane.note_id.clone() {
-            self.primary_pane.ensure_parse_cache(&id, &self.settings);
+            self.primary_pane
+                .ensure_parse_cache(&id, &self.settings, &self.currency_rates);
         }
         if let Some(id) = self.secondary_pane.note_id.clone() {
-            self.secondary_pane.ensure_parse_cache(&id, &self.settings);
+            self.secondary_pane
+                .ensure_parse_cache(&id, &self.settings, &self.currency_rates);
         }
     }
 
     pub fn reload_notes(&mut self) {
+        self.flush_dirty_notes();
         if let Ok(mut eph) = self.store.list_ephemeral() {
             if eph.is_empty() {
                 if let Ok(fresh) = self.store.create_ephemeral("") {
@@ -501,15 +742,56 @@ impl RustNotesApp {
         }
     }
 
-    pub fn persist_note_by_id(&mut self, id: &NoteId, content: &str) {
+    fn update_in_memory_note(&mut self, id: &NoteId, content: &str) {
         if let Some(n) = self.ephemeral.iter_mut().find(|n| &n.id == id) {
-            n.content = content.to_owned();
+            n.content.clear();
+            n.content.push_str(content);
             n.updated_at = Utc::now();
         } else if let Some(n) = self.slotted.iter_mut().find(|n| &n.id == id) {
-            n.content = content.to_owned();
+            n.content.clear();
+            n.content.push_str(content);
             n.updated_at = Utc::now();
         }
-        let _ = self.store.update_note_content(id, content);
+    }
+
+    pub fn persist_note_by_id(&mut self, id: &NoteId, content: &str) {
+        self.update_in_memory_note(id, content);
+        self.dirty_notes.remove(id);
+        if let Err(err) = self.store.update_note_content(id, content) {
+            eprintln!("[rustnotes] failed to save note {}: {err}", id.as_str());
+            self.show_toast(format!("Save failed: {err}"), self.last_clock_secs);
+        }
+    }
+
+    pub fn stage_note_edit(&mut self, id: &NoteId, content: &str) {
+        self.update_in_memory_note(id, content);
+        self.dirty_notes.insert(id.clone(), Instant::now());
+    }
+
+    pub fn flush_dirty_notes(&mut self) {
+        self.dirty_wake_at = None;
+        if self.dirty_notes.is_empty() {
+            return;
+        }
+        let pending: Vec<NoteId> = self.dirty_notes.drain().map(|(id, _)| id).collect();
+        let mut last_err: Option<String> = None;
+        for id in pending {
+            let content = self
+                .ephemeral
+                .iter()
+                .find(|n| n.id == id)
+                .or_else(|| self.slotted.iter().find(|n| n.id == id))
+                .map(|n| n.content.as_str());
+            if let Some(text) = content {
+                if let Err(err) = self.store.update_note_content(&id, text) {
+                    eprintln!("[rustnotes] failed to flush note {}: {err}", id.as_str());
+                    last_err = Some(err.to_string());
+                }
+            }
+        }
+        if let Some(err) = last_err {
+            self.show_toast(format!("Save failed: {err}"), self.last_clock_secs);
+        }
     }
 
     pub fn show_toast(&mut self, msg: impl Into<String>, now_secs: f64) {
@@ -532,6 +814,22 @@ impl RustNotesApp {
         selection: (usize, usize),
     ) {
         let note_id = self.pane_note_id(is_secondary);
+        {
+            let old_text = self
+                .ephemeral
+                .iter()
+                .find(|n| n.id == note_id)
+                .or_else(|| self.slotted.iter().find(|n| n.id == note_id))
+                .map(|n| n.content.as_str())
+                .unwrap_or("");
+            collect_removed_managed_images(old_text, &content, &mut self.protected_undo_images);
+            let pane_text = if is_secondary {
+                self.secondary_pane.edit.text.as_str()
+            } else {
+                self.primary_pane.edit.text.as_str()
+            };
+            collect_removed_managed_images(pane_text, &content, &mut self.protected_undo_images);
+        }
         self.persist_note_by_id(&note_id, &content);
         let pane = if is_secondary {
             &mut self.secondary_pane
@@ -546,7 +844,7 @@ impl RustNotesApp {
         } else {
             pane.edit.set_selection(anchor, focus);
         }
-        pane.ensure_parse_cache(&note_id, &self.settings);
+        pane.ensure_parse_cache(&note_id, &self.settings, &self.currency_rates);
         if let Some(cached) = &pane.cached_parse {
             let is_code_note = cached.header.kind == Some(KeywordKind::Code);
             sync_editor_blocks_from_parsed(
@@ -575,50 +873,89 @@ impl RustNotesApp {
 
     pub fn on_pane_text_changed(&mut self, is_secondary: bool, _tx: &mut Tx) {
         self.active_pane_is_secondary = is_secondary;
-        let (mut text, mut cursor) = {
+        let trigger_update = {
             let pane = if is_secondary {
                 &mut self.secondary_pane
             } else {
                 &mut self.primary_pane
             };
             pane.sync_cursor_tracking();
-            (pane.edit.text.clone(), pane.last_cursor_byte)
+            apply_list_check_trigger(&pane.edit.text, pane.last_cursor_byte, &self.settings)
         };
 
         // Check `/x` trigger in list mode
-        if let Some((updated, next_cur)) = apply_list_check_trigger(&text, cursor, &self.settings) {
-            text = updated;
-            cursor = next_cur;
+        if let Some((updated, next_cur)) = trigger_update {
             let pane = if is_secondary {
                 &mut self.secondary_pane
             } else {
                 &mut self.primary_pane
             };
-            pane.edit.amend_text(&text);
-            pane.edit.set_caret(cursor);
+            pane.edit.amend_text(&updated);
+            pane.edit.set_caret(next_cur);
         }
 
         let note_id = self.pane_note_id(is_secondary);
-        self.persist_note_by_id(&note_id, &text);
-        let pane = if is_secondary {
-            &mut self.secondary_pane
-        } else {
-            &mut self.primary_pane
-        };
-        pane.ensure_parse_cache(&note_id, &self.settings);
-        if let Some(cached) = &pane.cached_parse {
-            let is_code_note = cached.header.kind == Some(KeywordKind::Code);
-            sync_editor_blocks_from_parsed(
-                &mut pane.edit,
-                is_code_note,
-                &cached.doc,
-                &cached.list_lines,
+        {
+            let old_text = if self.settings.split_screen {
+                if is_secondary {
+                    self.slotted[self.active_slot.get() as usize].content.as_str()
+                } else {
+                    self.ephemeral[self.ephemeral_idx.min(self.ephemeral.len() - 1)]
+                        .content
+                        .as_str()
+                }
+            } else if self.viewing_slotted {
+                self.slotted[self.active_slot.get() as usize].content.as_str()
+            } else {
+                self.ephemeral[self.ephemeral_idx.min(self.ephemeral.len() - 1)]
+                    .content
+                    .as_str()
+            };
+            let pane = if is_secondary {
+                &mut self.secondary_pane
+            } else {
+                &mut self.primary_pane
+            };
+            pane.update_parse_cache_for_edit(
+                &note_id,
+                old_text,
+                &self.settings,
+                &self.currency_rates,
             );
-        } else {
-            sync_editor_blocks(&mut pane.edit, &self.settings);
+            if let Some(cached) = &pane.cached_parse {
+                let is_code_note = cached.header.kind == Some(KeywordKind::Code);
+                sync_editor_blocks_from_parsed(
+                    &mut pane.edit,
+                    is_code_note,
+                    &cached.doc,
+                    &cached.list_lines,
+                );
+            } else {
+                sync_editor_blocks(&mut pane.edit, &self.settings);
+            }
+            pane.sync_cursor_tracking();
+            pane.update_popovers_from_cache(&self.settings);
         }
-        pane.sync_cursor_tracking();
-        self.refresh_pane_popovers(is_secondary);
+        // Update in-memory note content in place (reusing String capacity) and mark dirty
+        {
+            let new_text = if is_secondary {
+                self.secondary_pane.edit.text.as_str()
+            } else {
+                self.primary_pane.edit.text.as_str()
+            };
+            if let Some(n) = self.ephemeral.iter_mut().find(|n| n.id == note_id) {
+                collect_removed_managed_images(&n.content, new_text, &mut self.protected_undo_images);
+                n.content.clear();
+                n.content.push_str(new_text);
+                n.updated_at = Utc::now();
+            } else if let Some(n) = self.slotted.iter_mut().find(|n| n.id == note_id) {
+                collect_removed_managed_images(&n.content, new_text, &mut self.protected_undo_images);
+                n.content.clear();
+                n.content.push_str(new_text);
+                n.updated_at = Utc::now();
+            }
+            self.dirty_notes.insert(note_id, Instant::now());
+        }
         if self.find_bar.open {
             self.recompute_find_matches();
         }
@@ -636,24 +973,12 @@ impl RustNotesApp {
     }
 
     fn refresh_pane_popovers(&mut self, is_secondary: bool) {
-        let content = self.pane_note_content(is_secondary).to_owned();
-        let header = parse_header(&content, &self.settings);
-        let math_eval = if header.kind == Some(KeywordKind::Math) {
-            let ctx = MathContext::from_settings(&self.settings, &self.currency_rates);
-            Some(evaluate_math_note_with_start(
-                &content,
-                header.body_start_line,
-                &ctx,
-            ))
-        } else {
-            None
-        };
         let pane = if is_secondary {
             &mut self.secondary_pane
         } else {
             &mut self.primary_pane
         };
-        update_popup_states(&content, &self.settings, &header, math_eval.as_ref(), pane);
+        pane.update_popovers_from_cache(&self.settings);
     }
 
     pub fn toggle_checkbox_in_pane(&mut self, is_secondary: bool, line_idx: usize, _tx: &mut Tx) {
@@ -789,6 +1114,7 @@ impl RustNotesApp {
 
     /// Clean up the currently viewed ephemeral note if it is empty before leaving it.
     pub fn cleanup_empty_current_ephemeral(&mut self) {
+        self.flush_dirty_notes();
         if self.ephemeral.len() <= 1 {
             return;
         }
@@ -796,6 +1122,11 @@ impl RustNotesApp {
         if self.ephemeral[idx].is_empty() {
             let id = self.ephemeral[idx].id.clone();
             if self.store.delete_ephemeral_if_empty(&id).unwrap_or(false) {
+                self.primary_pane.forget_saved_edit(&id);
+                self.secondary_pane.forget_saved_edit(&id);
+                if self.primary_pane.note_id.as_ref() == Some(&id) {
+                    self.primary_pane.note_id = None;
+                }
                 self.ephemeral.remove(idx);
                 if self.ephemeral_idx >= self.ephemeral.len() {
                     self.ephemeral_idx = self.ephemeral.len().saturating_sub(1);
@@ -806,11 +1137,17 @@ impl RustNotesApp {
 
     /// Step toward newer notes (`Cmd+[`). Stepping past index 0 creates a fresh note if note 0 has text.
     pub fn step_newer_or_create(&mut self) {
-        if self.viewing_slotted && !self.settings.split_screen {
+        self.flush_dirty_notes();
+        if (self.viewing_slotted && !self.settings.split_screen)
+            || (self.settings.split_screen && self.active_pane_is_secondary)
+        {
             let cur = self.active_slot.get();
             let prev = if cur == 0 { 8 } else { cur - 1 };
             self.active_slot = SlotIndex::new(prev).unwrap();
             self.sync_panes_to_notes();
+            if self.find_bar.open {
+                self.recompute_find_matches();
+            }
             return;
         }
 
@@ -834,6 +1171,11 @@ impl RustNotesApp {
                     .delete_ephemeral_if_empty(&leaving_id)
                     .unwrap_or(false)
                 {
+                    self.primary_pane.forget_saved_edit(&leaving_id);
+                    self.secondary_pane.forget_saved_edit(&leaving_id);
+                    if self.primary_pane.note_id.as_ref() == Some(&leaving_id) {
+                        self.primary_pane.note_id = None;
+                    }
                     if let Some(pos) = self.ephemeral.iter().position(|n| n.id == leaving_id) {
                         self.ephemeral.remove(pos);
                         if pos < self.ephemeral_idx {
@@ -852,10 +1194,16 @@ impl RustNotesApp {
     /// Step toward older notes (`Cmd+]`).
     /// If already on the last page and it has text, starts a fresh blank ephemeral note at the end.
     pub fn step_older_or_create(&mut self) {
-        if self.viewing_slotted && !self.settings.split_screen {
+        self.flush_dirty_notes();
+        if (self.viewing_slotted && !self.settings.split_screen)
+            || (self.settings.split_screen && self.active_pane_is_secondary)
+        {
             let next = (self.active_slot.get() + 1) % 9;
             self.active_slot = SlotIndex::new(next).unwrap();
             self.sync_panes_to_notes();
+            if self.find_bar.open {
+                self.recompute_find_matches();
+            }
             return;
         }
 
@@ -869,6 +1217,11 @@ impl RustNotesApp {
                     .delete_ephemeral_if_empty(&leaving_id)
                     .unwrap_or(false)
                 {
+                    self.primary_pane.forget_saved_edit(&leaving_id);
+                    self.secondary_pane.forget_saved_edit(&leaving_id);
+                    if self.primary_pane.note_id.as_ref() == Some(&leaving_id) {
+                        self.primary_pane.note_id = None;
+                    }
                     self.ephemeral.retain(|n| n.id != leaving_id);
                 }
             }
@@ -891,6 +1244,7 @@ impl RustNotesApp {
     }
 
     pub fn jump_to_front(&mut self) {
+        self.flush_dirty_notes();
         if self.viewing_slotted && !self.settings.split_screen {
             self.active_slot = SlotIndex::ALL[0];
             self.sync_panes_to_notes();
@@ -904,6 +1258,7 @@ impl RustNotesApp {
     }
 
     pub fn promote_current_ephemeral(&mut self) -> bool {
+        self.flush_dirty_notes();
         if self.viewing_slotted && !self.settings.split_screen {
             return false;
         }
@@ -918,14 +1273,26 @@ impl RustNotesApp {
     }
 
     pub fn swap_space(&mut self) {
+        self.flush_dirty_notes();
+        if self.settings.split_screen {
+            self.active_pane_is_secondary = !self.active_pane_is_secondary;
+            if self.find_bar.open {
+                self.recompute_find_matches();
+            }
+            return;
+        }
         if !self.viewing_slotted {
             self.cleanup_empty_current_ephemeral();
         }
         self.viewing_slotted = !self.viewing_slotted;
         self.sync_panes_to_notes();
+        if self.find_bar.open {
+            self.recompute_find_matches();
+        }
     }
 
     pub fn select_slot(&mut self, slot: SlotIndex, tx: &mut Tx) {
+        self.flush_dirty_notes();
         self.active_slot = slot;
         if self.settings.split_screen {
             self.active_pane_is_secondary = true;
@@ -938,12 +1305,14 @@ impl RustNotesApp {
     }
 
     pub fn toggle_split_screen(&mut self) {
+        self.flush_dirty_notes();
         self.settings.split_screen = !self.settings.split_screen;
         self.save_settings();
         self.sync_panes_to_notes();
     }
 
     pub fn create_new_note_or_warn(&mut self, now_secs: f64) {
+        self.flush_dirty_notes();
         if self.viewing_slotted && !self.settings.split_screen {
             self.viewing_slotted = false;
         }
@@ -973,6 +1342,7 @@ impl RustNotesApp {
     }
 
     pub fn open_note_by_id(&mut self, id: &NoteId) {
+        self.flush_dirty_notes();
         if let Some(pos) = self.ephemeral.iter().position(|n| &n.id == id) {
             if !self.viewing_slotted && pos != self.ephemeral_idx {
                 let leaving_id = self.ephemeral[self.ephemeral_idx].id.clone();
@@ -982,6 +1352,11 @@ impl RustNotesApp {
                         .delete_ephemeral_if_empty(&leaving_id)
                         .unwrap_or(false)
                     {
+                        self.primary_pane.forget_saved_edit(&leaving_id);
+                        self.secondary_pane.forget_saved_edit(&leaving_id);
+                        if self.primary_pane.note_id.as_ref() == Some(&leaving_id) {
+                            self.primary_pane.note_id = None;
+                        }
                         self.ephemeral.retain(|n| n.id != leaving_id);
                     }
                 }
@@ -1008,6 +1383,7 @@ impl RustNotesApp {
     }
 
     pub fn delete_ephemeral_note(&mut self, id: &NoteId) {
+        self.flush_dirty_notes();
         if self.store.delete_to_void(id).unwrap_or(false) {
             self.reload_notes();
             if self.find_bar.open {
@@ -1058,30 +1434,98 @@ impl RustNotesApp {
         true
     }
 
+    pub fn open_void_modal(&mut self) {
+        self.export_menu_open = false;
+        self.void_notes_cache = self.store.list_void().unwrap_or_default();
+        self.void_modal.open = true;
+        self.void_modal.confirm_empty = false;
+        self.void_modal.selected_idx = 0;
+    }
+
     pub fn restore_from_void(&mut self, id: &NoteId, now_secs: f64) {
         if self.store.restore_from_void(id).ok().flatten().is_some() {
             self.reload_notes();
             self.open_note_by_id(id);
+            self.void_modal.selected_idx = self
+                .void_modal
+                .selected_idx
+                .min(self.void_notes_cache.len().saturating_sub(1));
             self.void_modal.open = false;
+            self.void_modal.confirm_empty = false;
             self.show_toast("Restored note from The Void", now_secs);
         }
     }
 
+    pub fn cleanup_orphan_images(&self) -> usize {
+        if self.pending_image_imports > 0 {
+            return 0;
+        }
+        let images_dir = self.data_dir.join(IMAGES_DIR_NAME);
+        let has_any_image_files = std::fs::read_dir(&images_dir)
+            .ok()
+            .is_some_and(|mut rd| rd.any(|e| e.ok().is_some()));
+        if !has_any_image_files {
+            return 0;
+        }
+        let mut keep = HashSet::new();
+        for note in &self.ephemeral {
+            if note.content.contains("![") {
+                keep.extend(extract_managed_image_filenames(&note.content));
+            }
+        }
+        for note in &self.slotted {
+            if note.content.contains("![") {
+                keep.extend(extract_managed_image_filenames(&note.content));
+            }
+        }
+        for note in &self.void_notes_cache {
+            if note.content.contains("![") {
+                keep.extend(extract_managed_image_filenames(&note.content));
+            }
+        }
+        keep.extend(extract_managed_image_filenames(&self.primary_pane.edit.text));
+        keep.extend(extract_managed_image_filenames(
+            &self.secondary_pane.edit.text,
+        ));
+        for text in self.primary_pane.saved_edit_texts() {
+            keep.extend(extract_managed_image_filenames(text));
+        }
+        for text in self.secondary_pane.saved_edit_texts() {
+            keep.extend(extract_managed_image_filenames(text));
+        }
+        keep.extend(self.protected_undo_images.iter().cloned());
+        crate::storage::cleanup_orphan_images(&self.data_dir, &keep)
+    }
+
     pub fn destroy_void_note(&mut self, id: &NoteId, now_secs: f64) {
         if self.store.destroy_from_void(id).unwrap_or(false) {
+            self.primary_pane.forget_saved_edit(id);
+            self.secondary_pane.forget_saved_edit(id);
             self.void_notes_cache = self.store.list_void().unwrap_or_default();
+            self.void_modal.selected_idx = self
+                .void_modal
+                .selected_idx
+                .min(self.void_notes_cache.len().saturating_sub(1));
+            self.cleanup_orphan_images();
             self.show_toast("Permanently destroyed note", now_secs);
         }
     }
 
     pub fn empty_void_all(&mut self, now_secs: f64) {
+        for note in &self.void_notes_cache {
+            self.primary_pane.forget_saved_edit(&note.id);
+            self.secondary_pane.forget_saved_edit(&note.id);
+        }
         let count = self.store.empty_void().unwrap_or(0);
         self.void_notes_cache.clear();
+        self.void_modal.selected_idx = 0;
         self.void_modal.confirm_empty = false;
+        self.cleanup_orphan_images();
         self.show_toast(format!("Emptied {count} note(s) from The Void"), now_secs);
     }
 
     pub fn create_note_from_search(&mut self, content: &str, tx: &mut Tx) {
+        self.flush_dirty_notes();
         if let Ok(fresh) = self.store.create_ephemeral(content) {
             self.ephemeral.insert(0, fresh);
             self.ephemeral_idx = 0;
@@ -1412,6 +1856,7 @@ impl RustNotesApp {
     }
 
     pub fn backup_now(&mut self, now_secs: f64) {
+        self.flush_dirty_notes();
         let db_path = self.data_dir.join("notes.db");
         let backups_dir = self.data_dir.join("backups");
         match create_backup(&db_path, &backups_dir, self.settings.backups_to_keep) {
@@ -1431,8 +1876,19 @@ impl RustNotesApp {
     }
 
     pub fn restore_backup_path(&mut self, backup_path: &Path, now_secs: f64) {
+        self.flush_dirty_notes();
+        if let Err(e) = validate_sqlite_backup(backup_path) {
+            self.show_toast(format!("Restore failed: {e}"), now_secs);
+            return;
+        }
+
         let db_path = self.data_dir.join("notes.db");
         let backups_dir = self.data_dir.join("backups");
+
+        if let Ok(placeholder) = NoteStore::open_in_memory() {
+            self.store = placeholder;
+        }
+
         match restore_backup(
             backup_path,
             &db_path,
@@ -1440,17 +1896,38 @@ impl RustNotesApp {
             self.settings.backups_to_keep,
         ) {
             Ok(_) => {
-                if let Ok(reopened) = NoteStore::open(&db_path) {
-                    self.store = reopened;
+                match NoteStore::open(&db_path) {
+                    Ok(reopened) => {
+                        self.store = reopened;
+                    }
+                    Err(e) => {
+                        self.show_toast(format!("Restore failed to reopen database: {e}"), now_secs);
+                        return;
+                    }
                 }
+                if let Ok(entries) = std::fs::read_dir(self.data_dir.join(IMAGES_DIR_NAME)) {
+                    for entry in entries.flatten() {
+                        self.images.invalidate(&entry.path());
+                    }
+                }
+                self.primary_pane.clear_saved_edits();
+                self.secondary_pane.clear_saved_edits();
+                self.primary_pane.note_id = None;
+                self.secondary_pane.note_id = None;
                 self.reload_notes();
                 if let Ok(s) = self.store.load_settings() {
                     self.settings = s;
                 }
                 self.settings_ui.backups = list_backups(&backups_dir).unwrap_or_default();
+                self.last_backup_at = self.settings_ui.backups.first().map(|b| b.modified);
                 self.show_toast("Restored backup", now_secs);
             }
-            Err(e) => self.show_toast(format!("Restore failed: {e}"), now_secs),
+            Err(e) => {
+                if let Ok(reopened) = NoteStore::open(&db_path) {
+                    self.store = reopened;
+                }
+                self.show_toast(format!("Restore failed: {e}"), now_secs);
+            }
         }
     }
 
@@ -1475,6 +1952,7 @@ impl RustNotesApp {
 
     /// Evaluate `new_note_after` focus-loss policy when focus returns.
     pub fn check_focus_regained(&mut self, now: DateTime<Utc>) -> bool {
+        self.flush_dirty_notes();
         let Some(lost_at) = self.focus_lost_at.take() else {
             return false;
         };
@@ -1502,6 +1980,7 @@ impl RustNotesApp {
         &mut self,
         action: &UrlAction,
     ) -> Result<(UrlActionOutcome, String), String> {
+        self.flush_dirty_notes();
         let outcome = execute_url_action(action, &mut self.store)?;
         match &outcome {
             UrlActionOutcome::Opened => {
@@ -1555,6 +2034,7 @@ impl RustNotesApp {
     }
 
     pub fn export_current_note(&mut self, dest: ExportDestination, now_secs: f64) {
+        self.flush_dirty_notes();
         let content = self.current_focused_note().content.clone();
         let exports_dir = self.data_dir.join("exports");
         let stamp = Local::now().format("%Y%m%d-%H%M%S");
@@ -1602,13 +2082,20 @@ impl RustNotesApp {
     }
 
     pub fn export_all_zip(&mut self, now_secs: f64) {
+        self.flush_dirty_notes();
         let mut all = self.ephemeral.clone();
         all.extend(self.slotted.clone());
         let path = self.data_dir.join("exports").join(format!(
             "rustnotes-all-{}.zip",
             Local::now().format("%Y%m%d-%H%M%S")
         ));
-        match export_all_to_zip_with_images(&all, &path, Some(&self.data_dir), &self.settings) {
+        match export_all_to_zip_full(
+            &all,
+            &self.void_notes_cache,
+            &path,
+            Some(&self.data_dir),
+            &self.settings,
+        ) {
             Ok(n) => self.show_toast(format!("Exported {n} notes to {}", path.display()), now_secs),
             Err(e) => self.show_toast(format!("ZIP export failed: {e}"), now_secs),
         }
@@ -1626,17 +2113,338 @@ impl RustNotesApp {
     }
 
     pub fn set_image_waker(&mut self, waker: Waker) {
+        self.image_waker = Some(waker.clone());
         self.images = AppImageCache::new(waker);
+    }
+
+    fn ui_wake_handle(&self) -> UiWakeHandle {
+        UiWakeHandle {
+            waker: self.image_waker.clone(),
+            app_handle: self.app_handle.clone(),
+        }
+    }
+
+    fn wake_ui(&self) {
+        self.ui_wake_handle().wake();
+    }
+
+    fn pane_for_note(&self, target_note_id: &NoteId, preferred_secondary: bool) -> Option<bool> {
+        if self.settings.split_screen {
+            if self.pane_note_id(preferred_secondary) == *target_note_id {
+                Some(preferred_secondary)
+            } else if self.pane_note_id(!preferred_secondary) == *target_note_id {
+                Some(!preferred_secondary)
+            } else {
+                None
+            }
+        } else if self.pane_note_id(false) == *target_note_id {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn note_content_by_id(&self, id: &NoteId) -> Option<&str> {
+        self.ephemeral
+            .iter()
+            .find(|n| &n.id == id)
+            .or_else(|| self.slotted.iter().find(|n| &n.id == id))
+            .map(|n| n.content.as_str())
+    }
+
+    fn capture_pane_cursor(&mut self, is_secondary: bool) -> (NoteId, usize, Option<(usize, usize)>) {
+        let target_note_id = self.pane_note_id(is_secondary);
+        let pane = if is_secondary {
+            &mut self.secondary_pane
+        } else {
+            &mut self.primary_pane
+        };
+        pane.sync_cursor_tracking();
+        (target_note_id, pane.last_cursor_byte, pane.last_selection)
+    }
+
+    fn apply_background_result(&mut self, result: BackgroundWorkResult, now_secs: f64) {
+        self.pending_bg_jobs = self.pending_bg_jobs.saturating_sub(1);
+        match result {
+            BackgroundWorkResult::Ocr {
+                target_note_id,
+                is_secondary,
+                insert_after_byte,
+                source_label,
+                result,
+            } => match result {
+                Ok(extracted) if !extracted.is_empty() => {
+                    let format_ocr_edit = |content: &str| -> (String, usize) {
+                        match insert_after_byte {
+                            Some(after_byte) => {
+                                let clamped =
+                                    crate::ui::editor::clamp_char_boundary(content, after_byte);
+                                let line_end = content[clamped..]
+                                    .find('\n')
+                                    .map_or(content.len(), |rel| clamped + rel);
+                                let mut next =
+                                    String::with_capacity(content.len() + extracted.len() + 2);
+                                next.push_str(&content[..line_end]);
+                                next.push('\n');
+                                next.push_str(&extracted);
+                                let cur = next.len();
+                                next.push_str(&content[line_end..]);
+                                (next, cur)
+                            }
+                            None => {
+                                let mut next = content.to_owned();
+                                if !next.is_empty() && !next.ends_with('\n') {
+                                    next.push('\n');
+                                }
+                                next.push_str(&extracted);
+                                let cur = next.len();
+                                (next, cur)
+                            }
+                        }
+                    };
+
+                    if let Some(pane_is_sec) = self.pane_for_note(&target_note_id, is_secondary) {
+                        let content = self.pane_note_content(pane_is_sec).to_owned();
+                        let (next, cur) = format_ocr_edit(&content);
+                        self.apply_pane_content_edit(pane_is_sec, next, cur);
+                    } else if let Some(content) =
+                        self.note_content_by_id(&target_note_id).map(str::to_owned)
+                    {
+                        let (next, _) = format_ocr_edit(&content);
+                        self.persist_note_by_id(&target_note_id, &next);
+                    }
+                    self.show_toast(format!("Inserted OCR text{source_label}"), now_secs);
+                }
+                Ok(_) => self.show_toast(
+                    if source_label.is_empty() {
+                        "OCR found no text in image"
+                    } else {
+                        "OCR found no text in clipboard image"
+                    },
+                    now_secs,
+                ),
+                Err(err) => self.show_toast(err, now_secs),
+            },
+            BackgroundWorkResult::ImagesImported {
+                target_note_id,
+                is_secondary,
+                cursor_byte,
+                selection,
+                imported,
+                errors,
+            } => {
+                self.pending_image_imports = self.pending_image_imports.saturating_sub(1);
+                if imported.is_empty() {
+                    if let Some(err) = errors.last() {
+                        self.show_toast(err.clone(), now_secs);
+                    }
+                    return;
+                }
+                let mut snippets = Vec::with_capacity(imported.len());
+                for (alt, rel_path) in &imported {
+                    snippets.push(format_image_markdown(alt, rel_path));
+                    if let Some(resolved) =
+                        crate::storage::resolve_image_path(&self.data_dir, rel_path)
+                    {
+                        let _ = self.images.get_or_load(&resolved, 1.0);
+                    }
+                }
+                let joined = snippets.join("\n");
+                if let Some(pane_is_sec) = self.pane_for_note(&target_note_id, is_secondary) {
+                    let content = self.pane_note_content(pane_is_sec).to_owned();
+                    let (next, next_cursor) =
+                        insert_image_markdown(&content, cursor_byte, selection, &joined);
+                    self.apply_pane_content_edit(pane_is_sec, next, next_cursor);
+                } else if let Some(content) =
+                    self.note_content_by_id(&target_note_id).map(str::to_owned)
+                {
+                    let (next, _) =
+                        insert_image_markdown(&content, cursor_byte, selection, &joined);
+                    self.persist_note_by_id(&target_note_id, &next);
+                }
+                let count = imported.len();
+                self.show_toast(
+                    if count == 1 {
+                        "Added image".to_owned()
+                    } else {
+                        format!("Added {count} images")
+                    },
+                    now_secs,
+                );
+            }
+        }
+    }
+
+    pub fn drain_background_jobs(&mut self, now_secs: f64) -> bool {
+        let mut results = Vec::new();
+        while let Ok(res) = self.bg_rx.try_recv() {
+            results.push(res);
+        }
+        if results.is_empty() {
+            return false;
+        }
+        for res in results {
+            self.apply_background_result(res, now_secs);
+        }
+        true
+    }
+
+    pub fn drain_background_jobs_blocking(&mut self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let now_secs = self.last_clock_secs;
+        self.drain_background_jobs(now_secs);
+        while self.pending_bg_jobs > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            match self.bg_rx.recv_timeout(remaining) {
+                Ok(res) => {
+                    self.apply_background_result(res, now_secs);
+                    self.drain_background_jobs(now_secs);
+                }
+                Err(_) => break,
+            }
+        }
     }
 
     pub fn open_image_lightbox(&mut self, lb: LightboxImage) {
         self.export_menu_open = false;
+        self.lightbox_zoom = LightboxZoom::Fit;
         self.lightbox_image = Some(lb);
     }
 
     pub fn close_image_lightbox(&mut self, tx: &mut Tx) {
         self.lightbox_image = None;
+        self.lightbox_zoom = LightboxZoom::Fit;
         self.focus_active_editor(tx);
+    }
+
+    pub fn active_note_image_count(&self) -> usize {
+        let is_sec = self.settings.split_screen && self.active_pane_is_secondary;
+        let pane = if is_sec {
+            &self.secondary_pane
+        } else {
+            &self.primary_pane
+        };
+        let note_id = self.pane_note_id(is_sec);
+        let content = self.pane_note_content(is_sec);
+        if let Some(cached) = &pane.cached_parse {
+            if cached.note_id == note_id && cached.text_len == content.len() {
+                return cached.doc.images.len();
+            }
+        }
+        if !content.contains("![") {
+            return 0;
+        }
+        crate::engine::markdown::parse_document(content, false, false)
+            .images
+            .len()
+    }
+
+    fn pane_lightbox_entries(&self, is_secondary: bool) -> Vec<LightboxImage> {
+        let content = self.pane_note_content(is_secondary);
+        if !content.contains("![") {
+            return Vec::new();
+        }
+        let pane = if is_secondary {
+            &self.secondary_pane
+        } else {
+            &self.primary_pane
+        };
+        let note_id = self.pane_note_id(is_secondary);
+        let fallback_doc;
+        let images = if let Some(cached) = pane
+            .cached_parse
+            .as_ref()
+            .filter(|c| c.note_id == note_id && c.text_len == content.len())
+        {
+            &cached.doc.images
+        } else {
+            fallback_doc = crate::engine::markdown::parse_document(content, false, false);
+            &fallback_doc.images
+        };
+
+        let mut out = Vec::with_capacity(images.len());
+        for img in images {
+            if let Some(path) = crate::storage::resolve_image_path(&self.data_dir, &img.url) {
+                let alt = if img.alt.trim().is_empty() {
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("image")
+                        .to_owned()
+                } else {
+                    img.alt.trim().to_owned()
+                };
+                out.push(LightboxImage {
+                    path,
+                    alt,
+                    is_secondary,
+                    markdown_range: img.full_range.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn lightbox_position(&self) -> Option<(usize, usize)> {
+        let lb = self.lightbox_image.as_ref()?;
+        let entries = self.pane_lightbox_entries(lb.is_secondary);
+        if entries.is_empty() {
+            return None;
+        }
+        let idx = entries
+            .iter()
+            .position(|e| e.markdown_range == lb.markdown_range)
+            .or_else(|| entries.iter().position(|e| e.path == lb.path))
+            .unwrap_or(0);
+        Some((idx, entries.len()))
+    }
+
+    pub fn step_lightbox_image(&mut self, delta: isize) {
+        let Some(lb) = self.lightbox_image.as_ref() else {
+            return;
+        };
+        let entries = self.pane_lightbox_entries(lb.is_secondary);
+        if entries.len() <= 1 {
+            return;
+        }
+        let current = entries
+            .iter()
+            .position(|e| e.markdown_range == lb.markdown_range)
+            .or_else(|| entries.iter().position(|e| e.path == lb.path))
+            .unwrap_or(0);
+        let len = entries.len() as isize;
+        let next = ((current as isize + delta).rem_euclid(len)) as usize;
+        self.lightbox_image = Some(entries[next].clone());
+        self.lightbox_zoom = LightboxZoom::Fit;
+    }
+
+    pub fn lightbox_zoom_in(&mut self, current_effective: f32) {
+        let next = LIGHTBOX_ZOOM_STEPS
+            .iter()
+            .copied()
+            .find(|&s| s > current_effective + 0.02)
+            .unwrap_or(*LIGHTBOX_ZOOM_STEPS.last().unwrap_or(&3.0));
+        self.lightbox_zoom = LightboxZoom::Scale(next);
+    }
+
+    pub fn lightbox_zoom_out(&mut self, current_effective: f32) {
+        let prev = LIGHTBOX_ZOOM_STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&s| s < current_effective - 0.02)
+            .unwrap_or(LIGHTBOX_ZOOM_STEPS[0]);
+        self.lightbox_zoom = LightboxZoom::Scale(prev);
+    }
+
+    pub fn lightbox_toggle_fit_or_actual(&mut self) {
+        self.lightbox_zoom = match self.lightbox_zoom {
+            LightboxZoom::Fit => LightboxZoom::Scale(1.0),
+            LightboxZoom::Scale(_) => LightboxZoom::Fit,
+        };
     }
 
     pub fn insert_image_bytes_in_pane(
@@ -1647,96 +2455,134 @@ impl RustNotesApp {
         alt: &str,
         now_secs: f64,
     ) -> bool {
-        match save_image_bytes(&self.data_dir, bytes, extension) {
-            Ok(rel_path) => {
-                let md = format_image_markdown(alt, &rel_path);
-                let content = self.pane_note_content(is_secondary).to_owned();
-                let (cursor, selection) = {
-                    let pane = if is_secondary {
-                        &mut self.secondary_pane
-                    } else {
-                        &mut self.primary_pane
-                    };
-                    pane.sync_cursor_tracking();
-                    (pane.last_cursor_byte, pane.last_selection)
-                };
-                let (next, next_cursor) =
-                    insert_image_markdown(&content, cursor, selection, &md);
-                self.apply_pane_content_edit(is_secondary, next, next_cursor);
-                self.show_toast("Added image", now_secs);
-                true
-            }
-            Err(err) => {
-                self.show_toast(format!("Couldn't add image: {err}"), now_secs);
-                false
-            }
+        let cleaned_ext = extension.trim().trim_start_matches('.').to_ascii_lowercase();
+        if !is_supported_image_extension(&cleaned_ext) {
+            self.show_toast(
+                format!("Couldn't add image: Unsupported image format: '{extension}'"),
+                now_secs,
+            );
+            return false;
         }
+        if bytes.is_empty() {
+            self.show_toast("Couldn't add image: Image data is empty", now_secs);
+            return false;
+        }
+        if bytes.len() > MAX_IMAGE_BYTES {
+            self.show_toast(
+                format!(
+                    "Couldn't add image: Image exceeds 32 MB limit ({} bytes)",
+                    bytes.len()
+                ),
+                now_secs,
+            );
+            return false;
+        }
+
+        let (target_note_id, cursor_byte, selection) = self.capture_pane_cursor(is_secondary);
+        let data_dir = self.data_dir.clone();
+        let bytes_owned = bytes.to_vec();
+        let alt_owned = alt.to_owned();
+        let bg_tx = self.bg_tx.clone();
+        let wake = self.ui_wake_handle();
+        self.pending_bg_jobs += 1;
+        self.pending_image_imports += 1;
+
+        std::thread::spawn(move || {
+            let (imported, errors) = match save_image_bytes(&data_dir, &bytes_owned, &cleaned_ext) {
+                Ok(rel_path) => (vec![(alt_owned, rel_path)], Vec::new()),
+                Err(err) => (Vec::new(), vec![format!("Couldn't add image: {err}")]),
+            };
+            let _ = bg_tx.send(BackgroundWorkResult::ImagesImported {
+                target_note_id,
+                is_secondary,
+                cursor_byte,
+                selection,
+                imported,
+                errors,
+            });
+            wake.wake();
+        });
+        true
     }
 
     pub fn insert_image_files_in_pane(
         &mut self,
         is_secondary: bool,
         paths: &[PathBuf],
-        now_secs: f64,
+        _now_secs: f64,
     ) -> usize {
-        let mut snippets = Vec::new();
-        let mut last_err: Option<String> = None;
-        for path in paths {
-            if !is_supported_image_file(path) {
-                continue;
-            }
-            match import_image_file(&self.data_dir, path) {
-                Ok((alt, rel_path)) => {
-                    snippets.push(format_image_markdown(&alt, &rel_path));
-                }
-                Err(err) => {
-                    last_err = Some(err.to_string());
-                }
-            }
-        }
-        if snippets.is_empty() {
-            if let Some(err) = last_err {
-                self.show_toast(format!("Couldn't add image: {err}"), now_secs);
-            }
+        let supported: Vec<PathBuf> = paths
+            .iter()
+            .filter(|p| is_supported_image_file(p))
+            .cloned()
+            .collect();
+        if supported.is_empty() {
             return 0;
         }
-        let joined = snippets.join("\n");
-        let content = self.pane_note_content(is_secondary).to_owned();
-        let (cursor, selection) = {
-            let pane = if is_secondary {
-                &mut self.secondary_pane
-            } else {
-                &mut self.primary_pane
-            };
-            pane.sync_cursor_tracking();
-            (pane.last_cursor_byte, pane.last_selection)
-        };
-        let (next, next_cursor) = insert_image_markdown(&content, cursor, selection, &joined);
-        self.apply_pane_content_edit(is_secondary, next, next_cursor);
-        let count = snippets.len();
-        self.show_toast(
-            if count == 1 {
-                "Added image".to_owned()
-            } else {
-                format!("Added {count} images")
-            },
-            now_secs,
-        );
+
+        let count = supported.len();
+        let (target_note_id, cursor_byte, selection) = self.capture_pane_cursor(is_secondary);
+        let data_dir = self.data_dir.clone();
+        let bg_tx = self.bg_tx.clone();
+        let wake = self.ui_wake_handle();
+        self.pending_bg_jobs += 1;
+        self.pending_image_imports += 1;
+
+        std::thread::spawn(move || {
+            let mut imported = Vec::with_capacity(supported.len());
+            let mut errors = Vec::new();
+            for path in &supported {
+                match import_image_file(&data_dir, path) {
+                    Ok((alt, rel_path)) => imported.push((alt, rel_path)),
+                    Err(err) => errors.push(format!("Couldn't add image: {err}")),
+                }
+            }
+            let _ = bg_tx.send(BackgroundWorkResult::ImagesImported {
+                target_note_id,
+                is_secondary,
+                cursor_byte,
+                selection,
+                imported,
+                errors,
+            });
+            wake.wake();
+        });
         count
     }
 
-    pub fn paste_image_from_clipboard(&mut self, now_secs: f64) {
-        let Ok(mut cb) = arboard::Clipboard::new() else {
-            self.show_toast("Clipboard unavailable", now_secs);
-            return;
-        };
-        let Ok(img) = cb.get_image() else {
-            self.show_toast("No image found in clipboard", now_secs);
-            return;
-        };
-        let png = encode_rgba_to_png(img.width as u32, img.height as u32, &img.bytes);
-        let is_sec = self.settings.split_screen && self.active_pane_is_secondary;
-        self.insert_image_bytes_in_pane(is_sec, &png, "png", "screenshot", now_secs);
+    pub fn paste_image_from_clipboard(&mut self, _now_secs: f64) {
+        let is_secondary = self.settings.split_screen && self.active_pane_is_secondary;
+        let (target_note_id, cursor_byte, selection) = self.capture_pane_cursor(is_secondary);
+        let data_dir = self.data_dir.clone();
+        let bg_tx = self.bg_tx.clone();
+        let wake = self.ui_wake_handle();
+        self.pending_bg_jobs += 1;
+        self.pending_image_imports += 1;
+
+        std::thread::spawn(move || {
+            let (imported, errors) = match arboard::Clipboard::new() {
+                Err(_) => (Vec::new(), vec!["Clipboard unavailable".to_owned()]),
+                Ok(mut cb) => match cb.get_image() {
+                    Err(_) => (Vec::new(), vec!["No image found in clipboard".to_owned()]),
+                    Ok(img) => {
+                        let png = encode_rgba_to_png(img.width as u32, img.height as u32, &img.bytes);
+                        match save_image_bytes(&data_dir, &png, "png") {
+                            Ok(rel_path) => (vec![("screenshot".to_owned(), rel_path)], Vec::new()),
+                            Err(err) => (Vec::new(), vec![format!("Couldn't add image: {err}")]),
+                        }
+                    }
+                },
+            };
+            let _ = bg_tx.send(BackgroundWorkResult::ImagesImported {
+                target_note_id,
+                is_secondary,
+                cursor_byte,
+                selection,
+                imported,
+                errors,
+            });
+            wake.wake();
+        });
     }
 
     pub fn pick_images_to_insert(&mut self, tx: &mut Tx) {
@@ -1763,25 +2609,25 @@ impl RustNotesApp {
         insert_after_byte: usize,
         now_secs: f64,
     ) {
-        match ocr_image_file(path) {
-            Ok(extracted) if !extracted.is_empty() => {
-                let content = self.pane_note_content(is_secondary).to_owned();
-                let clamped = crate::ui::editor::clamp_char_boundary(&content, insert_after_byte);
-                let line_end = content[clamped..]
-                    .find('\n')
-                    .map_or(content.len(), |rel| clamped + rel);
-                let mut next = String::with_capacity(content.len() + extracted.len() + 2);
-                next.push_str(&content[..line_end]);
-                next.push('\n');
-                next.push_str(&extracted);
-                let cur = next.len();
-                next.push_str(&content[line_end..]);
-                self.apply_pane_content_edit(is_secondary, next, cur);
-                self.show_toast("Inserted OCR text", now_secs);
-            }
-            Ok(_) => self.show_toast("OCR found no text in image", now_secs),
-            Err(err) => self.show_toast(format!("OCR error: {err}"), now_secs),
-        }
+        let target_note_id = self.pane_note_id(is_secondary);
+        let path_owned = path.to_path_buf();
+        let bg_tx = self.bg_tx.clone();
+        let wake = self.ui_wake_handle();
+        self.pending_bg_jobs += 1;
+        self.show_toast("Running OCR…", now_secs);
+        self.wake_ui();
+
+        std::thread::spawn(move || {
+            let result = ocr_image_file(&path_owned).map_err(|err| format!("OCR error: {err}"));
+            let _ = bg_tx.send(BackgroundWorkResult::Ocr {
+                target_note_id,
+                is_secondary,
+                insert_after_byte: Some(insert_after_byte),
+                source_label: "",
+                result,
+            });
+            wake.wake();
+        });
     }
 
     pub fn remove_image_in_pane(
@@ -1800,23 +2646,34 @@ impl RustNotesApp {
     }
 
     pub fn run_ocr_from_clipboard(&mut self, now_secs: f64) {
-        let Ok(mut cb) = arboard::Clipboard::new() else {
-            self.show_toast("Clipboard unavailable", now_secs);
-            return;
-        };
-        let Ok(img) = cb.get_image() else {
-            self.show_toast("No image found in clipboard", now_secs);
-            return;
-        };
-        let png = encode_rgba_to_png(img.width as u32, img.height as u32, &img.bytes);
-        match ocr_image_bytes(&png, "png") {
-            Ok(text) if !text.is_empty() => {
-                self.insert_text_into_active_note(&text, "\n");
-                self.show_toast("Inserted OCR text from clipboard", now_secs);
-            }
-            Ok(_) => self.show_toast("OCR found no text in clipboard image", now_secs),
-            Err(e) => self.show_toast(format!("OCR error: {e}"), now_secs),
-        }
+        let is_secondary = self.settings.split_screen && self.active_pane_is_secondary;
+        let target_note_id = self.pane_note_id(is_secondary);
+        let bg_tx = self.bg_tx.clone();
+        let wake = self.ui_wake_handle();
+        self.pending_bg_jobs += 1;
+        self.show_toast("Running OCR…", now_secs);
+        self.wake_ui();
+
+        std::thread::spawn(move || {
+            let result = match arboard::Clipboard::new() {
+                Err(_) => Err("Clipboard unavailable".to_owned()),
+                Ok(mut cb) => match cb.get_image() {
+                    Err(_) => Err("No image found in clipboard".to_owned()),
+                    Ok(img) => {
+                        let png = encode_rgba_to_png(img.width as u32, img.height as u32, &img.bytes);
+                        ocr_image_bytes(&png, "png").map_err(|e| format!("OCR error: {e}"))
+                    }
+                },
+            };
+            let _ = bg_tx.send(BackgroundWorkResult::Ocr {
+                target_note_id,
+                is_secondary,
+                insert_after_byte: None,
+                source_label: " from clipboard",
+                result,
+            });
+            wake.wake();
+        });
     }
 
     pub fn handle_dropped_files(&mut self, paths: &[PathBuf], now_secs: f64) {
@@ -1903,10 +2760,52 @@ impl RustNotesApp {
     }
 }
 
+impl Drop for RustNotesApp {
+    fn drop(&mut self) {
+        let now_secs = self.last_clock_secs;
+        self.drain_background_jobs(now_secs);
+        if self.pending_image_imports > 0 {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.pending_image_imports > 0 {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                match self.bg_rx.recv_timeout(deadline.saturating_duration_since(now)) {
+                    Ok(res) => {
+                        self.apply_background_result(res, now_secs);
+                        self.drain_background_jobs(now_secs);
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        self.flush_dirty_notes();
+    }
+}
+
 /// Rune frame poll: drives IPC drain, timer ticks, AutoPaste, toast expiry, backups, and focus requests.
 pub fn poll(s: &mut RustNotesApp, now: f64, tx: &mut Tx) -> bool {
     s.last_clock_secs = now;
     let mut dirty = false;
+
+    if !s.dirty_notes.is_empty() {
+        let now_inst = Instant::now();
+        if let Some(oldest) = s.dirty_notes.values().copied().min() {
+            let elapsed = now_inst.saturating_duration_since(oldest);
+            if elapsed >= DIRTY_NOTE_DEBOUNCE {
+                s.flush_dirty_notes();
+            } else {
+                let remaining = DIRTY_NOTE_DEBOUNCE
+                    .saturating_sub(elapsed)
+                    .max(Duration::from_millis(50));
+                if s.dirty_wake_at.is_none_or(|at| now >= at) {
+                    s.dirty_wake_at = Some(now + remaining.as_secs_f64());
+                    tx.wake_after(remaining);
+                }
+            }
+        }
+    }
 
     if s.sync_runtime_fonts(tx) {
         dirty = true;
@@ -1933,6 +2832,13 @@ pub fn poll(s: &mut RustNotesApp, now: f64, tx: &mut Tx) -> bool {
 
     if s.drain_ipc(now) {
         dirty = true;
+    }
+
+    if s.drain_background_jobs(now) {
+        dirty = true;
+    }
+    if s.pending_bg_jobs > 0 {
+        tx.wake_after(Duration::from_millis(20));
     }
 
     let (images_ready, images_pending) = s.images.poll_pending();
@@ -2016,6 +2922,7 @@ pub fn poll(s: &mut RustNotesApp, now: f64, tx: &mut Tx) -> bool {
     if now - s.last_backup_check_secs >= 60.0 {
         s.last_backup_check_secs = now;
         if should_auto_backup(s.last_backup_at, s.settings.backup_interval, Utc::now()) {
+            s.flush_dirty_notes();
             let db_path = s.data_dir.join("notes.db");
             let backups_dir = s.data_dir.join("backups");
             if create_backup(&db_path, &backups_dir, s.settings.backups_to_keep).is_ok() {
@@ -2059,6 +2966,7 @@ pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool 
         }
         if s.export_menu_open {
             s.export_menu_open = false;
+            s.focus_active_editor(tx);
             return true;
         }
         if s.timer_ui.fullscreen {
@@ -2078,8 +2986,83 @@ pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool 
         return false;
     }
 
-    // While a full modal, lightbox, or fullscreen timer is open, block global note shortcuts
-    if s.lightbox_image.is_some() || s.settings_ui.open || s.void_modal.open || s.timer_ui.fullscreen {
+    // While a lightbox is open, support Left/Right navigation & zoom keys, and block global note shortcuts
+    if s.lightbox_image.is_some() {
+        match &ev.key {
+            Key::Left if ev.mods.is_empty() => {
+                s.step_lightbox_image(-1);
+                return true;
+            }
+            Key::Right if ev.mods.is_empty() => {
+                s.step_lightbox_image(1);
+                return true;
+            }
+            Key::Text(t) if ev.mods.is_empty() && (t == "+" || t == "=") => {
+                let cur = match s.lightbox_zoom {
+                    LightboxZoom::Fit => 1.0,
+                    LightboxZoom::Scale(z) => z,
+                };
+                s.lightbox_zoom_in(cur);
+                return true;
+            }
+            Key::Text(t) if ev.mods.is_empty() && t == "-" => {
+                let cur = match s.lightbox_zoom {
+                    LightboxZoom::Fit => 1.0,
+                    LightboxZoom::Scale(z) => z,
+                };
+                s.lightbox_zoom_out(cur);
+                return true;
+            }
+            Key::Text(t) if ev.mods.is_empty() && t == "0" => {
+                s.lightbox_zoom = LightboxZoom::Fit;
+                return true;
+            }
+            _ => return false,
+        }
+    }
+    if s.timer_ui.fullscreen {
+        return false;
+    }
+    if s.settings_ui.open {
+        if ev.is_command(',') && !ev.mods.shift && !ev.mods.alt {
+            s.settings_ui.open = false;
+            s.focus_active_editor(tx);
+            return true;
+        }
+        return false;
+    }
+    if s.void_modal.open {
+        if !s.void_notes_cache.is_empty() {
+            let max_idx = s.void_notes_cache.len() - 1;
+            s.void_modal.selected_idx = s.void_modal.selected_idx.min(max_idx);
+            match ev.key {
+                Key::Down if ev.mods.is_empty() => {
+                    s.void_modal.selected_idx = (s.void_modal.selected_idx + 1).min(max_idx);
+                    return true;
+                }
+                Key::Up if ev.mods.is_empty() => {
+                    s.void_modal.selected_idx = s.void_modal.selected_idx.saturating_sub(1);
+                    return true;
+                }
+                Key::Enter if ev.mods.is_empty() => {
+                    let id = s.void_notes_cache[s.void_modal.selected_idx].id.clone();
+                    s.restore_from_void(&id, now_secs);
+                    s.void_modal.selected_idx = s
+                        .void_modal
+                        .selected_idx
+                        .min(s.void_notes_cache.len().saturating_sub(1));
+                    if s.void_notes_cache.is_empty() {
+                        s.void_modal.open = false;
+                    }
+                    if !s.void_modal.open {
+                        s.void_modal.confirm_empty = false;
+                        s.focus_active_editor(tx);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
         return false;
     }
     if s.confirm_delete_id.is_some() {
@@ -2089,9 +3072,17 @@ pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool 
         return true;
     }
     if s.search_pane.open {
-        if ev.is_command('f') && !ev.mods.shift {
+        if ev.is_command('f') && !ev.mods.alt {
             s.search_pane.close();
-            s.focus_active_editor(tx);
+            if ev.mods.shift {
+                s.export_menu_open = false;
+                let sel = s.selected_text_in_active_pane();
+                s.find_bar.open_bar(sel);
+                s.recompute_find_matches();
+                tx.focus(FIND_INPUT_KEY, false);
+            } else {
+                s.focus_active_editor(tx);
+            }
             return true;
         }
         return handle_search_pane_key(s, ev, tx);
@@ -2099,6 +3090,16 @@ pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool 
 
     if ev.mods.alt {
         return false;
+    }
+
+    // Cmd/Ctrl+G / Cmd/Ctrl+Shift+G step Find matches while Find bar is open
+    if s.find_bar.open && ev.is_command('g') {
+        if ev.mods.shift {
+            s.find_step_prev();
+        } else {
+            s.find_step_next();
+        }
+        return true;
     }
 
     // Cmd/Ctrl+Shift+I insert image from file
@@ -2179,11 +3180,13 @@ pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool 
     if ev.is_command('f') {
         s.export_menu_open = false;
         if ev.mods.shift {
+            s.search_pane.close();
             let sel = s.selected_text_in_active_pane();
             s.find_bar.open_bar(sel);
             s.recompute_find_matches();
             tx.focus(FIND_INPUT_KEY, false);
         } else {
+            s.find_bar.close();
             s.search_pane.open_pane(s.viewing_slotted);
             tx.focus(SEARCH_INPUT_KEY, false);
         }
@@ -2201,7 +3204,7 @@ pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool 
         return true;
     }
 
-    // Cmd++ / Cmd+= / Cmd+- adjust font size
+    // Cmd++ / Cmd+= / Cmd+- / Cmd+0 adjust or reset font size
     if ev.is_command('+') || ev.is_command('=') {
         s.settings.increase_text_size();
         s.save_settings();
@@ -2210,6 +3213,12 @@ pub fn on_key_capture(s: &mut RustNotesApp, ev: &KeyEvent, tx: &mut Tx) -> bool 
     if ev.is_command('-') {
         s.settings.decrease_text_size();
         s.save_settings();
+        return true;
+    }
+    if ev.is_command('0') && !ev.mods.shift {
+        s.settings.text_size = TextSize::default();
+        s.save_settings();
+        s.show_toast("Text size reset", now_secs);
         return true;
     }
 
@@ -2264,12 +3273,52 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
         hex_to_color(&active_theme.type_hyper_light)
     };
     let active_find = s.find_bar.active_match();
+    let has_modal_open = s.confirm_delete_id.is_some()
+        || s.search_pane.open
+        || s.void_modal.open
+        || s.settings_ui.open
+        || s.lightbox_image.is_some();
+
+    let top_chrome_h = chrome_insets.height.max(36.0) + chrome_insets.top;
+    let slot_bar_el = if !has_modal_open
+        && (s.viewing_slotted || s.settings.split_screen)
+        && !s.find_bar.open
+    {
+        view_slot_bar(
+            s.active_slot,
+            &s.slotted,
+            &s.settings,
+            &active_theme,
+            &s.slot_bar,
+            s.last_clock_secs,
+        )
+    } else {
+        None
+    };
+    let slot_bar_h = if slot_bar_el.is_some() { 34.0 } else { 0.0 };
+    let bottom_chrome_h = if s.find_bar.open {
+        if s.find_bar.show_replace {
+            70.0
+        } else {
+            38.0
+        }
+    } else {
+        38.0
+    };
+    let bottom_reserved_h = bottom_chrome_h + slot_bar_h;
+    let workspace_h = (win_h - top_chrome_h - bottom_reserved_h).max(120.0);
+    let editor_bottom_pad = 16.0;
 
     // Main editor canvas (single or split screen)
     let split_pane_w = if s.settings.split_screen && s.settings.split_horizontally {
-        ((win_w - 1.0) * 0.5).max(180.0)
+        ((win_w - 1.5) * 0.5).max(180.0)
     } else {
         win_w.max(240.0)
+    };
+    let split_pane_h = if s.settings.split_screen && !s.settings.split_horizontally {
+        ((workspace_h - 1.5) * 0.5).max(100.0)
+    } else {
+        workspace_h
     };
     let workspace = if s.settings.split_screen {
         let eph_theme = s.themes.resolve_for_space(&s.settings, false, system_dark);
@@ -2290,7 +3339,9 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
             &s.data_dir,
             &s.images,
             split_pane_w,
+            split_pane_h,
             scale,
+            editor_bottom_pad,
             if !s.active_pane_is_secondary {
                 &s.find_bar.matches
             } else {
@@ -2303,6 +3354,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
             },
             &s.primary_pane,
             s.cmd_held,
+            !has_modal_open && !s.find_bar.open && !s.active_pane_is_secondary,
         );
 
         let slot_pane = view_note_pane(
@@ -2317,7 +3369,9 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
             &s.data_dir,
             &s.images,
             split_pane_w,
+            split_pane_h,
             scale,
+            editor_bottom_pad,
             if s.active_pane_is_secondary {
                 &s.find_bar.matches
             } else {
@@ -2330,40 +3384,79 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
             },
             &s.secondary_pane,
             s.cmd_held,
+            !has_modal_open && !s.find_bar.open && s.active_pane_is_secondary,
         );
 
-        let slot_wrapped = el()
+        let eph_accent = hex_to_color(&eph_theme.accent2_main);
+        let slot_accent = hex_to_color(&slot_theme.accent5_main);
+        let active_indicator = |accent: Color| {
+            el()
+                .key("pane-active-indicator")
+                .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                .h(3.0)
+                .fill(accent)
+        };
+
+        let mut eph_wrapped = el()
+            .key("split-eph-wrap")
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .border(
+                1.5,
+                if !s.active_pane_is_secondary {
+                    eph_accent.alpha(0.45)
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
+            .child(eph_pane);
+        if !s.active_pane_is_secondary {
+            eph_wrapped = eph_wrapped.child(active_indicator(eph_accent));
+        }
+
+        let mut slot_wrapped = el()
             .key("split-slot-wrap")
             .grow(1.0)
             .min_w(0.0)
             .min_h(0.0)
-            .child(slot_pane)
-            .child(
-                el()
-                    .key("split-slot-stripe")
-                    .pin(None, Some(0.0), Some(0.0), Some(0.0))
-                    .w(3.0)
-                    .fill(hex_to_color(&slot_theme.accent1_main).alpha(0.6)),
-            );
+            .border(
+                1.5,
+                if s.active_pane_is_secondary {
+                    slot_accent.alpha(0.45)
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
+            .child(slot_pane);
+        if s.active_pane_is_secondary {
+            slot_wrapped = slot_wrapped.child(active_indicator(slot_accent));
+        }
+
+        let split_divider = if active_theme.is_dark_theme {
+            Color::srgba_u8(255, 255, 255, 36)
+        } else {
+            hex_to_color(&active_theme.type_superlight)
+        };
 
         if s.settings.split_horizontally {
             row()
-                .key("split-horiz")
+                .key("workspace-viewport")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .child(el().grow(1.0).min_w(0.0).min_h(0.0).child(eph_pane))
-                .child(el().w(1.0).h_full().fill(hairline))
+                .child(eph_wrapped)
+                .child(el().w(1.5).h_full().fill(split_divider))
                 .child(slot_wrapped)
         } else {
             col()
-                .key("split-vert")
+                .key("workspace-viewport")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .child(el().w_full().grow(1.0).min_h(0.0).child(eph_pane))
-                .child(el().w_full().h(1.0).fill(hairline))
-                .child(slot_wrapped)
+                .child(eph_wrapped.w_full())
+                .child(el().w_full().h(1.5).fill(split_divider))
+                .child(slot_wrapped.w_full())
         }
     } else {
         let note = if s.viewing_slotted {
@@ -2377,7 +3470,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
             s.settings.paper_type
         };
         let mut pane_wrap = el()
-            .key("single-pane-wrap")
+            .key("workspace-viewport")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
@@ -2393,11 +3486,14 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
                 &s.data_dir,
                 &s.images,
                 win_w.max(240.0),
+                workspace_h,
                 scale,
+                editor_bottom_pad,
                 &s.find_bar.matches,
                 active_find.as_ref(),
                 &s.primary_pane,
                 s.cmd_held,
+                !has_modal_open && !s.find_bar.open,
             ));
         if s.viewing_slotted {
             pane_wrap = pane_wrap.child(
@@ -2405,7 +3501,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
                     .key("slotted-edge-stripe")
                     .pin(None, Some(0.0), Some(0.0), Some(0.0))
                     .w(3.0)
-                    .fill(hex_to_color(&active_theme.accent1_main).alpha(0.6)),
+                    .fill(hex_to_color(&active_theme.accent5_main).alpha(0.7)),
             );
         }
         pane_wrap
@@ -2416,11 +3512,14 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
+        .pt(top_chrome_h)
+        .pb(bottom_reserved_h)
         .fill(root_bg)
         .on_window_focus(|s: &mut RustNotesApp, focused, _| {
             if focused {
                 s.check_focus_regained(Utc::now());
             } else {
+                s.flush_dirty_notes();
                 s.export_menu_open = false;
                 s.cmd_held = false;
                 s.primary_pane.dismiss_popovers();
@@ -2457,39 +3556,39 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
             }
             s.swipe_accum_x *= 0.8;
             false
-        }))
-        .child(workspace);
+        }));
 
-    // Bottom Find & Replace bar (docked below workspace)
-    if let Some(find_el) = view_find_bar(&s.find_bar, &active_theme) {
-        main_stack = main_stack.child(find_el);
+    // Single in-flow workspace child inside padded main-stack so Taffy takes the fast
+    // single-child flex path while pinned top/bottom chrome bars never overlap editor text.
+    main_stack = main_stack.child(workspace);
+
+    if !has_modal_open {
+        main_stack = main_stack.child(
+            view_top_chrome(
+                s,
+                &active_theme,
+                hairline,
+                chrome_insets,
+                titlebar_leading,
+            )
+            .pin(Some(0.0), Some(0.0), Some(0.0), None),
+        );
     }
 
-    // Floating top chrome bar (hover-revealed + always accessible)
-    main_stack = main_stack.child(view_top_chrome(
-        s,
-        &active_theme,
-        chrome_insets,
-        titlebar_leading,
-    ));
-
-    // Floating bottom chrome bar (when Find bar is closed)
-    if !s.find_bar.open {
-        main_stack = main_stack.child(view_bottom_chrome(s, &active_theme));
+    if let Some(sb) = slot_bar_el {
+        main_stack = main_stack.child(sb.pin(Some(0.0), None, Some(0.0), Some(bottom_chrome_h)));
     }
 
-    // Floating planet slot bar (when Slotted or split screen)
-    if (s.viewing_slotted || s.settings.split_screen) && !s.find_bar.open {
-        if let Some(sb) = view_slot_bar(
-            s.active_slot,
-            &s.slotted,
-            &s.settings,
-            &active_theme,
-            &s.slot_bar,
-            s.last_clock_secs,
-        ) {
-            main_stack = main_stack.child(sb);
-        }
+    // Bottom Find & Replace bar (docked cleanly below workspace)
+    if let Some(find_el) = view_find_bar(&s.find_bar, &active_theme, win_w) {
+        main_stack = main_stack.child(find_el.pin(Some(0.0), None, Some(0.0), Some(0.0)));
+    }
+
+    if !has_modal_open && !s.find_bar.open {
+        main_stack = main_stack.child(
+            view_bottom_chrome(s, &active_theme, hairline, win_w)
+                .pin(Some(0.0), None, Some(0.0), Some(0.0)),
+        );
     }
 
     // Export popup menu
@@ -2499,7 +3598,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
 
     // Delete confirmation modal
     if s.confirm_delete_id.is_some() {
-        main_stack = main_stack.child(view_delete_confirm_modal(&active_theme));
+        main_stack = main_stack.child(view_delete_confirm_modal(&active_theme, win_w));
     }
 
     // Search modal
@@ -2509,12 +3608,20 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
         &s.settings,
         &active_theme,
         &s.search_pane,
+        win_w,
+        win_h,
     ) {
         main_stack = main_stack.child(sp);
     }
 
     // Void recovery modal
-    if let Some(vm) = view_void_modal(&s.void_notes_cache, &s.void_modal) {
+    if let Some(vm) = view_void_modal(
+        &s.void_notes_cache,
+        &s.void_modal,
+        &active_theme,
+        win_w,
+        win_h,
+    ) {
         main_stack = main_stack.child(vm);
     }
 
@@ -2528,14 +3635,19 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
         &active_theme,
         &s.settings_ui,
         &s.update_state,
+        win_w,
+        win_h,
     ) {
         main_stack = main_stack.child(sm);
     }
 
     // Image lightbox modal
     if let Some(lb) = &s.lightbox_image {
+        let pos = s.lightbox_position();
         main_stack = main_stack.child(view_image_lightbox(
             lb,
+            s.lightbox_zoom,
+            pos,
             &s.images,
             &active_theme,
             win_w,
@@ -2580,30 +3692,26 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
 fn view_top_chrome(
     s: &RustNotesApp,
     theme: &ThemePalette,
+    hairline: Color,
     insets: rune::ChromeInsets,
     titlebar_leading: f32,
 ) -> El {
     let fg = hex_to_color(&theme.type_main);
-    let subtle = hex_to_color(&theme.type_subtle);
-    let accent = hex_to_color(&theme.accent1_main);
-    let pill_bg = if theme.is_dark_theme {
-        Color::srgba_u8(46, 50, 52, 200)
+    let accent = hex_to_color(&theme.accent2_main);
+    let bar_bg = if theme.is_dark_theme {
+        hex_to_color(&theme.background).mix(Color::WHITE, 0.03)
     } else {
-        hex_to_color(&theme.background_fade).alpha(0.92)
+        hex_to_color(&theme.background_fade).mix(hex_to_color(&theme.background), 0.35)
+    };
+    let pill_bg = if theme.is_dark_theme {
+        Color::srgba_u8(46, 50, 52, 235)
+    } else {
+        hex_to_color(&theme.background)
     };
     let border = if theme.is_dark_theme {
-        Color::srgba_u8(255, 255, 255, 24)
+        Color::srgba_u8(255, 255, 255, 38)
     } else {
         hex_to_color(&theme.type_hyper_light)
-    };
-    let active_alpha = if s.top_chrome_hovered
-        || s.settings.pinned
-        || s.timer.status() != TimerStatus::Idle
-        || matches!(s.update_state, UpdateState::Available(_))
-    {
-        1.0
-    } else {
-        0.55
     };
 
     let space_label = if s.settings.split_screen {
@@ -2638,14 +3746,19 @@ fn view_top_chrome(
         .gap(5.0)
         .items_center()
         .child(
-            top_btn("top-btn-space", space_label, s.viewing_slotted).on_press(
-                |s: &mut RustNotesApp, tx: &mut Tx| {
-                    s.swap_space();
-                    s.slot_bar.touch(tx.t());
-                },
-            ),
+            top_btn(
+                "top-btn-space",
+                space_label,
+                s.viewing_slotted || s.settings.split_screen,
+            )
+            .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+                s.swap_space();
+                s.slot_bar.touch(tx.t());
+                s.focus_active_editor(tx);
+            }),
         )
         .child(top_btn("top-btn-search", "Search", false).on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+            s.find_bar.close();
             s.search_pane.open_pane(s.viewing_slotted);
             tx.focus(SEARCH_INPUT_KEY, false);
         }));
@@ -2667,8 +3780,7 @@ fn view_top_chrome(
     }
     let right = right
         .child(top_btn("top-btn-void", "Void", false).on_press(|s: &mut RustNotesApp| {
-            s.void_notes_cache = s.store.list_void().unwrap_or_default();
-            s.void_modal.open = true;
+            s.open_void_modal();
         }))
         .child(top_btn("top-btn-settings", "Settings", false).on_press(|s: &mut RustNotesApp| {
             s.open_settings();
@@ -2684,9 +3796,7 @@ fn view_top_chrome(
             }),
         );
 
-    let _ = subtle;
-
-    let bar_h = insets.height.max(36.0);
+    let bar_h = insets.height.max(36.0) + insets.top;
     let pad_left = if titlebar_leading > 0.0 {
         titlebar_leading + 10.0
     } else {
@@ -2700,15 +3810,18 @@ fn view_top_chrome(
 
     row()
         .key("top-chrome-bar")
-        .pin(Some(0.0), Some(insets.top), Some(0.0), None)
+        .w_full()
         .h(bar_h)
+        .shrink_by(0.0)
+        .pt(insets.top)
         .pl(pad_left)
         .pr(pad_right)
         .gap(6.0)
         .items_center()
         .justify_between()
+        .fill(bar_bg)
+        .border_sides([0.0, 0.0, 1.0, 0.0], hairline)
         .window_drag()
-        .opacity(active_alpha)
         .motion(motion::SNAPPY)
         .on_hover_change(|s: &mut RustNotesApp, h, _| {
             s.top_chrome_hovered = h;
@@ -2718,40 +3831,69 @@ fn view_top_chrome(
         .child(right)
 }
 
-fn view_bottom_chrome(s: &RustNotesApp, theme: &ThemePalette) -> El {
+fn view_bottom_chrome(
+    s: &RustNotesApp,
+    theme: &ThemePalette,
+    hairline: Color,
+    win_w: f32,
+) -> El {
     let fg = hex_to_color(&theme.type_main);
-    let subtle = hex_to_color(&theme.type_subtle);
-    let accent = hex_to_color(&theme.accent1_main);
-    let pill_bg = if theme.is_dark_theme {
-        Color::srgba_u8(46, 50, 52, 210)
+    let accent = hex_to_color(&theme.accent2_main);
+    let bar_bg = if theme.is_dark_theme {
+        hex_to_color(&theme.background).mix(Color::WHITE, 0.03)
     } else {
-        hex_to_color(&theme.background_fade).alpha(0.92)
+        hex_to_color(&theme.background_fade).mix(hex_to_color(&theme.background), 0.35)
+    };
+    let pill_bg = if theme.is_dark_theme {
+        Color::srgba_u8(46, 50, 52, 235)
+    } else {
+        hex_to_color(&theme.background)
     };
     let border = if theme.is_dark_theme {
-        Color::srgba_u8(255, 255, 255, 24)
+        Color::srgba_u8(255, 255, 255, 38)
     } else {
         hex_to_color(&theme.type_hyper_light)
     };
-    let alpha = if s.bottom_chrome_hovered || s.export_menu_open || s.autopaste.active {
-        1.0
-    } else {
-        0.62
-    };
 
-    let counter_text = if s.viewing_slotted && !s.settings.split_screen {
+    let base_counter = if s.viewing_slotted && !s.settings.split_screen {
         format!("Slot {} / 9 · {}", s.active_slot.get() + 1, s.active_slot.planet_name())
     } else if s.settings.show_note_count {
         format!("{} / {}", s.ephemeral_idx + 1, s.ephemeral.len())
     } else {
         String::new()
     };
+    let img_count = s.active_note_image_count();
+    let counter_text = if img_count >= 2 {
+        let img_badge = if win_w >= 540.0 {
+            format!("{img_count} images")
+        } else {
+            format!("{img_count} imgs")
+        };
+        if base_counter.is_empty() {
+            img_badge
+        } else {
+            format!("{base_counter} · {img_badge}")
+        }
+    } else {
+        base_counter
+    };
 
     let mut left = row().gap(8.0).items_center();
     if !counter_text.is_empty() {
         left = left.child(
-            text(counter_text)
-                .font(ui_text_style(11.0, false).mono())
-                .color(subtle),
+            el()
+                .key("bot-note-counter")
+                .h(24.0)
+                .px(8.0)
+                .center()
+                .radius(12.0)
+                .fill(pill_bg)
+                .border(1.0, border)
+                .child(
+                    text(counter_text)
+                        .font(ui_text_style(11.0, false).mono())
+                        .color(fg),
+                ),
         );
     }
     if s.autopaste.active {
@@ -2881,18 +4023,53 @@ fn view_bottom_chrome(s: &RustNotesApp, theme: &ThemePalette) -> El {
                 s.focus_active_editor(tx);
             }),
         )
-        .child(
-            circle_btn(
-                "bot-btn-split",
-                "||",
-                "Toggle Split Screen (Cmd+Shift+T)",
-                s.settings.split_screen,
-            )
-            .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
-                s.toggle_split_screen();
-                s.slot_bar.touch(tx.t());
-            }),
-        );
+        .child({
+            let split_active = s.settings.split_screen;
+            let pane_stroke = if split_active { accent } else { fg };
+            let pane_fill = if split_active {
+                accent.alpha(0.32)
+            } else {
+                Color::TRANSPARENT
+            };
+            let split_icon = row()
+                .gap(2.0)
+                .items_center()
+                .child(
+                    el()
+                        .size(4.5, 10.0)
+                        .radius(1.5)
+                        .border(1.2, pane_stroke)
+                        .fill(pane_fill),
+                )
+                .child(
+                    el()
+                        .size(4.5, 10.0)
+                        .radius(1.5)
+                        .border(1.2, pane_stroke)
+                        .fill(pane_fill),
+                );
+            el()
+                .key("bot-btn-split")
+                .role("button")
+                .label("Toggle Split Screen (Cmd+Shift+T)")
+                .size(26.0, 26.0)
+                .radius(13.0)
+                .center()
+                .fill(if split_active {
+                    accent.alpha(0.24)
+                } else {
+                    pill_bg
+                })
+                .border(1.0, if split_active { accent } else { border })
+                .hover(accent.alpha(0.18))
+                .cursor(Cursor::Pointer)
+                .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+                    s.toggle_split_screen();
+                    s.slot_bar.touch(tx.t());
+                    s.focus_active_editor(tx);
+                })
+                .child(split_icon)
+        });
 
     if s.deletable_current_note_id().is_some() {
         let icon_color = fg;
@@ -2946,20 +4123,25 @@ fn view_bottom_chrome(s: &RustNotesApp, theme: &ThemePalette) -> El {
 
     let right = right.child(
         circle_btn("bot-btn-export", "^", "Export & Actions", s.export_menu_open).on_press(
-            |s: &mut RustNotesApp| {
+            |s: &mut RustNotesApp, tx: &mut Tx| {
                 s.export_menu_open = !s.export_menu_open;
+                if !s.export_menu_open {
+                    s.focus_active_editor(tx);
+                }
             },
         ),
     );
 
     row()
         .key("bottom-chrome-bar")
-        .pin(Some(0.0), None, Some(0.0), Some(0.0))
+        .w_full()
         .h(38.0)
+        .shrink_by(0.0)
         .px(14.0)
         .items_center()
         .justify_between()
-        .opacity(alpha)
+        .fill(bar_bg)
+        .border_sides([1.0, 0.0, 0.0, 0.0], hairline)
         .motion(motion::SNAPPY)
         .on_hover_change(|s: &mut RustNotesApp, h, _| {
             s.bottom_chrome_hovered = h;
@@ -3068,18 +4250,21 @@ fn view_export_popup(s: &RustNotesApp, theme: &ThemePalette, hairline: Color) ->
         .child(
             el()
                 .key("export-popup-backdrop")
+                .label("Close menu")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .on_background_press(|s: &mut RustNotesApp| {
+                .on_background_press(|s: &mut RustNotesApp, tx: &mut Tx| {
                     s.export_menu_open = false;
+                    s.focus_active_editor(tx);
                 })
-                .on_secondary_press(|s: &mut RustNotesApp, _, _| {
+                .on_secondary_press(|s: &mut RustNotesApp, _, tx: &mut Tx| {
                     s.export_menu_open = false;
+                    s.focus_active_editor(tx);
                 }),
         )
         .child(menu)
 }
 
-fn view_delete_confirm_modal(theme: &ThemePalette) -> El {
+fn view_delete_confirm_modal(theme: &ThemePalette, win_w: f32) -> El {
     let bg = hex_to_color(&theme.background);
     let border = hex_to_color(&theme.type_hyper_light);
     let fg = hex_to_color(&theme.type_main);
@@ -3088,7 +4273,9 @@ fn view_delete_confirm_modal(theme: &ThemePalette) -> El {
 
     let panel = col()
         .key("delete-confirm-panel")
-        .w(320.0)
+        .role("dialog")
+        .label("Confirm delete note")
+        .w((win_w - 24.0).clamp(260.0, 320.0))
         .padding(16.0)
         .gap(12.0)
         .radius(12.0)
@@ -3146,17 +4333,24 @@ fn view_delete_confirm_modal(theme: &ThemePalette) -> El {
 
     el()
         .key("delete-confirm-backdrop")
+        .label("Close modal")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .w_full()
+        .h_full()
+        .padding(12.0)
         .center()
-        .fill(Color::srgba_u8(0, 0, 0, 125))
+        .fill(Color::srgba_u8(0, 0, 0, 150))
         .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
             s.cancel_pending_delete(tx);
         })
         .child(panel)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn view_image_lightbox(
     lb: &LightboxImage,
+    zoom: LightboxZoom,
+    position: Option<(usize, usize)>,
     images: &AppImageCache,
     theme: &ThemePalette,
     win_w: f32,
@@ -3174,108 +4368,549 @@ fn view_image_lightbox(
         hex_to_color(&theme.background_fade)
     };
     let border = if theme.is_dark_theme {
-        Color::srgba_u8(255, 255, 255, 28)
+        Color::srgba_u8(255, 255, 255, 36)
     } else {
         hex_to_color(&theme.type_hyper_light)
     };
+    let pill_bg = if theme.is_dark_theme {
+        Color::srgb_u8(46, 50, 54)
+    } else {
+        hex_to_color(&theme.background_fade)
+    };
+    let pill_border = if theme.is_dark_theme {
+        Color::srgba_u8(255, 255, 255, 48)
+    } else {
+        Color::srgba_u8(0, 0, 0, 42)
+    };
     let fg = hex_to_color(&theme.type_main);
-    let subtle = hex_to_color(&theme.type_subtle);
-    let accent = hex_to_color(&theme.accent2_main);
-    let danger = Color::srgb_u8(215, 68, 76);
+    let secondary_fg = if theme.is_dark_theme {
+        Color::srgb_u8(180, 190, 194)
+    } else {
+        hex_to_color(&theme.type_subtle_plus)
+    };
+    let accent = if theme.is_dark_theme {
+        Color::srgb_u8(122, 208, 255)
+    } else {
+        Color::srgb_u8(22, 92, 132)
+    };
+    let warn = if theme.is_dark_theme {
+        Color::srgb_u8(245, 183, 89)
+    } else {
+        Color::srgb_u8(154, 82, 0)
+    };
+    let danger = if theme.is_dark_theme {
+        Color::srgb_u8(255, 158, 153)
+    } else {
+        Color::srgb_u8(185, 28, 28)
+    };
 
-    let full_img = images.load_full(&lb.path, scale);
-    let panel_w = (win_w - 56.0).clamp(280.0, 960.0);
-    let panel_h = (win_h - 64.0).clamp(220.0, 720.0);
-    let img_area_h = (panel_h - 52.0).max(140.0);
+    let file_exists = lb.path.exists();
+    let full_img = file_exists.then(|| images.load_full(&lb.path, scale));
+    let decode_err = full_img
+        .as_ref()
+        .and_then(|img| img.error().map(|e| e.to_string()));
+    let is_ready = full_img
+        .as_ref()
+        .is_some_and(|img| img.is_ready() && img.error().is_none());
+    let filename = lb
+        .path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("image")
+        .to_owned();
 
-    let dim_suffix = full_img
-        .intrinsic_size()
-        .map(|[w, h]| format!(" · {}×{}", w.round() as u32, h.round() as u32))
-        .unwrap_or_default();
+    let pad_x = if win_w < 520.0 { 12.0 } else { 28.0 };
+    let pad_y = if win_h < 360.0 { 12.0 } else { 32.0 };
+    let panel_w = (win_w - pad_x * 2.0).clamp(280.0, 960.0);
+    let panel_h = (win_h - pad_y * 2.0).clamp(220.0, 720.0);
+    let header_h = 42.0_f32;
+    let footer_h = 36.0_f32;
+    let canvas_h = (panel_h - header_h - footer_h - 2.0).max(120.0);
 
-    let img_for_copy = full_img.clone();
+    let intrinsic_dims = if is_ready {
+        full_img
+            .as_ref()
+            .and_then(Image::intrinsic_size)
+            .filter(|&[w, h]| w > 0.0 && h > 0.0)
+    } else {
+        None
+    };
+
+    let avail_w = (panel_w - 32.0).max(120.0);
+    let avail_h = (canvas_h - 32.0).max(100.0);
+    let (render_w, render_h, effective_zoom) = match intrinsic_dims {
+        Some([iw, ih]) => {
+            let nat_w = iw.max(1.0);
+            let nat_h = ih.max(1.0);
+            let fit_ratio = (avail_w / nat_w).min(avail_h / nat_h);
+            let fit_scale = if fit_ratio < 1.0 {
+                fit_ratio
+            } else {
+                fit_ratio.min(1.5)
+            };
+            let eff = match zoom {
+                LightboxZoom::Fit => fit_scale,
+                LightboxZoom::Scale(z) => z.clamp(0.25, 4.0),
+            };
+            (
+                (nat_w * eff).round().max(1.0),
+                (nat_h * eff).round().max(1.0),
+                eff,
+            )
+        }
+        None => (avail_w, avail_h, 1.0),
+    };
+
+    let img_for_copy = full_img
+        .as_ref()
+        .filter(|i| i.is_ready() && i.error().is_none())
+        .cloned();
+    let copy_is_loading = file_exists && decode_err.is_none() && !is_ready;
     let path_for_open = lb.path.clone();
     let path_for_ocr = lb.path.clone();
     let is_sec = lb.is_secondary;
     let ocr_after = lb.markdown_range.end;
     let remove_range = lb.markdown_range.clone();
 
-    let tool_btn = |key: &str, label: &str, tint: Color, hover_bg: Color| {
+    let compact = panel_w < 520.0;
+    let btn_px = if compact { 7.0 } else { 9.0 };
+    let tool_btn = |key: &str,
+                    label: &str,
+                    a11y: &str,
+                    tint: Color,
+                    btn_fill: Color,
+                    btn_border: Color,
+                    hover_bg: Color| {
         el()
             .key(key)
             .role("button")
-            .label(label)
-            .px(9.0)
-            .py(4.0)
+            .label(a11y)
+            .shrink_by(0.0)
+            .h(26.0)
+            .px(btn_px)
+            .center()
             .radius(6.0)
+            .fill(btn_fill)
+            .border(1.0, btn_border)
             .hover(hover_bg)
             .cursor(Cursor::Pointer)
             .child(text(label).font(ui_text_style(11.5, true)).color(tint))
     };
 
+    let mut title_row = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(8.0)
+        .items_center()
+        .child(
+            text(lb.alt.clone())
+                .font(ui_text_style(12.5, true))
+                .color(fg)
+                .truncate()
+                .shrink(),
+        );
+    if let Some([iw, ih]) = intrinsic_dims {
+        title_row = title_row.child(
+            el()
+                .key("lightbox-dims-badge")
+                .shrink_by(0.0)
+                .h(20.0)
+                .px(7.0)
+                .center()
+                .radius(5.0)
+                .fill(pill_bg)
+                .border(1.0, pill_border)
+                .child(
+                    text(format!("{} × {}", iw.round() as u32, ih.round() as u32))
+                        .font(ui_text_style(10.5, false).mono())
+                        .color(secondary_fg),
+                ),
+        );
+    }
+
     let header = row()
         .key("lightbox-header")
         .w_full()
-        .h(40.0)
+        .h(header_h)
+        .shrink_by(0.0)
         .px(12.0)
         .gap(8.0)
         .items_center()
         .justify_between()
-        .child(
-            text(format!("{}{dim_suffix}", lb.alt))
-                .font(ui_text_style(12.0, true))
-                .color(fg)
-                .truncate()
-                .shrink(),
-        )
+        .child(title_row)
         .child(
             row()
                 .key("lightbox-actions")
-                .gap(4.0)
+                .gap(5.0)
+                .shrink_by(0.0)
                 .items_center()
                 .child(
-                    tool_btn("lightbox-copy", "Copy", fg, accent.alpha(0.16)).on_press(
-                        move |s: &mut RustNotesApp, tx: &mut Tx| {
-                            tx.copy_image(&img_for_copy);
+                    tool_btn(
+                        "lightbox-copy",
+                        "Copy",
+                        "Copy image to clipboard",
+                        fg,
+                        pill_bg,
+                        pill_border,
+                        accent.alpha(0.16),
+                    )
+                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                        if let Some(img) = img_for_copy.as_ref() {
+                            tx.copy_image(img);
                             s.show_toast("Copied image", tx.t());
-                        },
-                    ),
+                        } else if copy_is_loading {
+                            s.show_toast("Image still loading", tx.t());
+                        } else {
+                            s.show_toast("Image unavailable", tx.t());
+                        }
+                    }),
                 )
                 .child(
-                    tool_btn("lightbox-ocr", "OCR", fg, accent.alpha(0.16)).on_press(
-                        move |s: &mut RustNotesApp, tx: &mut Tx| {
-                            s.ocr_image_at_path(&path_for_ocr, is_sec, ocr_after, tx.t());
-                            s.close_image_lightbox(tx);
-                        },
-                    ),
+                    tool_btn(
+                        "lightbox-ocr",
+                        "OCR",
+                        "Extract text from image with OCR",
+                        fg,
+                        pill_bg,
+                        pill_border,
+                        accent.alpha(0.16),
+                    )
+                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                        s.ocr_image_at_path(&path_for_ocr, is_sec, ocr_after, tx.t());
+                        s.close_image_lightbox(tx);
+                    }),
                 )
                 .child(
-                    tool_btn("lightbox-open", "Open", fg, accent.alpha(0.16)).on_press(
-                        move |s: &mut RustNotesApp, tx: &mut Tx| {
-                            let _ = tx.open_path(&path_for_open);
-                            s.show_toast("Opened image", tx.t());
-                        },
-                    ),
+                    tool_btn(
+                        "lightbox-open",
+                        "Open",
+                        "Open image in default viewer",
+                        fg,
+                        pill_bg,
+                        pill_border,
+                        accent.alpha(0.16),
+                    )
+                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                        let _ = tx.open_path(&path_for_open);
+                        s.show_toast("Opened image", tx.t());
+                    }),
                 )
                 .child(
-                    tool_btn("lightbox-remove", "Remove", danger, danger.alpha(0.18)).on_press(
-                        move |s: &mut RustNotesApp, tx: &mut Tx| {
-                            s.remove_image_in_pane(is_sec, remove_range.clone(), tx.t());
-                            s.focus_active_editor(tx);
-                        },
-                    ),
+                    tool_btn(
+                        "lightbox-remove",
+                        "Remove",
+                        "Remove image from note",
+                        danger,
+                        danger.alpha(0.14),
+                        danger.alpha(0.52),
+                        danger.alpha(0.24),
+                    )
+                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                        s.remove_image_in_pane(is_sec, remove_range.clone(), tx.t());
+                        s.focus_active_editor(tx);
+                    }),
                 )
                 .child(
-                    tool_btn("lightbox-close", "Close", subtle, accent.alpha(0.12)).on_press(
-                        |s: &mut RustNotesApp, tx: &mut Tx| {
-                            s.close_image_lightbox(tx);
-                        },
-                    ),
+                    tool_btn(
+                        "lightbox-close",
+                        "Close",
+                        "Close lightbox (Escape)",
+                        fg,
+                        pill_bg,
+                        pill_border,
+                        accent.alpha(0.2),
+                    )
+                    .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
+                        s.close_image_lightbox(tx);
+                    }),
                 ),
+        );
+
+    let canvas = if !file_exists || decode_err.is_some() {
+        let is_missing = !file_exists;
+        let badge_color = if is_missing { warn } else { danger };
+        let err_title = if is_missing {
+            "Missing image — file not found"
+        } else {
+            "Could not decode image"
+        };
+        let err_message = if is_missing {
+            "The linked image file could not be found on disk.".to_owned()
+        } else {
+            decode_err.unwrap_or_else(|| "Failed to decode image".to_owned())
+        };
+        let path_for_retry = lb.path.clone();
+        let remove_range_err = lb.markdown_range.clone();
+        let err_card_w = (panel_w - 48.0).clamp(240.0, 420.0);
+
+        el()
+            .key("image-lightbox-canvas")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .padding(16.0)
+            .center()
+            .fill(well_bg)
+            .child(
+                col()
+                    .key("lightbox-error")
+                    .w(err_card_w)
+                    .padding(18.0)
+                    .gap(10.0)
+                    .items_center()
+                    .radius(10.0)
+                    .fill(panel_bg)
+                    .border(1.0, badge_color.alpha(0.55))
+                    .child(
+                        el()
+                            .size(32.0, 32.0)
+                            .radius(16.0)
+                            .center()
+                            .fill(badge_color.alpha(0.18))
+                            .border(1.0, badge_color.alpha(0.6))
+                            .child(text("!").font(ui_text_style(16.0, true)).color(badge_color)),
+                    )
+                    .child(text(err_title).font(ui_text_style(13.5, true)).color(fg))
+                    .child(
+                        text(filename)
+                            .font(ui_text_style(11.0, false).mono())
+                            .color(secondary_fg)
+                            .truncate(),
+                    )
+                    .child(
+                        text(err_message)
+                            .font(ui_text_style(11.5, false))
+                            .color(secondary_fg)
+                            .wrap(),
+                    )
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .items_center()
+                            .child(
+                                el()
+                                    .key("lightbox-error-retry")
+                                    .role("button")
+                                    .label("Retry loading image")
+                                    .px(12.0)
+                                    .py(5.0)
+                                    .radius(6.0)
+                                    .fill(pill_bg)
+                                    .border(1.0, accent.alpha(0.5))
+                                    .hover(accent.alpha(0.22))
+                                    .cursor(Cursor::Pointer)
+                                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                                        s.images.invalidate(&path_for_retry);
+                                        if path_for_retry.exists() {
+                                            s.show_toast("Retrying image…", tx.t());
+                                        } else {
+                                            s.show_toast("Image still missing", tx.t());
+                                        }
+                                    })
+                                    .child(
+                                        text("Retry").font(ui_text_style(11.5, true)).color(accent),
+                                    ),
+                            )
+                            .child(
+                                el()
+                                    .key("lightbox-error-remove")
+                                    .role("button")
+                                    .label("Remove broken image")
+                                    .px(12.0)
+                                    .py(5.0)
+                                    .radius(6.0)
+                                    .fill(danger.alpha(0.14))
+                                    .border(1.0, danger.alpha(0.52))
+                                    .hover(danger.alpha(0.24))
+                                    .cursor(Cursor::Pointer)
+                                    .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
+                                        s.remove_image_in_pane(
+                                            is_sec,
+                                            remove_range_err.clone(),
+                                            tx.t(),
+                                        );
+                                        s.focus_active_editor(tx);
+                                    })
+                                    .child(
+                                        text("Remove").font(ui_text_style(11.5, true)).color(danger),
+                                    ),
+                            ),
+                    ),
+            )
+    } else if !is_ready {
+        el()
+            .key("image-lightbox-canvas")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .padding(16.0)
+            .center()
+            .fill(well_bg)
+            .child(
+                col()
+                    .key("lightbox-status")
+                    .px(18.0)
+                    .py(12.0)
+                    .gap(4.0)
+                    .items_center()
+                    .radius(8.0)
+                    .fill(panel_bg)
+                    .border(1.0, border)
+                    .child(
+                        text("Loading image…")
+                            .font(ui_text_style(12.5, true))
+                            .color(fg),
+                    )
+                    .child(
+                        text(filename)
+                            .font(ui_text_style(10.5, false).mono())
+                            .color(secondary_fg)
+                            .truncate(),
+                    ),
+            )
+    } else {
+        let ready_img = full_img.as_ref().expect("ready lightbox image");
+        let surface_label = if lb.alt.trim().is_empty() {
+            filename.clone()
+        } else {
+            lb.alt.trim().to_owned()
+        };
+        let img_outline = if theme.is_dark_theme {
+            Color::srgba_u8(255, 255, 255, 44)
+        } else {
+            Color::srgba_u8(0, 0, 0, 32)
+        };
+        el()
+            .key("image-lightbox-canvas")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .clip_rounded(0.0)
+            .padding(16.0)
+            .center()
+            .fill(well_bg)
+            .child(
+                el()
+                    .key("image-lightbox-surface")
+                    .label(surface_label)
+                    .w(render_w)
+                    .h(render_h)
+                    .radius(4.0)
+                    .border(1.0, img_outline)
+                    .clip_rounded(4.0)
+                    .pixels_fit(ready_img.pixels(), SurfaceFit::Fit),
+            )
+    };
+
+    let footer_btn = |key: &str, label: &str, a11y: &str, active: bool| {
+        el()
+            .key(key)
+            .role("button")
+            .label(a11y)
+            .shrink_by(0.0)
+            .h(24.0)
+            .min_w(26.0)
+            .px(8.0)
+            .center()
+            .radius(5.0)
+            .fill(if active { accent.alpha(0.2) } else { pill_bg })
+            .border(1.0, if active { accent.alpha(0.55) } else { pill_border })
+            .hover(accent.alpha(0.18))
+            .cursor(Cursor::Pointer)
+            .child(
+                text(label)
+                    .font(ui_text_style(11.0, true).mono())
+                    .color(if active { accent } else { fg }),
+            )
+    };
+
+    let pct = (effective_zoom * 100.0).round() as u32;
+    let zoom_label = match zoom {
+        LightboxZoom::Fit => format!("Fit ({pct}%)"),
+        LightboxZoom::Scale(_) => format!("{pct}%"),
+    };
+    let zoom_controls = row()
+        .key("lightbox-zoom-controls")
+        .gap(4.0)
+        .shrink_by(0.0)
+        .items_center()
+        .child(
+            footer_btn("lightbox-zoom-out", "-", "Zoom out", false).on_press(
+                move |s: &mut RustNotesApp| {
+                    s.lightbox_zoom_out(effective_zoom);
+                },
+            ),
+        )
+        .child(
+            footer_btn(
+                "lightbox-zoom-mode",
+                &zoom_label,
+                "Toggle Fit and Actual 1:1 size",
+                matches!(zoom, LightboxZoom::Scale(_)),
+            )
+            .on_press(|s: &mut RustNotesApp| {
+                s.lightbox_toggle_fit_or_actual();
+            }),
+        )
+        .child(
+            footer_btn("lightbox-zoom-in", "+", "Zoom in", false).on_press(
+                move |s: &mut RustNotesApp| {
+                    s.lightbox_zoom_in(effective_zoom);
+                },
+            ),
+        );
+
+    let nav_controls = if let Some((idx, total)) = position.filter(|&(_, total)| total > 1) {
+        row()
+            .key("lightbox-nav-controls")
+            .gap(6.0)
+            .shrink_by(0.0)
+            .items_center()
+            .child(
+                footer_btn("lightbox-prev", "Prev", "Previous image in note", false).on_press(
+                    |s: &mut RustNotesApp| {
+                        s.step_lightbox_image(-1);
+                    },
+                ),
+            )
+            .child(
+                text(format!("{} / {}", idx + 1, total))
+                    .font(ui_text_style(11.0, false).mono())
+                    .color(secondary_fg),
+            )
+            .child(
+                footer_btn("lightbox-next", "Next", "Next image in note", false).on_press(
+                    |s: &mut RustNotesApp| {
+                        s.step_lightbox_image(1);
+                    },
+                ),
+            )
+    } else {
+        el().grow(1.0)
+    };
+
+    let footer = row()
+        .key("lightbox-footer")
+        .w_full()
+        .h(footer_h)
+        .shrink_by(0.0)
+        .px(12.0)
+        .gap(8.0)
+        .items_center()
+        .justify_between()
+        .child(zoom_controls)
+        .child(nav_controls)
+        .child(
+            text("Esc to close")
+                .font(ui_text_style(11.0, false))
+                .color(secondary_fg)
+                .shrink_by(0.0),
         );
 
     let panel = col()
         .key("image-lightbox-panel")
+        .role("dialog")
+        .label("Image preview")
         .w(panel_w)
         .h(panel_h)
         .radius(12.0)
@@ -3287,19 +4922,16 @@ fn view_image_lightbox(
         .on_press(|_: &mut RustNotesApp| {})
         .child(header)
         .child(el().w_full().h(1.0).fill(border))
-        .child(
-            el()
-                .key("image-lightbox-canvas")
-                .w_full()
-                .h(img_area_h)
-                .padding(10.0)
-                .fill(well_bg)
-                .pixels_fit(full_img.pixels(), SurfaceFit::Fit),
-        );
+        .child(canvas)
+        .child(el().w_full().h(1.0).fill(border))
+        .child(footer);
 
     el()
         .key("image-lightbox-backdrop")
+        .label("Close modal")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .w_full()
+        .h_full()
         .center()
         .fill(Color::srgba_u8(0, 0, 0, 165))
         .on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
@@ -3310,8 +4942,9 @@ fn view_image_lightbox(
 
 /// Apply named Rune headless snapshot scenes (`--scene bullets`, `--scene math`, etc.).
 pub fn scene_bullets(s: &mut RustNotesApp) {
-    s.settings.color_mode = ColorMode::Dark;
+    s.settings.color_mode = ColorMode::System;
     s.settings.dark_theme = "Shadow Moss".into();
+    s.settings.light_theme = "Paper Cream".into();
     let sample = "Lesly\n- I would consider her one of the strongest engineers on the team\n- A little power play during design review\n- She is really strong on security and curiosity. I would hire her again in a heartbeat.";
     let id = s.ephemeral[0].id.clone();
     s.persist_note_by_id(&id, sample);
@@ -3319,7 +4952,9 @@ pub fn scene_bullets(s: &mut RustNotesApp) {
 }
 
 pub fn scene_math(s: &mut RustNotesApp) {
-    s.settings.color_mode = ColorMode::Dark;
+    s.settings.color_mode = ColorMode::System;
+    s.settings.dark_theme = "Shadow Moss".into();
+    s.settings.light_theme = "Paper Cream".into();
     let sample = "math: Trip Budget\nflights: $420\nhotel: $185 * 3 =\nflights + hotel =\n100 + 15% =\n10 miles in km =";
     let id = s.ephemeral[0].id.clone();
     s.persist_note_by_id(&id, sample);
@@ -3353,8 +4988,9 @@ pub fn native_menu_items() -> Vec<MenuItem<RustNotesApp>> {
 }
 
 pub fn scene_image(s: &mut RustNotesApp) {
-    s.settings.color_mode = ColorMode::Dark;
+    s.settings.color_mode = ColorMode::System;
     s.settings.dark_theme = "Shadow Moss".into();
+    s.settings.light_theme = "Paper Cream".into();
     // Create a crisp synthetic screenshot fixture image inside data_dir/images/
     let w = 360u32;
     let h = 200u32;
@@ -3448,23 +5084,34 @@ pub fn seed_demo_notes_if_fresh(store: &NoteStore) {
     }
 }
 
-/// Minimal valid RGBA PNG encoder (used for clipboard OCR images).
+/// Valid deflate-compressed RGBA PNG encoder (used for clipboard images and OCR).
 pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
-    let stride = (width as usize) * 4;
-    let mut raw = Vec::with_capacity((stride + 1) * (height as usize));
+    use std::io::Write as _;
+
+    let stride = (width as usize).saturating_mul(4);
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut filtered_row = vec![0u8; stride + 1];
+    filtered_row[0] = 1; // PNG Sub filter (horizontal pixel delta)
+
     for y in 0..(height as usize) {
-        raw.push(0);
         let start = y * stride;
         let end = (start + stride).min(rgba.len());
-        if start < end {
-            raw.extend_from_slice(&rgba[start..end]);
+        let avail = end.saturating_sub(start);
+        let src = if avail > 0 { &rgba[start..end] } else { &[] };
+
+        for x in 0..stride {
+            let cur = if x < avail { src[x] } else { 0 };
+            let left = if x >= 4 && x - 4 < avail {
+                src[x - 4]
+            } else {
+                0
+            };
+            filtered_row[x + 1] = cur.wrapping_sub(left);
         }
-        if end - start < stride {
-            raw.resize(raw.len() + (stride - (end - start)), 0);
-        }
+        let _ = encoder.write_all(&filtered_row);
     }
 
-    let zlib_data = zlib_store(&raw);
+    let zlib_data = encoder.finish().unwrap_or_default();
     let mut out = Vec::with_capacity(zlib_data.len() + 64);
     out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
 
@@ -3482,62 +5129,14 @@ pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     out
 }
 
-fn zlib_store(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() + 16);
-    out.push(0x78);
-    out.push(0x01);
-    let mut offset = 0;
-    while offset < data.len() || offset == 0 {
-        let end = (offset + 65535).min(data.len());
-        let is_final = end >= data.len();
-        let len = (end - offset) as u16;
-        out.push(if is_final { 1 } else { 0 });
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&(!len).to_le_bytes());
-        out.extend_from_slice(&data[offset..end]);
-        offset = end;
-        if is_final {
-            break;
-        }
-    }
-    let adler = adler32(data);
-    out.extend_from_slice(&adler.to_be_bytes());
-    out
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    let mut s1: u32 = 1;
-    let mut s2: u32 = 0;
-    for &b in data {
-        s1 = (s1 + b as u32) % 65521;
-        s2 = (s2 + s1) % 65521;
-    }
-    (s2 << 16) | s1
-}
-
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            if crc & 1 != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    !crc
-}
-
 fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     out.extend_from_slice(chunk_type);
     out.extend_from_slice(data);
-    let mut crc_buf = Vec::with_capacity(4 + data.len());
-    crc_buf.extend_from_slice(chunk_type);
-    crc_buf.extend_from_slice(data);
-    out.extend_from_slice(&crc32(&crc_buf).to_be_bytes());
+    let mut crc = flate2::Crc::new();
+    crc.update(chunk_type);
+    crc.update(data);
+    out.extend_from_slice(&crc.sum().to_be_bytes());
 }
 
 #[cfg(test)]
@@ -4692,6 +6291,8 @@ mod tests {
         let clip_img = rune::ClipboardImage::from_png(png).expect("valid PNG");
         rt.paste_content(rune::ClipboardContent::new("").with_image(clip_img));
         rt.frame(0.3);
+        rt.update(|s, _| s.drain_background_jobs_blocking(Duration::from_secs(5)));
+        rt.frame(0.35);
 
         let content = rt.state.ephemeral[0].content.clone();
         assert!(
@@ -4705,8 +6306,9 @@ mod tests {
         let resolved =
             crate::storage::resolve_image_path(&rt.state.data_dir, &doc.images[0].url).unwrap();
         assert!(resolved.exists());
-        let decoded = rt.state.images.get_or_load(&resolved, 1.0);
+        let decoded = rt.state.images.get_or_load(&resolved, 2.0);
         assert_eq!(decoded.wait().unwrap(), [64, 32]);
+        rt.update(|_, _| {});
         rt.frame(0.4);
 
         // Inline line_widget card and surface must be mounted with positive height
@@ -4753,6 +6355,7 @@ mod tests {
         std::fs::write(&src_img, &png).unwrap();
 
         app.handle_dropped_files(&[src_img.clone()], 1.0);
+        app.drain_background_jobs_blocking(Duration::from_secs(5));
         let content = app.ephemeral[0].content.clone();
         assert!(
             content.contains("![Architecture Diagram](images/img-"),
@@ -4767,7 +6370,7 @@ mod tests {
 
         // ZIP export includes the referenced image under `images/...`
         let zip_path = app.data_dir.join("exports").join("bundle.zip");
-        let count = export_all_to_zip_with_images(
+        let count = crate::integrations::export_all_to_zip_with_images(
             &app.ephemeral,
             &zip_path,
             Some(&app.data_dir),
@@ -4938,5 +6541,1512 @@ mod tests {
         rt.frame(0.3);
         let _ = std::fs::remove_dir_all(&src_dir);
         let _ = std::fs::remove_dir_all(&rt.state.data_dir);
+    }
+
+    #[test]
+    fn stage_note_edit_defers_sqlite_write_until_flush_or_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustnotes-debounced-flush-{}-{}",
+            std::process::id(),
+            NoteId::new().as_str()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let note_id;
+        {
+            let mut app = RustNotesApp::new(AppLaunchConfig {
+                data_dir: dir.clone(),
+                custom_data_dir: Some(dir.clone()),
+                demo: false,
+                debug: false,
+                auto_update_check: false,
+                exit_after_ms: None,
+                ipc_rx: None,
+            })
+            .expect("launch");
+            note_id = app.ephemeral[0].id.clone();
+
+            app.stage_note_edit(&note_id, "first staged edit");
+            assert_eq!(app.ephemeral[0].content, "first staged edit");
+            assert!(app.dirty_notes.contains_key(&note_id));
+
+            // SQLite has not been written yet before flush
+            let on_disk_before = app
+                .store
+                .list_ephemeral()
+                .unwrap()
+                .into_iter()
+                .find(|n| n.id == note_id)
+                .unwrap()
+                .content;
+            assert_ne!(on_disk_before, "first staged edit");
+
+            // Explicit flush writes to SQLite and clears dirty_notes
+            app.flush_dirty_notes();
+            assert!(app.dirty_notes.is_empty());
+            let on_disk_after = app
+                .store
+                .list_ephemeral()
+                .unwrap()
+                .into_iter()
+                .find(|n| n.id == note_id)
+                .unwrap()
+                .content;
+            assert_eq!(on_disk_after, "first staged edit");
+
+            // Stage another edit and drop without explicitly flushing
+            app.stage_note_edit(&note_id, "flushed on drop");
+            assert!(app.dirty_notes.contains_key(&note_id));
+        }
+
+        // Reopen store and verify Drop flushed the dirty note with zero loss
+        let store = NoteStore::open(&dir.join("notes.db")).expect("reopen");
+        let persisted = store
+            .list_ephemeral()
+            .unwrap()
+            .into_iter()
+            .find(|n| n.id == note_id)
+            .unwrap()
+            .content;
+        assert_eq!(persisted, "flushed on drop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encode_rgba_to_png_compresses_4k_and_decodes_cleanly() {
+        let w = 3840u32;
+        let h = 2160u32;
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..h {
+            let row_base = (y as usize) * (w as usize) * 4;
+            for x in 0..w {
+                let idx = row_base + (x as usize) * 4;
+                rgba[idx] = ((x / 16) % 256) as u8;
+                rgba[idx + 1] = ((y / 16) % 256) as u8;
+                rgba[idx + 2] = if (x / 128 + y / 128) % 2 == 0 { 48 } else { 72 };
+                rgba[idx + 3] = 255;
+            }
+        }
+        let png = encode_rgba_to_png(w, h, &rgba);
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert!(
+            png.len() < 4 * 1024 * 1024,
+            "expected 4K PNG < 4 MB, got {} bytes",
+            png.len()
+        );
+        let clip = rune::ClipboardImage::from_png(png.clone()).expect("4K PNG must decode in Rune");
+        assert_eq!(clip.png(), png.as_slice());
+    }
+
+    #[test]
+    fn background_ocr_triggers_immediately_and_drains_cleanly() {
+        let mut app = test_app();
+        let src_dir =
+            std::env::temp_dir().join(format!("rustnotes-ocr-bg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let img_path = src_dir.join("sample.png");
+        let png = encode_rgba_to_png(64, 32, &vec![255u8; 64 * 32 * 4]);
+        std::fs::write(&img_path, &png).unwrap();
+
+        let started = Instant::now();
+        app.ocr_image_at_path(&img_path, false, 0, 1.0);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "ocr_image_at_path blocked UI thread for {elapsed:?}"
+        );
+        assert_eq!(app.pending_bg_jobs, 1);
+        assert_eq!(
+            app.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Running OCR…")
+        );
+
+        app.drain_background_jobs_blocking(Duration::from_secs(10));
+        assert_eq!(app.pending_bg_jobs, 0);
+        assert_ne!(
+            app.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Running OCR…")
+        );
+
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&app.data_dir);
+    }
+
+    #[test]
+    fn background_image_drop_persists_on_immediate_drop_and_supports_undo() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustnotes-bg-drop-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let src_dir = std::env::temp_dir().join(format!(
+            "rustnotes-bg-drop-src-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let src_img = src_dir.join("diagram.png");
+        std::fs::write(&src_img, encode_rgba_to_png(16, 16, &vec![90u8; 16 * 16 * 4])).unwrap();
+
+        // 1. Verify Cmd+Z undoes background image paste in a single step
+        {
+            let mut rt = test_runtime(test_app());
+            let id = rt.state.ephemeral[0].id.clone();
+            rt.state.persist_note_by_id(&id, "Intro");
+            rt.state.sync_panes_to_notes();
+            rt.click(PRIMARY_EDITOR_KEY);
+            rt.frame(0.1);
+
+            let png = encode_rgba_to_png(16, 16, &vec![180u8; 16 * 16 * 4]);
+            assert!(rt
+                .state
+                .insert_image_bytes_in_pane(false, &png, "png", "shot", 0.2));
+            rt.state.drain_background_jobs_blocking(Duration::from_secs(5));
+            rt.frame(0.3);
+            assert!(rt.state.ephemeral[0].content.contains("![shot](images/img-"));
+
+            rt.key(KeyEvent {
+                key: Key::Text("z".into()),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            });
+            rt.frame(0.4);
+            assert_eq!(rt.state.ephemeral[0].content, "Intro");
+            let _ = std::fs::remove_dir_all(&rt.state.data_dir);
+        }
+
+        // 2. Verify immediate Drop after handle_dropped_files waits and persists to SQLite
+        let note_id;
+        {
+            let mut app = RustNotesApp::new(AppLaunchConfig {
+                data_dir: dir.clone(),
+                custom_data_dir: Some(dir.clone()),
+                demo: false,
+                debug: false,
+                auto_update_check: false,
+                exit_after_ms: None,
+                ipc_rx: None,
+            })
+            .expect("launch");
+            note_id = app.ephemeral[0].id.clone();
+            app.handle_dropped_files(std::slice::from_ref(&src_img), 1.0);
+        }
+        let store = NoteStore::open(&dir.join("notes.db")).expect("reopen");
+        let persisted = store
+            .list_ephemeral()
+            .unwrap()
+            .into_iter()
+            .find(|n| n.id == note_id)
+            .unwrap()
+            .content;
+        assert!(
+            persisted.contains("![diagram](images/img-"),
+            "expected Drop to drain and persist dropped image, got: {persisted:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inline_image_cards_have_zero_layout_shift_from_loading_to_loaded() {
+        let mut app = test_app();
+        let cases: &[(&str, u32, u32)] = &[
+            ("wide", 1200, 400),
+            ("tall", 400, 1200),
+            ("square", 600, 600),
+            ("small", 120, 80),
+            ("oversized", 2000, 1079),
+        ];
+        let mut lines = vec!["# Image Stability".to_owned()];
+        let mut paths = Vec::new();
+        for &(label, w, h) in cases {
+            let png = encode_rgba_to_png(w, h, &vec![128u8; (w * h * 4) as usize]);
+            let rel = crate::storage::save_image_bytes(&app.data_dir, &png, "png").unwrap();
+            let resolved = crate::storage::resolve_image_path(&app.data_dir, &rel).unwrap();
+            paths.push((label, resolved));
+            lines.push(format!("![{label}]({rel})"));
+        }
+        // Also include an SVG to verify vector intrinsic dimensions match loading -> loaded
+        let svg_bytes = br##"<svg xmlns="http://www.w3.org/2000/svg" width="480" height="240" viewBox="0 0 480 240"><rect width="480" height="240" fill="#4f46e5"/></svg>"##;
+        let svg_rel = crate::storage::save_image_bytes(&app.data_dir, svg_bytes, "svg").unwrap();
+        let svg_resolved = crate::storage::resolve_image_path(&app.data_dir, &svg_rel).unwrap();
+        paths.push(("svg", svg_resolved));
+        lines.push(format!("![svg]({svg_rel})"));
+
+        let body = lines.join("\n");
+        let id = app.ephemeral[0].id.clone();
+        app.persist_note_by_id(&id, &body);
+        app.sync_panes_to_notes();
+
+        let mut rt = test_runtime(app);
+
+        // Capture card rects immediately on the initial frame (before waiting for async decode).
+        let mut loading_rects = Vec::new();
+        let mut saw_loading = 0usize;
+        for (i, (label, _)) in paths.iter().enumerate() {
+            let key = format!("img-card-primary-{i}");
+            let info = element_info(&rt, &key);
+            assert!(
+                info.rect[3] > 0.0,
+                "expected positive loading card height for {label} ({key})"
+            );
+            if rt.find(&format!("img-loading-surface-primary-{i}")).is_some() {
+                saw_loading += 1;
+            }
+            loading_rects.push(info.rect);
+        }
+        assert!(
+            saw_loading > 0,
+            "expected at least one image to still be in loading state on the initial frame"
+        );
+
+        // Wait for every image to finish async decoding, then render a fresh frame.
+        for (_, p) in &paths {
+            let decoded = rt.state.images.get_or_load(p, 2.0);
+            decoded.wait().expect("image decode succeeded");
+        }
+        rt.update(|_, _| {});
+        rt.frame(0.5);
+
+        let max_img_w = (480.0_f32 - 68.0).clamp(180.0, 540.0);
+        for (i, (label, p)) in paths.iter().enumerate() {
+            let key = format!("img-card-primary-{i}");
+            let loaded = element_info(&rt, &key);
+            let dh = (loaded.rect[3] - loading_rects[i][3]).abs();
+            let dw = (loaded.rect[2] - loading_rects[i][2]).abs();
+            assert_eq!(
+                dh, 0.0,
+                "expected 0.0 px height shift for {label}: loading={} loaded={}",
+                loading_rects[i][3], loaded.rect[3]
+            );
+            assert_eq!(
+                dw, 0.0,
+                "expected 0.0 px width shift for {label}: loading={} loaded={}",
+                loading_rects[i][2], loaded.rect[2]
+            );
+            let surface = element_info(&rt, &format!("img-surface-primary-{i}"));
+            let (pw, ph) = rt.state.images.probe_dimensions(p).expect("probed dims");
+            let (expected_w, expected_h) = crate::ui::editor::compute_inline_image_card_layout(
+                pw as f32, ph as f32, max_img_w,
+            );
+            assert_eq!(
+                (surface.rect[3] - expected_h).abs(),
+                0.0,
+                "probed layout height mismatch for {label}: probed={expected_h} actual={}",
+                surface.rect[3]
+            );
+            assert_eq!(
+                (loaded.rect[2] - expected_w).abs(),
+                0.0,
+                "probed layout width mismatch for {label}: probed={expected_w} actual={}",
+                loaded.rect[2]
+            );
+        }
+
+        // Verify dims_cache caches reads and invalidates cleanly on file replacement.
+        let sample_path = &paths[3].1;
+        assert_eq!(rt.state.images.probe_dimensions(sample_path), Some((120, 80)));
+        let replacement_png = encode_rgba_to_png(300, 150, &vec![90u8; 300 * 150 * 4]);
+        std::fs::write(sample_path, &replacement_png).unwrap();
+        // Still returns cached value until invalidated.
+        assert_eq!(rt.state.images.probe_dimensions(sample_path), Some((120, 80)));
+        rt.state.images.invalidate(sample_path);
+        assert_eq!(rt.state.images.probe_dimensions(sample_path), Some((300, 150)));
+
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+        let _ = std::fs::remove_dir_all(&rt.state.data_dir);
+    }
+
+    #[test]
+    fn find_bar_cmd_g_stepping_and_search_find_mutual_exclusion() {
+        let mut app = test_app();
+        let id = app.ephemeral[0].id.clone();
+        app.persist_note_by_id(&id, "alpha beta alpha gamma alpha");
+        app.sync_panes_to_notes();
+
+        let mut rt = test_runtime(app);
+        rt.enable_key_warnings();
+        rt.frame(0.1);
+
+        // Cmd+Shift+F opens Find bar
+        rt.key(KeyEvent {
+            key: Key::Command('f'),
+            mods: Mods {
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.2);
+        assert!(rt.state.find_bar.open);
+        assert!(!rt.state.search_pane.open);
+
+        // Populate pattern and recompute matches
+        rt.update(|s, _| {
+            s.find_bar.pattern_edit.replace_text("alpha");
+            s.recompute_find_matches();
+        });
+        rt.frame(0.25);
+        assert_eq!(rt.state.find_bar.matches.len(), 3);
+        assert_eq!(rt.state.find_bar.active_match_idx, 0);
+
+        // Cmd+G steps forward through matches
+        rt.key(KeyEvent {
+            key: Key::Command('g'),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.3);
+        assert_eq!(rt.state.find_bar.active_match_idx, 1);
+
+        rt.key(KeyEvent {
+            key: Key::Command('g'),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.35);
+        assert_eq!(rt.state.find_bar.active_match_idx, 2);
+
+        // Cmd+Shift+G steps backward
+        rt.key(KeyEvent {
+            key: Key::Command('g'),
+            mods: Mods {
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.4);
+        assert_eq!(rt.state.find_bar.active_match_idx, 1);
+
+        // Cmd+F while Find is open closes Find and opens Search
+        rt.key(KeyEvent {
+            key: Key::Command('f'),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.45);
+        assert!(rt.state.search_pane.open);
+        assert!(!rt.state.find_bar.open);
+
+        // Cmd+Shift+F while Search is open closes Search and opens Find
+        rt.key(KeyEvent {
+            key: Key::Command('f'),
+            mods: Mods {
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.5);
+        assert!(rt.state.find_bar.open);
+        assert!(!rt.state.search_pane.open);
+
+        // Escape closes Find and restores editor focus
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.55);
+        assert!(!rt.state.find_bar.open);
+        assert!(element_info(&rt, PRIMARY_EDITOR_KEY).focused);
+
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+    }
+
+    #[test]
+    fn cmd_zero_resets_text_size_and_cmd_comma_toggles_settings_with_focus() {
+        let mut rt = test_runtime(test_app());
+        rt.enable_key_warnings();
+        rt.frame(0.1);
+
+        // Increase text size, then reset with Cmd+0
+        rt.key(KeyEvent {
+            key: Key::Command('='),
+            mods: Mods::CMD,
+        });
+        rt.key(KeyEvent {
+            key: Key::Command('='),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.2);
+        assert_eq!(rt.state.settings.text_size, TextSize::Xl);
+
+        rt.key(KeyEvent {
+            key: Key::Command('0'),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.3);
+        assert_eq!(rt.state.settings.text_size, TextSize::default());
+        assert_eq!(
+            rt.state.store.load_settings().unwrap().text_size,
+            TextSize::default()
+        );
+        assert_eq!(
+            rt.state.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Text size reset")
+        );
+
+        // Cmd+, opens Settings, second Cmd+, closes Settings and restores editor focus
+        rt.key(KeyEvent {
+            key: Key::Command(','),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.4);
+        assert!(rt.state.settings_ui.open);
+
+        rt.key(KeyEvent {
+            key: Key::Command(','),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.5);
+        assert!(!rt.state.settings_ui.open);
+        assert!(element_info(&rt, PRIMARY_EDITOR_KEY).focused);
+
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+    }
+
+    #[test]
+    fn void_modal_keyboard_restore_and_popup_close_focus_restoration() {
+        let mut app = test_app();
+        let n1 = app.ephemeral[0].id.clone();
+        app.persist_note_by_id(&n1, "First lost note");
+        let n2 = app.store.create_ephemeral("Second lost note").unwrap().id;
+        app.reload_notes();
+        app.delete_ephemeral_note(&n1);
+        app.delete_ephemeral_note(&n2);
+
+        let mut rt = test_runtime(app);
+        rt.enable_key_warnings();
+        rt.frame(0.1);
+
+        // Open Void modal and navigate with Down/Up/Enter
+        rt.click("top-btn-void");
+        rt.frame(0.2);
+        assert!(rt.state.void_modal.open);
+        assert_eq!(rt.state.void_notes_cache.len(), 2);
+        assert_eq!(rt.state.void_modal.selected_idx, 0);
+
+        let target_id = rt.state.void_notes_cache[1].id.clone();
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        rt.frame(0.25);
+        assert_eq!(rt.state.void_modal.selected_idx, 1);
+
+        rt.key(KeyEvent {
+            key: Key::Up,
+            mods: Mods::default(),
+        });
+        rt.frame(0.3);
+        assert_eq!(rt.state.void_modal.selected_idx, 0);
+
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        });
+        rt.frame(0.35);
+        assert_eq!(rt.state.void_modal.selected_idx, 1);
+
+        // Enter restores selected Void note and restores editor focus
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.4);
+        assert!(!rt.state.void_modal.open);
+        assert_eq!(rt.state.current_ephemeral().id, target_id);
+        assert!(element_info(&rt, PRIMARY_EDITOR_KEY).focused);
+
+        // Close button restores editor focus
+        rt.click("top-btn-void");
+        rt.frame(0.45);
+        assert!(rt.state.void_modal.open);
+        rt.click("void-close-btn");
+        rt.frame(0.5);
+        assert!(!rt.state.void_modal.open);
+        assert!(element_info(&rt, PRIMARY_EDITOR_KEY).focused);
+
+        // Backdrop click restores editor focus
+        rt.click("top-btn-void");
+        rt.frame(0.55);
+        assert!(rt.state.void_modal.open);
+        primary_click_at(&mut rt, 4.0, 4.0);
+        assert!(!rt.state.void_modal.open);
+        assert!(element_info(&rt, PRIMARY_EDITOR_KEY).focused);
+
+        // Export popup toggle & backdrop restore editor focus
+        rt.click("bot-btn-export");
+        rt.frame(0.6);
+        assert!(rt.state.export_menu_open);
+        rt.click("bot-btn-export");
+        rt.frame(0.65);
+        assert!(!rt.state.export_menu_open);
+        assert!(element_info(&rt, PRIMARY_EDITOR_KEY).focused);
+
+        rt.click("bot-btn-export");
+        rt.frame(0.7);
+        assert!(rt.state.export_menu_open);
+        primary_click_at(&mut rt, 120.0, 140.0);
+        assert!(!rt.state.export_menu_open);
+        assert!(element_info(&rt, PRIMARY_EDITOR_KEY).focused);
+
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+    }
+
+    #[test]
+    fn split_screen_cmd_t_switches_panes_cmd_brackets_step_slots_and_indicator_moves() {
+        let mut rt = test_runtime(test_app());
+        rt.enable_key_warnings();
+        rt.frame(0.1);
+
+        // Toggle split screen via bottom button -> restores editor focus
+        rt.click("bot-btn-split");
+        rt.frame(0.2);
+        assert!(rt.state.settings.split_screen);
+        assert!(!rt.state.active_pane_is_secondary);
+        assert!(element_info(&rt, PRIMARY_EDITOR_KEY).focused);
+
+        let ind_primary = element_info(&rt, "pane-active-indicator");
+        assert!(
+            ind_primary.rect[0] < 240.0 && ind_primary.rect[3] >= 2.0,
+            "expected primary pane active indicator on left half, got {:?}",
+            ind_primary.rect
+        );
+
+        // Cmd+T switches focus to secondary pane in split screen
+        rt.key(KeyEvent {
+            key: Key::Command('t'),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.3);
+        assert!(rt.state.active_pane_is_secondary);
+        assert!(element_info(&rt, SECONDARY_EDITOR_KEY).focused);
+
+        let ind_secondary = element_info(&rt, "pane-active-indicator");
+        assert!(
+            ind_secondary.rect[0] >= 240.0 && ind_secondary.rect[3] >= 2.0,
+            "expected secondary pane active indicator on right half, got {:?}",
+            ind_secondary.rect
+        );
+
+        // Cmd+] / Cmd+[ step active_slot when secondary pane is focused
+        assert_eq!(rt.state.active_slot.get(), 0);
+        rt.key(KeyEvent {
+            key: Key::Command(']'),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.4);
+        assert_eq!(rt.state.active_slot.get(), 1);
+        assert!(element_info(&rt, SECONDARY_EDITOR_KEY).focused);
+
+        rt.key(KeyEvent {
+            key: Key::Command('['),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.5);
+        assert_eq!(rt.state.active_slot.get(), 0);
+        assert!(element_info(&rt, SECONDARY_EDITOR_KEY).focused);
+
+        // Cmd+T returns focus to primary pane
+        rt.key(KeyEvent {
+            key: Key::Command('t'),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.6);
+        assert!(!rt.state.active_pane_is_secondary);
+        assert!(element_info(&rt, PRIMARY_EDITOR_KEY).focused);
+        let ind_back = element_info(&rt, "pane-active-indicator");
+        assert!(ind_back.rect[0] < 240.0);
+
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+    }
+
+    #[test]
+    fn missing_and_corrupt_inline_image_cards_support_retry_and_recovery() {
+        let mut app = test_app();
+        let id = app.ephemeral[0].id.clone();
+        app.persist_note_by_id(&id, "Doc:\n![missing](images/missing-shot.png)");
+        app.sync_panes_to_notes();
+
+        let mut rt = test_runtime(app);
+        rt.enable_key_warnings();
+        rt.frame(0.1);
+
+        assert!(rt.find("img-missing-card-primary-0").is_some());
+        assert!(rt.find("img-missing-retry-primary-0").is_some());
+        assert!(rt.find("img-missing-del-primary-0").is_some());
+
+        // Clicking Retry while still missing notifies user
+        rt.click("img-missing-retry-primary-0");
+        rt.frame(0.2);
+        assert_eq!(
+            rt.state.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Image still missing")
+        );
+
+        // Restore file as corrupt bytes while missing card is still displayed, then click Retry
+        let (rx, ry) = rt
+            .find("img-missing-retry-primary-0")
+            .expect("missing retry button center");
+        let img_dir = rt.state.data_dir.join(IMAGES_DIR_NAME);
+        std::fs::create_dir_all(&img_dir).unwrap();
+        let img_path = img_dir.join("missing-shot.png");
+        std::fs::write(&img_path, b"not a valid png").unwrap();
+
+        primary_click_at(&mut rt, rx, ry);
+        assert_eq!(
+            rt.state.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Retrying image…")
+        );
+        let _ = rt.state.images.get_or_load(&img_path, 2.0).wait();
+        rt.update(|_, _| {});
+        rt.frame(0.3);
+
+        assert!(rt.find("img-err-card-primary-0").is_some());
+        assert!(rt.find("img-retry-primary-0").is_some());
+        assert!(rt.find("img-del-primary-0").is_some());
+
+        // Replace with valid PNG and click Retry -> recovers to normal image card
+        let valid_png = encode_rgba_to_png(48, 32, &vec![140u8; 48 * 32 * 4]);
+        std::fs::write(&img_path, &valid_png).unwrap();
+        rt.click("img-retry-primary-0");
+        rt.frame(0.35);
+        assert_eq!(
+            rt.state.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Retrying image…")
+        );
+        let recovered = rt.state.images.get_or_load(&img_path, 2.0);
+        assert_eq!(recovered.wait().unwrap(), [48, 32]);
+        rt.update(|_, _| {});
+        rt.frame(0.4);
+
+        assert!(rt.find("img-card-primary-0").is_some());
+        assert!(rt.find("img-err-card-primary-0").is_none());
+
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+        let _ = std::fs::remove_dir_all(&rt.state.data_dir);
+    }
+
+    #[test]
+    fn app_image_cache_keys_by_scale_evicts_lru_only_and_invalidates_all_scales() {
+        let dir = std::env::temp_dir().join(format!("rustnotes-cache-lru-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = AppImageCache::new(Arc::new(|| {}));
+
+        // 1. Scale keying: 1.0 vs 2.0 are stored under distinct cache keys for both inline and full.
+        let p0 = dir.join("img-0.png");
+        let png_small = encode_rgba_to_png(16, 16, &vec![90u8; 16 * 16 * 4]);
+        std::fs::write(&p0, &png_small).unwrap();
+
+        assert_eq!(scale_key(1.0), 100);
+        assert_eq!(scale_key(2.0), 200);
+        assert_eq!(scale_key(0.5), 100);
+
+        let inline_1x = cache.get_or_load(&p0, 1.0);
+        let inline_2x = cache.get_or_load(&p0, 2.0);
+        assert_ne!(inline_1x.id(), inline_2x.id());
+        assert_eq!(cache.inline_len(), 2);
+        assert!(cache.inline_contains(&p0, 1.0));
+        assert!(cache.inline_contains(&p0, 2.0));
+        assert_eq!(cache.get_or_load(&p0, 1.0).id(), inline_1x.id());
+        assert_eq!(cache.get_or_load(&p0, 2.0).id(), inline_2x.id());
+
+        let _full_1x = cache.load_full(&p0, 1.0);
+        let _full_2x = cache.load_full(&p0, 2.0);
+        assert_eq!(cache.full_len(), 2);
+        assert!(cache.full_contains(&p0, 1.0));
+        assert!(cache.full_contains(&p0, 2.0));
+
+        // Invalidate removes ALL scales from both inline and full caches so modified files reload.
+        drop(inline_1x);
+        drop(inline_2x);
+        drop(_full_1x);
+        drop(_full_2x);
+        cache.invalidate(&p0);
+        assert_eq!(cache.inline_len(), 0);
+        assert_eq!(cache.full_len(), 0);
+        assert!(!cache.inline_contains(&p0, 1.0));
+        assert!(!cache.inline_contains(&p0, 2.0));
+        assert!(!cache.full_contains(&p0, 1.0));
+        assert!(!cache.full_contains(&p0, 2.0));
+
+        let png_resized = encode_rgba_to_png(40, 24, &vec![120u8; 40 * 24 * 4]);
+        std::fs::write(&p0, &png_resized).unwrap();
+        assert_eq!(cache.get_or_load(&p0, 2.0).wait().unwrap(), [40, 24]);
+
+        // 2. Inline cache true LRU eviction at capacity 64 (evicts LRU only, preserves MRU).
+        let inline_cache = AppImageCache::new(Arc::new(|| {}));
+        for i in 0..INLINE_IMAGE_CACHE_CAPACITY {
+            let p = dir.join(format!("inline-{i}.png"));
+            let _ = inline_cache.get_or_load(&p, 1.0);
+        }
+        assert_eq!(inline_cache.inline_len(), INLINE_IMAGE_CACHE_CAPACITY);
+        // Touch entry 0 so entry 1 becomes the LRU.
+        let _ = inline_cache.get_or_load(&dir.join("inline-0.png"), 1.0);
+        // Inserting one more evicts ONLY entry 1 (preserving entry 0 and the other 62 entries).
+        let extra_path = dir.join("inline-extra.png");
+        let _ = inline_cache.get_or_load(&extra_path, 1.0);
+        assert_eq!(inline_cache.inline_len(), INLINE_IMAGE_CACHE_CAPACITY);
+        assert!(!inline_cache.inline_contains(&dir.join("inline-1.png"), 1.0));
+        assert!(inline_cache.inline_contains(&dir.join("inline-0.png"), 1.0));
+        assert!(inline_cache.inline_contains(&dir.join("inline-2.png"), 1.0));
+        assert!(inline_cache.inline_contains(&dir.join("inline-63.png"), 1.0));
+        assert!(inline_cache.inline_contains(&extra_path, 1.0));
+
+        // 3. Full-res cache true LRU eviction at capacity 8.
+        let full_cache = AppImageCache::new(Arc::new(|| {}));
+        for i in 0..FULL_IMAGE_CACHE_CAPACITY {
+            let p = dir.join(format!("full-{i}.png"));
+            let _ = full_cache.load_full(&p, 2.0);
+        }
+        assert_eq!(full_cache.full_len(), FULL_IMAGE_CACHE_CAPACITY);
+        // Touch entry 0 so entry 1 becomes LRU.
+        let _ = full_cache.load_full(&dir.join("full-0.png"), 2.0);
+        let full_extra = dir.join("full-extra.png");
+        let _ = full_cache.load_full(&full_extra, 2.0);
+        assert_eq!(full_cache.full_len(), FULL_IMAGE_CACHE_CAPACITY);
+        assert!(!full_cache.full_contains(&dir.join("full-1.png"), 2.0));
+        assert!(full_cache.full_contains(&dir.join("full-0.png"), 2.0));
+        assert!(full_cache.full_contains(&dir.join("full-7.png"), 2.0));
+        assert!(full_cache.full_contains(&full_extra, 2.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphan_image_cleanup_preserves_active_slotted_void_and_undo_images() {
+        let dir = std::env::temp_dir().join(format!("rustnotes-orphan-gc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("notes.db");
+        let png = encode_rgba_to_png(16, 16, &vec![100u8; 16 * 16 * 4]);
+
+        let write_img = |name: &str| {
+            let images_dir = dir.join(IMAGES_DIR_NAME);
+            std::fs::create_dir_all(&images_dir).unwrap();
+            let path = images_dir.join(name);
+            std::fs::write(&path, &png).unwrap();
+            path
+        };
+
+        let store = NoteStore::open(&db_path).unwrap();
+        let mut app = RustNotesApp::from_store(
+            store,
+            AppLaunchConfig {
+                data_dir: dir.clone(),
+                custom_data_dir: None,
+                demo: false,
+                debug: false,
+                auto_update_check: false,
+                exit_after_ms: None,
+                ipc_rx: None,
+            },
+        )
+        .unwrap();
+
+        let p_eph = write_img("img-eph.png");
+        let p_slot = write_img("img-slot.png");
+        let p_void_one = write_img("img-void-one.png");
+        let p_void_two = write_img("img-void-two.png");
+        let p_undo = write_img("img-undo.png");
+        let p_orphan = write_img("img-orphan.png");
+        let p_tmp = write_img(".img-inflight.png.abc.tmp");
+
+        // Reference images in active ephemeral, slotted, and two notes destined for The Void.
+        let eph_id = app.ephemeral[0].id.clone();
+        let eph_text = "Active\n![a](images/img-eph.png)\n![u](images/img-undo.png)\n";
+        app.persist_note_by_id(&eph_id, eph_text);
+        app.sync_panes_to_notes();
+
+        let slot_id = app.slotted[0].id.clone();
+        app.persist_note_by_id(&slot_id, "Slot\n![s](images/img-slot.png)");
+
+        let void_note_1 = app
+            .store
+            .create_ephemeral("Void 1\n![v1](images/img-void-one.png)")
+            .unwrap();
+        let void_note_2 = app
+            .store
+            .create_ephemeral("Void 2\n![v2](images/img-void-two.png)")
+            .unwrap();
+        app.store.delete_to_void(&void_note_1.id).unwrap();
+        app.store.delete_to_void(&void_note_2.id).unwrap();
+        app.void_notes_cache = app.store.list_void().unwrap();
+
+        // Remove `img-undo.png` from the active note -> protected for Cmd+Z undo.
+        let undo_start = eph_text.find("![u]").unwrap();
+        let undo_end = undo_start + "![u](images/img-undo.png)".len();
+        app.remove_image_in_pane(false, undo_start..undo_end, 1.0);
+        assert!(!app.ephemeral[0].content.contains("img-undo.png"));
+
+        // While an image import is in flight, orphan GC does nothing.
+        app.pending_image_imports = 1;
+        assert_eq!(app.cleanup_orphan_images(), 0);
+        assert!(p_orphan.exists());
+        app.pending_image_imports = 0;
+
+        // Running GC deletes ONLY `img-orphan.png`.
+        assert_eq!(app.cleanup_orphan_images(), 1);
+        assert!(!p_orphan.exists());
+        assert!(p_eph.exists());
+        assert!(p_slot.exists());
+        assert!(p_void_one.exists());
+        assert!(p_void_two.exists());
+        assert!(p_undo.exists());
+        assert!(p_tmp.exists());
+
+        // Destroying Void note 1 cleans up `img-void-one.png` while preserving everything else.
+        app.destroy_void_note(&void_note_1.id, 2.0);
+        assert!(!p_void_one.exists());
+        assert!(p_void_two.exists());
+        assert!(p_eph.exists());
+        assert!(p_slot.exists());
+        assert!(p_undo.exists());
+
+        // Emptying Void cleans up `img-void-two.png` while still preserving undo-protected image.
+        app.empty_void_all(3.0);
+        assert!(!p_void_two.exists());
+        assert!(p_eph.exists());
+        assert!(p_slot.exists());
+        assert!(p_undo.exists());
+
+        // Startup GC (`from_store`) cleans up images no longer referenced anywhere (including
+        // `img-undo.png` across sessions) while keeping ephemeral and slotted images.
+        drop(app);
+        let p_startup_orphan = write_img("img-startup-orphan.png");
+        let store2 = NoteStore::open(&db_path).unwrap();
+        let _app2 = RustNotesApp::from_store(
+            store2,
+            AppLaunchConfig {
+                data_dir: dir.clone(),
+                custom_data_dir: None,
+                demo: false,
+                debug: false,
+                auto_update_check: false,
+                exit_after_ms: None,
+                ipc_rx: None,
+            },
+        )
+        .unwrap();
+        assert!(!p_startup_orphan.exists());
+        assert!(!p_undo.exists());
+        assert!(p_eph.exists());
+        assert!(p_slot.exists());
+        assert!(p_tmp.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lightbox_renders_error_states_for_missing_and_corrupt_images_without_upscaling() {
+        let mut app = test_app();
+        let id = app.ephemeral[0].id.clone();
+        let note_text = "Inspect:\n![shot](images/lightbox-check.png)\n";
+        let md_start = note_text.find("![").unwrap();
+        let md_end = note_text.find(".png)").unwrap() + ".png)".len();
+        app.persist_note_by_id(&id, note_text);
+        app.sync_panes_to_notes();
+
+        let img_dir = app.data_dir.join(IMAGES_DIR_NAME);
+        std::fs::create_dir_all(&img_dir).unwrap();
+        let img_path = img_dir.join("lightbox-check.png");
+
+        app.open_image_lightbox(LightboxImage {
+            path: img_path.clone(),
+            alt: "shot".into(),
+            is_secondary: false,
+            markdown_range: md_start..md_end,
+        });
+
+        let mut rt = test_runtime(app);
+        rt.enable_key_warnings();
+        rt.frame(0.1);
+
+        // 1. Missing image on disk -> centered error panel with Retry & Remove.
+        assert!(rt.find("image-lightbox-panel").is_some());
+        assert!(rt.find("lightbox-error").is_some());
+        assert!(rt.find("lightbox-error-retry").is_some());
+        assert!(rt.find("lightbox-error-remove").is_some());
+        assert!(rt.find("image-lightbox-surface").is_none());
+
+        rt.click("lightbox-error-retry");
+        rt.frame(0.15);
+        assert_eq!(
+            rt.state.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Image still missing")
+        );
+
+        // 2. Corrupt file on disk -> decode error renders `lightbox-error` without panic.
+        let (rx, ry) = rt
+            .find("lightbox-error-retry")
+            .expect("missing retry button center");
+        std::fs::write(&img_path, b"corrupt-bytes").unwrap();
+        primary_click_at(&mut rt, rx, ry);
+        assert_eq!(
+            rt.state.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Retrying image…")
+        );
+        let _ = rt.state.images.load_full(&img_path, 2.0).wait();
+        rt.update(|_, _| {});
+        rt.frame(0.2);
+        assert!(rt.find("lightbox-error").is_some());
+        assert!(rt.find("lightbox-error-retry").is_some());
+        assert!(rt.find("image-lightbox-surface").is_none());
+
+        // 3. Valid small PNG (160x100) -> recovers and renders at comfortable Fit scale (1.5x = 240x150),
+        // never shrinking below native 160x100 and never blur-upscaling to the full lightbox canvas width.
+        // Clicking the zoom mode pill toggles to Actual 1:1 (160x100).
+        rt.state.toast = None;
+        let png = encode_rgba_to_png(160, 100, &vec![180u8; 160 * 100 * 4]);
+        std::fs::write(&img_path, &png).unwrap();
+        rt.click("lightbox-error-retry");
+        rt.frame(0.25);
+        assert_eq!(
+            rt.state.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Retrying image…")
+        );
+        assert_eq!(
+            rt.state.images.load_full(&img_path, 2.0).wait().unwrap(),
+            [160, 100]
+        );
+        rt.update(|_, _| {});
+        rt.frame(0.3);
+
+        assert!(rt.find("lightbox-error").is_none());
+        let surface = element_info(&rt, "image-lightbox-surface");
+        assert_eq!(surface.rect[2].round(), 240.0);
+        assert_eq!(surface.rect[3].round(), 150.0);
+
+        rt.click("lightbox-zoom-mode");
+        rt.frame(0.35);
+        let actual_surface = element_info(&rt, "image-lightbox-surface");
+        assert_eq!(actual_surface.rect[2].round(), 160.0);
+        assert_eq!(actual_surface.rect[3].round(), 100.0);
+
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+        let _ = std::fs::remove_dir_all(&rt.state.data_dir);
+    }
+
+    #[test]
+    fn per_note_undo_and_redo_survive_note_switches_via_cmd_brackets() {
+        let mut app = test_app();
+        let note_a_id = app.ephemeral[0].id.clone();
+        app.persist_note_by_id(&note_a_id, "Alpha");
+        app.sync_panes_to_notes();
+
+        let mut rt = test_runtime(app);
+        rt.enable_key_warnings();
+        rt.click(PRIMARY_EDITOR_KEY);
+        rt.frame(0.1);
+
+        // Type into Note A
+        rt.key(KeyEvent {
+            key: Key::Text(" beta".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.2);
+        assert_eq!(rt.state.current_ephemeral().id, note_a_id);
+        assert_eq!(rt.state.current_ephemeral().content, "Alpha beta");
+        assert!(element_info(&rt, PRIMARY_EDITOR_KEY).focused);
+
+        // Cmd+[ steps to a new Note B
+        rt.key(KeyEvent {
+            key: Key::Command('['),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.3);
+        let note_b_id = rt.state.current_ephemeral().id.clone();
+        assert_ne!(note_b_id, note_a_id);
+        assert!(element_info(&rt, PRIMARY_EDITOR_KEY).focused);
+
+        // Type into Note B
+        rt.key(KeyEvent {
+            key: Key::Text("Note B body".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.4);
+        assert_eq!(rt.state.current_ephemeral().content, "Note B body");
+
+        // Cmd+] switches back to Note A -> focus preserved, undo & redo still work
+        rt.key(KeyEvent {
+            key: Key::Command(']'),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.5);
+        assert_eq!(rt.state.current_ephemeral().id, note_a_id);
+        assert_eq!(rt.state.current_ephemeral().content, "Alpha beta");
+        assert!(element_info(&rt, PRIMARY_EDITOR_KEY).focused);
+
+        // Cmd+Z undoes Note A's edit
+        rt.key(KeyEvent {
+            key: Key::Text("z".into()),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.6);
+        assert_eq!(rt.state.current_ephemeral().id, note_a_id);
+        assert_eq!(rt.state.current_ephemeral().content, "Alpha");
+
+        // Cmd+Shift+Z redoes Note A's edit
+        rt.key(KeyEvent {
+            key: Key::Text("z".into()),
+            mods: Mods {
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.7);
+        assert_eq!(rt.state.current_ephemeral().id, note_a_id);
+        assert_eq!(rt.state.current_ephemeral().content, "Alpha beta");
+
+        // Switching back to Note B via Cmd+[ still preserves Note B's undo stack too
+        rt.key(KeyEvent {
+            key: Key::Command('['),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.8);
+        assert_eq!(rt.state.current_ephemeral().id, note_b_id);
+        rt.key(KeyEvent {
+            key: Key::Text("z".into()),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.9);
+        assert_eq!(rt.state.current_ephemeral().content, "");
+
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+        let _ = std::fs::remove_dir_all(&rt.state.data_dir);
+    }
+
+    #[test]
+    fn saved_edits_lru_cache_is_bounded_to_64_notes() {
+        let mut app = test_app();
+        let total = crate::ui::editor::MAX_SAVED_NOTE_EDITS + 16;
+        let mut ids = Vec::with_capacity(total);
+        ids.push(app.ephemeral[0].id.clone());
+        app.persist_note_by_id(&ids[0], "Note 0");
+        for i in 1..total {
+            let n = app.store.create_ephemeral(&format!("Note {i}")).unwrap();
+            ids.push(n.id);
+        }
+        app.reload_notes();
+
+        // Visit and record an edit on every note in order.
+        for (i, id) in ids.iter().enumerate() {
+            app.open_note_by_id(id);
+            let updated = format!("Note {i} edited");
+            let end = updated.len();
+            app.apply_pane_content_edit(false, updated, end);
+            assert!(
+                app.primary_pane.saved_edits_len() <= crate::ui::editor::MAX_SAVED_NOTE_EDITS,
+                "saved_edits exceeded LRU cap at step {i}"
+            );
+        }
+        assert_eq!(
+            app.primary_pane.saved_edits_len(),
+            crate::ui::editor::MAX_SAVED_NOTE_EDITS
+        );
+
+        // Most recently stashed note (total - 2) still has its undo history.
+        let recent_id = ids[total - 2].clone();
+        app.open_note_by_id(&recent_id);
+        assert_eq!(app.primary_pane.edit.text, format!("Note {} edited", total - 2));
+        app.primary_pane.edit.undo();
+        assert_eq!(app.primary_pane.edit.text, format!("Note {}", total - 2));
+
+        // Oldest note (ids[0]) was evicted -> cleanly reloads fresh text with no stale undo.
+        app.open_note_by_id(&ids[0]);
+        assert_eq!(app.primary_pane.edit.text, "Note 0 edited");
+        app.primary_pane.edit.undo();
+        assert_eq!(app.primary_pane.edit.text, "Note 0 edited");
+
+        let _ = std::fs::remove_dir_all(&app.data_dir);
+    }
+
+    #[test]
+    fn external_db_or_sync_change_invalidates_stale_saved_edit() {
+        let mut app = test_app();
+        let note_a_id = app.ephemeral[0].id.clone();
+        app.persist_note_by_id(&note_a_id, "Start");
+        let note_b = app.store.create_ephemeral("Other note").unwrap();
+        app.reload_notes();
+
+        // Edit Note A locally so it has an undo step, then switch to Note B (stashing Note A).
+        app.open_note_by_id(&note_a_id);
+        app.apply_pane_content_edit(false, "Start local".into(), "Start local".len());
+        app.open_note_by_id(&note_b.id);
+
+        // Simulate an external DB/sync update modifying Note A while Note B is active.
+        app.store
+            .update_note_content(&note_a_id, "Remote sync value")
+            .unwrap();
+        app.reload_notes();
+
+        // Switch back to Note A: external content must win and stale undo must be discarded.
+        app.open_note_by_id(&note_a_id);
+        assert_eq!(app.primary_pane.edit.text, "Remote sync value");
+        app.primary_pane.edit.undo();
+        assert_eq!(app.primary_pane.edit.text, "Remote sync value");
+
+        let _ = std::fs::remove_dir_all(&app.data_dir);
+    }
+
+    #[test]
+    fn app_backup_restore_preserves_notes_images_and_rejects_corrupt_safely() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustnotes-app-backup-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mut app = RustNotesApp::new(AppLaunchConfig {
+            data_dir: dir.clone(),
+            custom_data_dir: None,
+            demo: false,
+            debug: false,
+            auto_update_check: false,
+            exit_after_ms: None,
+            ipc_rx: None,
+        })
+        .unwrap();
+        let png = encode_rgba_to_png(16, 12, &vec![180u8; 16 * 12 * 4]);
+        let rel = save_image_bytes(&app.data_dir, &png, "png").unwrap();
+        let img_path = crate::storage::resolve_image_path(&app.data_dir, &rel).unwrap();
+        let id = app.ephemeral[0].id.clone();
+        let original_text = format!("Important Note\n![shot]({rel})");
+        app.persist_note_by_id(&id, &original_text);
+        app.backup_now(1.0);
+
+        let backups = list_backups(&app.data_dir.join("backups")).unwrap();
+        assert_eq!(backups.len(), 1);
+        let valid_backup = backups[0].path.clone();
+
+        // Corrupt backup must fail without closing or harming live DB
+        let corrupt = app.data_dir.join("corrupt.db");
+        std::fs::write(&corrupt, b"corrupt-not-sqlite").unwrap();
+        app.restore_backup_path(&corrupt, 2.0);
+        assert!(app.ephemeral.iter().any(|n| n.content == original_text));
+
+        // Mutate live note, remove image, probe dimensions (caching None), then restore
+        app.persist_note_by_id(&id, "Mutated text");
+        std::fs::remove_file(&img_path).unwrap();
+        assert_eq!(app.images.probe_dimensions(&img_path), None);
+
+        app.restore_backup_path(&valid_backup, 3.0);
+        assert!(app.ephemeral.iter().any(|n| n.content == original_text));
+        assert!(img_path.exists());
+        assert_eq!(std::fs::read(&img_path).unwrap(), png);
+        // Image cache was invalidated so probe_dimensions sees the restored image
+        assert_eq!(app.images.probe_dimensions(&img_path), Some((16, 12)));
+
+        let _ = std::fs::remove_dir_all(&app.data_dir);
+    }
+
+    #[test]
+    fn app_export_all_zip_includes_ephemeral_slotted_void_manifest_and_images() {
+        let mut app = test_app();
+        let png = encode_rgba_to_png(8, 8, &vec![90u8; 8 * 8 * 4]);
+        let rel = save_image_bytes(&app.data_dir, &png, "png").unwrap();
+
+        let eph_id = app.ephemeral[0].id.clone();
+        app.persist_note_by_id(&eph_id, &format!("Ephemeral body\n![pic]({rel})"));
+        let slot_id = app.slotted[0].id.clone();
+        app.persist_note_by_id(&slot_id, "Slotted body");
+        let void_note = app.store.create_ephemeral("Void body").unwrap();
+        app.reload_notes();
+        app.delete_ephemeral_note(&void_note.id);
+
+        app.export_all_zip(1.0);
+        let exports_dir = app.data_dir.join("exports");
+        let zip_path = std::fs::read_dir(&exports_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|x| x.to_str()) == Some("zip"))
+            .expect("expected exported zip file");
+
+        let file = std::fs::File::open(&zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let (mut has_eph, mut has_slot, mut has_void, mut has_img, mut has_manifest) =
+            (false, false, false, false, false);
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let name = entry.name().unwrap().into_owned();
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut buf).unwrap();
+            if name == rel && buf == png {
+                has_img = true;
+            }
+            if name == "manifest.json" {
+                let v: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+                has_manifest = v["counts"]["void"] == 1 && v["counts"]["images"] == 1;
+            }
+            if let Ok(txt) = std::str::from_utf8(&buf) {
+                if txt.contains("Ephemeral body") {
+                    has_eph = true;
+                }
+                if txt.contains("Slotted body") {
+                    has_slot = true;
+                }
+                if txt.contains("Void body") {
+                    has_void = true;
+                }
+            }
+        }
+        assert!(has_eph && has_slot && has_void && has_img && has_manifest);
+
+        let _ = std::fs::remove_dir_all(&app.data_dir);
+    }
+
+    #[test]
+    fn builtin_scenes_respect_system_dark_and_light_modes() {
+        for scene_fn in [scene_bullets, scene_math, scene_image, scene_settings, scene_search, scene_void] {
+            let mut app = test_app();
+            scene_fn(&mut app);
+            assert_eq!(app.settings.color_mode, ColorMode::System);
+            assert_eq!(app.active_theme(true).name, "Shadow Moss");
+            assert!(app.active_theme(true).is_dark_theme);
+            assert_eq!(app.active_theme(false).name, "Paper Cream");
+            assert!(!app.active_theme(false).is_dark_theme);
+        }
+    }
+
+    #[test]
+    fn modals_hide_chrome_and_fit_inside_compact_420x280_window() {
+        let make_rt = |app: RustNotesApp| {
+            let spec = AppSpec {
+                fonts: crate::ui::fonts::APP_FONTS,
+                families: crate::ui::fonts::APP_FAMILIES,
+                poll: Some(poll),
+                ..AppSpec::without_init("RustNotes", (420.0, 280.0), view)
+            };
+            let mut rt = App::new(spec)
+                .with_state(app)
+                .on_key_capture(on_key_capture)
+                .on_modifiers(on_modifiers)
+                .headless_runtime((420.0, 280.0), Env { system_dark: true, scale: 2.0 });
+            rt.frame(0.0);
+            rt
+        };
+
+        // Settings modal at 420x280: chrome hidden, single-row tab strip <= 32px, panel inside window
+        let mut settings_app = test_app();
+        scene_settings(&mut settings_app);
+        let rt = make_rt(settings_app);
+        assert!(rt.find("top-chrome-bar").is_none());
+        assert!(rt.find("bottom-chrome-bar").is_none());
+        let panel = element_info(&rt, "settings-modal-panel");
+        assert!(panel.rect[0] >= 8.0 && panel.rect[0] + panel.rect[2] <= 420.0);
+        assert!(panel.rect[1] >= 8.0 && panel.rect[1] + panel.rect[3] <= 280.0);
+        let tabs_strip = element_info(&rt, "settings-tabs-strip");
+        assert!(
+            tabs_strip.rect[3] <= 32.0,
+            "settings tab strip height {} must remain single-row (<= 32px)",
+            tabs_strip.rect[3]
+        );
+
+        // Search modal at 420x280: chrome hidden, panel inside window
+        let mut search_app = test_app();
+        scene_search(&mut search_app);
+        let rt = make_rt(search_app);
+        assert!(rt.find("top-chrome-bar").is_none());
+        assert!(rt.find("bottom-chrome-bar").is_none());
+        let sp = element_info(&rt, "search-pane-modal");
+        assert!(sp.rect[0] >= 8.0 && sp.rect[0] + sp.rect[2] <= 420.0);
+        assert!(sp.rect[1] >= 8.0 && sp.rect[1] + sp.rect[3] <= 280.0);
+
+        // Void modal at 420x280: chrome hidden, empty state mounted & panel inside window
+        let mut void_app = test_app();
+        scene_void(&mut void_app);
+        let rt = make_rt(void_app);
+        assert!(rt.find("top-chrome-bar").is_none());
+        assert!(rt.find("bottom-chrome-bar").is_none());
+        assert!(rt.find("void-empty-state").is_some());
+        let vp = element_info(&rt, "void-modal-panel");
+        assert!(vp.rect[0] >= 8.0 && vp.rect[0] + vp.rect[2] <= 420.0);
+        assert!(vp.rect[1] >= 8.0 && vp.rect[1] + vp.rect[3] <= 280.0);
+    }
+
+    #[test]
+    fn find_bar_and_replace_row_fit_cleanly_inside_420x280_window() {
+        let mut app = test_app();
+        scene_bullets(&mut app);
+        app.find_bar.open_bar(Some("her".into()));
+        app.find_bar.show_replace = true;
+        app.recompute_find_matches();
+
+        let spec = AppSpec {
+            fonts: crate::ui::fonts::APP_FONTS,
+            families: crate::ui::fonts::APP_FAMILIES,
+            poll: Some(poll),
+            ..AppSpec::without_init("RustNotes", (420.0, 280.0), view)
+        };
+        let mut rt = App::new(spec)
+            .with_state(app)
+            .on_key_capture(on_key_capture)
+            .on_modifiers(on_modifiers)
+            .headless_runtime((420.0, 280.0), Env { system_dark: true, scale: 2.0 });
+        rt.frame(0.0);
+
+        let bar = element_info(&rt, "find-bar-root");
+        assert!(bar.rect[0] >= 0.0 && bar.rect[0] + bar.rect[2] <= 420.5);
+        assert!(bar.rect[1] + bar.rect[3] <= 280.5);
+
+        let row1_keys = [
+            "find-toggle-replace",
+            FIND_INPUT_KEY,
+            "find-case",
+            "find-mode",
+            "find-prev",
+            "find-next",
+            "find-done",
+        ];
+        let rects: Vec<[f32; 4]> = row1_keys.iter().map(|k| element_info(&rt, k).rect).collect();
+        for (k, r) in row1_keys.iter().zip(&rects) {
+            assert!(
+                r[0] >= 0.0 && r[0] + r[2] <= 420.5,
+                "{k} rect {:?} overflows 420px window",
+                r
+            );
+        }
+        for pair in rects.windows(2) {
+            assert!(
+                pair[0][0] + pair[0][2] <= pair[1][0] + 0.5,
+                "find bar row 1 controls must not overlap: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    #[test]
+    fn non_overlapping_chrome_multi_image_lightbox_and_missing_copy_path() {
+        let mut app = test_app();
+        let png1 = encode_rgba_to_png(80, 50, &vec![100u8; 80 * 50 * 4]);
+        let png2 = encode_rgba_to_png(80, 50, &vec![140u8; 80 * 50 * 4]);
+        let rel1 = save_image_bytes(&app.data_dir, &png1, "png").unwrap();
+        let rel2 = save_image_bytes(&app.data_dir, &png2, "png").unwrap();
+        let p1 = crate::storage::resolve_image_path(&app.data_dir, &rel1).unwrap();
+        let p2 = crate::storage::resolve_image_path(&app.data_dir, &rel2).unwrap();
+        let id = app.ephemeral[0].id.clone();
+        app.persist_note_by_id(
+            &id,
+            &format!("Gallery\n![First]({rel1})\n![Second]({rel2})\n![Gone](images/missing-404.png)"),
+        );
+        app.sync_panes_to_notes();
+
+        let _ = app.images.get_or_load(&p1, 2.0).wait();
+        let _ = app.images.get_or_load(&p2, 2.0).wait();
+
+        let mut rt = test_runtime(app);
+        rt.enable_key_warnings();
+        rt.frame(0.1);
+
+        // Non-overlapping chrome bars strictly bracket workspace-viewport
+        let top = element_info(&rt, "top-chrome-bar");
+        let vp = element_info(&rt, "workspace-viewport");
+        let bot = element_info(&rt, "bottom-chrome-bar");
+        assert!(top.rect[1] + top.rect[3] <= vp.rect[1] + 0.5);
+        assert!(vp.rect[1] + vp.rect[3] <= bot.rect[1] + 0.5);
+        assert_eq!(rt.state.active_note_image_count(), 3);
+
+        // Missing image card exposes Copy Path action
+        assert!(rt.find("img-missing-copy-path-primary-2").is_some());
+        rt.click("img-missing-copy-path-primary-2");
+        rt.frame(0.15);
+        assert_eq!(
+            rt.state.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("Copied image path")
+        );
+
+        // Inline Expand button opens lightbox with Prev/Next navigation and zoom controls
+        rt.click("img-expand-primary-0");
+        rt.frame(0.2);
+        assert!(rt.find("image-lightbox-panel").is_some());
+        assert!(rt.find("lightbox-zoom-in").is_some());
+        assert!(rt.find("lightbox-zoom-out").is_some());
+        assert!(rt.find("lightbox-prev").is_some());
+        assert!(rt.find("lightbox-next").is_some());
+        assert_eq!(rt.state.lightbox_position(), Some((0, 3)));
+
+        rt.click("lightbox-next");
+        rt.frame(0.25);
+        assert_eq!(rt.state.lightbox_position(), Some((1, 3)));
+        assert_eq!(
+            rt.state.lightbox_image.as_ref().map(|l| l.alt.as_str()),
+            Some("Second")
+        );
+
+        rt.click("lightbox-prev");
+        rt.frame(0.3);
+        assert_eq!(rt.state.lightbox_position(), Some((0, 3)));
+
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+        let _ = std::fs::remove_dir_all(&rt.state.data_dir);
+    }
+
+    #[test]
+    fn settings_overflow_chevron_void_light_mode_and_split_active_pill() {
+        // 1. Narrow settings window exposes right-edge overflow chevron and cycles tabs
+        let mut app = test_app();
+        app.open_settings();
+        app.settings_ui.tab = SettingsTab::Appearance;
+        let spec = AppSpec {
+            fonts: crate::ui::fonts::APP_FONTS,
+            families: crate::ui::fonts::APP_FAMILIES,
+            poll: Some(poll),
+            ..AppSpec::without_init("RustNotes", (420.0, 280.0), view)
+        };
+        let mut rt = App::new(spec)
+            .with_state(app)
+            .on_key_capture(on_key_capture)
+            .on_modifiers(on_modifiers)
+            .headless_runtime((420.0, 280.0), Env { system_dark: false, scale: 2.0 });
+        rt.frame(0.05);
+        assert!(rt.find("settings-tabs-next").is_some());
+        rt.click("settings-tabs-next");
+        rt.frame(0.1);
+        assert_eq!(rt.state.settings_ui.tab, SettingsTab::Editor);
+        let _ = std::fs::remove_dir_all(&rt.state.data_dir);
+
+        // 2. Void modal renders cleanly in light mode with dialog + backdrop labels
+        let mut app2 = test_app();
+        app2.settings.color_mode = ColorMode::Light;
+        app2.open_void_modal();
+        let spec2 = AppSpec {
+            fonts: crate::ui::fonts::APP_FONTS,
+            families: crate::ui::fonts::APP_FAMILIES,
+            poll: Some(poll),
+            ..AppSpec::without_init("RustNotes", (960.0, 680.0), view)
+        };
+        let mut rt2 = App::new(spec2)
+            .with_state(app2)
+            .on_key_capture(on_key_capture)
+            .on_modifiers(on_modifiers)
+            .headless_runtime((960.0, 680.0), Env { system_dark: false, scale: 2.0 });
+        rt2.frame(0.05);
+        assert!(rt2.find("void-modal-panel").is_some());
+        assert!(rt2.find("void-close-btn").is_some());
+        let _ = std::fs::remove_dir_all(&rt2.state.data_dir);
     }
 }

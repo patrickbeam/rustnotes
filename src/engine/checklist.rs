@@ -1,6 +1,7 @@
 use crate::domain::settings::{CheckedItemAction, ListStyle, Settings};
 use crate::engine::markdown::{
-    classify_line, find_code_fence_blocks_detailed, CodeFenceBlock, LineKind,
+    classify_line, find_code_fence_blocks_detailed, CodeFenceBlock, LineKind, ParsedDocument,
+    ParsedLine,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,14 +68,6 @@ fn split_indent(line: &str) -> (usize, &str, &str) {
     (level, &line[..i], &line[i..])
 }
 
-fn is_heading_rest(rest: &str) -> bool {
-    matches!(classify_line(rest), LineKind::Heading(_))
-}
-
-fn is_comment_rest(rest: &str) -> bool {
-    rest.starts_with("//")
-}
-
 fn is_non_list_rest(rest: &str) -> bool {
     rest.trim().is_empty()
         || matches!(
@@ -84,6 +77,9 @@ fn is_non_list_rest(rest: &str) -> bool {
                 | LineKind::BlockQuote
                 | LineKind::HorizontalRule
                 | LineKind::CodeFence
+                | LineKind::TableHeader
+                | LineKind::TableDelimiter
+                | LineKind::TableRow
         )
 }
 
@@ -211,52 +207,200 @@ pub(crate) fn format_numbered_label(number: usize, indent_level: usize) -> Strin
     }
 }
 
+/// Parse a single non-fence, non-code line when neither the old nor new line participates in
+/// numbered list sequencing. Returns `None` if numbered list state might be affected (caller
+/// should fall back to a full `parse_list_lines_with_fences`).
+pub(crate) fn parse_single_non_numbered_list_line(
+    clean_line: &str,
+    line_index: usize,
+    is_list_keyword: bool,
+    settings: &Settings,
+) -> Option<ParsedListLine> {
+    if is_list_keyword && line_index == 0 {
+        return None;
+    }
+    let (indent_level, _indent, rest) = split_indent(clean_line);
+    let rest_kind = classify_line(rest);
+    if rest_kind == LineKind::CodeFence {
+        return None;
+    }
+    let is_comment = rest_kind == LineKind::Comment;
+    let is_heading = matches!(rest_kind, LineKind::Heading(_));
+    if rest.trim().is_empty() || rest_kind != LineKind::Normal {
+        return Some(ParsedListLine {
+            line_index,
+            indent_level,
+            marker: None,
+            text: rest.to_string(),
+            is_comment,
+            is_heading,
+        });
+    }
+
+    if let Some(raw) = parse_raw_marker(rest) {
+        match raw.kind {
+            RawMarkerKind::Checkbox { checked, .. }
+                if settings.auto_checkboxes || is_list_keyword =>
+            {
+                return Some(ParsedListLine {
+                    line_index,
+                    indent_level,
+                    marker: Some(LineMarkerKind::Checkbox { checked }),
+                    text: raw.text.to_string(),
+                    is_comment,
+                    is_heading,
+                });
+            }
+            RawMarkerKind::Bullet if settings.auto_bullets || is_list_keyword => {
+                return Some(ParsedListLine {
+                    line_index,
+                    indent_level,
+                    marker: Some(LineMarkerKind::Bullet),
+                    text: raw.text.to_string(),
+                    is_comment,
+                    is_heading,
+                });
+            }
+            RawMarkerKind::Numbered { .. } if settings.auto_numbered_lists || is_list_keyword => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+
+    if is_list_keyword {
+        let marker = match settings.default_list_style {
+            ListStyle::Checkboxes => LineMarkerKind::Checkbox { checked: false },
+            ListStyle::Bullets => LineMarkerKind::Bullet,
+            ListStyle::Numbered => return None,
+        };
+        Some(ParsedListLine {
+            line_index,
+            indent_level,
+            marker: Some(marker),
+            text: rest.to_string(),
+            is_comment,
+            is_heading,
+        })
+    } else {
+        Some(ParsedListLine {
+            line_index,
+            indent_level,
+            marker: None,
+            text: rest.to_string(),
+            is_comment,
+            is_heading,
+        })
+    }
+}
+
 pub fn parse_list_lines(
     content: &str,
     is_list_keyword: bool,
     is_code_keyword: bool,
     settings: &Settings,
 ) -> Vec<ParsedListLine> {
-    let lines = split_lines(content);
+    if content.is_empty() {
+        return Vec::new();
+    }
     let fences = if is_code_keyword {
         Vec::new()
     } else {
         find_code_fence_blocks_detailed(content)
     };
-    let mut out = Vec::with_capacity(lines.len());
-    let mut implicit_num_stack: Vec<(usize, usize)> = Vec::new();
+    parse_list_lines_with_fences(content, is_list_keyword, is_code_keyword, settings, &fences)
+}
 
-    for (line_index, line) in lines.into_iter().enumerate() {
+pub fn parse_list_lines_with_doc(
+    content: &str,
+    is_list_keyword: bool,
+    is_code_keyword: bool,
+    settings: &Settings,
+    doc: &ParsedDocument,
+) -> Vec<ParsedListLine> {
+    parse_list_lines_internal(
+        content,
+        is_list_keyword,
+        is_code_keyword,
+        settings,
+        &doc.fences,
+        Some(&doc.lines),
+    )
+}
+
+pub fn parse_list_lines_with_fences(
+    content: &str,
+    is_list_keyword: bool,
+    is_code_keyword: bool,
+    settings: &Settings,
+    fences: &[CodeFenceBlock],
+) -> Vec<ParsedListLine> {
+    parse_list_lines_internal(
+        content,
+        is_list_keyword,
+        is_code_keyword,
+        settings,
+        fences,
+        None,
+    )
+}
+
+fn parse_list_lines_internal(
+    content: &str,
+    is_list_keyword: bool,
+    is_code_keyword: bool,
+    settings: &Settings,
+    fences: &[CodeFenceBlock],
+    doc_lines: Option<&[ParsedLine]>,
+) -> Vec<ParsedListLine> {
+    if content.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut implicit_num_stack: Vec<(usize, usize)> = Vec::new();
+    let mut fence_cursor = 0usize;
+
+    for (line_index, raw_line) in content.split('\n').enumerate() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let (indent_level, _indent, rest) = split_indent(line);
-        let is_comment = is_comment_rest(rest);
-        let is_heading = is_heading_rest(rest);
 
         if is_code_keyword {
+            let rest_kind = classify_line(rest);
             out.push(ParsedListLine {
                 line_index,
                 indent_level,
                 marker: None,
                 text: rest.to_string(),
-                is_comment,
-                is_heading,
+                is_comment: rest_kind == LineKind::Comment,
+                is_heading: matches!(rest_kind, LineKind::Heading(_)),
             });
             continue;
         }
 
         if is_list_keyword && line_index == 0 {
             implicit_num_stack.clear();
+            let rest_kind = classify_line(rest);
             out.push(ParsedListLine {
                 line_index,
                 indent_level,
                 marker: None,
                 text: rest.to_string(),
-                is_comment,
-                is_heading,
+                is_comment: rest_kind == LineKind::Comment,
+                is_heading: matches!(rest_kind, LineKind::Heading(_)),
             });
             continue;
         }
 
-        if is_line_in_code_fence(&fences, line_index) {
+        while fence_cursor < fences.len() && fences[fence_cursor].end_line < line_index {
+            fence_cursor += 1;
+        }
+        let in_fence = fence_cursor < fences.len()
+            && line_index >= fences[fence_cursor].start_line
+            && line_index <= fences[fence_cursor].end_line;
+        let is_table_line = doc_lines
+            .and_then(|lines| lines.get(line_index))
+            .is_some_and(|l| l.kind.is_table());
+        if in_fence || is_table_line {
             implicit_num_stack.clear();
             out.push(ParsedListLine {
                 line_index,
@@ -269,7 +413,10 @@ pub fn parse_list_lines(
             continue;
         }
 
-        if is_non_list_rest(rest) {
+        let rest_kind = classify_line(rest);
+        let is_comment = rest_kind == LineKind::Comment;
+        let is_heading = matches!(rest_kind, LineKind::Heading(_));
+        if rest.trim().is_empty() || rest_kind != LineKind::Normal {
             implicit_num_stack.clear();
             out.push(ParsedListLine {
                 line_index,
@@ -641,7 +788,16 @@ pub fn handle_enter_in_list(
     let is_numbered = matches!(raw.kind, RawMarkerKind::Numbered { .. });
 
     if raw.text.trim().is_empty() {
-        lines[line_index] = String::new();
+        if !indent.is_empty() {
+            let outdented_indent = indent
+                .strip_prefix('\t')
+                .or_else(|| indent.strip_prefix("  "))
+                .or_else(|| indent.strip_prefix(' '))
+                .unwrap_or("");
+            lines[line_index] = format!("{outdented_indent}{}", raw.prefix);
+        } else {
+            lines[line_index] = String::new();
+        }
         let joined = lines.join("\n");
         return Some(if is_numbered {
             renumber_lists(&joined)
@@ -710,8 +866,9 @@ pub fn renumber_lists(content: &str) -> String {
                 top.1 += 1;
                 n
             } else {
-                stack.push((indent_level, number + 1));
-                number
+                let start = if !stack.is_empty() { 1 } else { number };
+                stack.push((indent_level, start + 1));
+                start
             };
             out.push(format!("{indent}{assigned}. {text}"));
         } else {
@@ -1122,6 +1279,47 @@ mod tests {
         assert_eq!(
             toggle_check_lines("[] a\n[] b\n[] c", 0, 1, false, &settings),
             "[] c\n[x] a\n[x] b"
+        );
+    }
+
+    #[test]
+    fn enter_on_empty_nested_list_outdents_one_level_and_renumbers() {
+        let settings = Settings::default();
+        assert_eq!(
+            handle_enter_in_list("- parent\n  - ", 1, false, &settings).as_deref(),
+            Some("- parent\n- ")
+        );
+        assert_eq!(
+            handle_enter_in_list("- parent\n    - ", 1, false, &settings).as_deref(),
+            Some("- parent\n  - ")
+        );
+        assert_eq!(
+            handle_enter_in_list("- [ ] parent\n  - [ ] ", 1, false, &settings).as_deref(),
+            Some("- [ ] parent\n- [ ] ")
+        );
+        assert_eq!(
+            handle_enter_in_list("1. parent\n  1. \n2. next", 1, false, &settings).as_deref(),
+            Some("1. parent\n2. \n3. next")
+        );
+        assert_eq!(
+            handle_enter_in_list("- a\n- \nNext", 1, false, &settings).as_deref(),
+            Some("- a\n\nNext")
+        );
+    }
+
+    #[test]
+    fn renumber_lists_resets_nested_sublist_start_to_one() {
+        assert_eq!(
+            renumber_lists("1. A\n  2. B\n3. C"),
+            "1. A\n  1. B\n2. C"
+        );
+        assert_eq!(
+            renumber_lists("1. A\n1. B\n2. C"),
+            "1. A\n2. B\n3. C"
+        );
+        assert_eq!(
+            renumber_lists("1. A\n  3. B\n  9. C\n2. D\n  4. E"),
+            "1. A\n  1. B\n  2. C\n2. D\n  1. E"
         );
     }
 }

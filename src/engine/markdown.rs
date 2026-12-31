@@ -10,6 +10,121 @@ pub enum LineKind {
     CodeBlockBody,
     BlockQuote,
     HorizontalRule,
+    TableHeader,
+    TableDelimiter,
+    TableRow,
+}
+
+impl LineKind {
+    pub fn is_table(self) -> bool {
+        matches!(
+            self,
+            LineKind::TableHeader | LineKind::TableDelimiter | LineKind::TableRow
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableRowPipes {
+    pub leading_pipe: Option<usize>,
+    pub trailing_pipe: Option<usize>,
+    pub cell_count: usize,
+}
+
+fn is_escaped_byte(bytes: &[u8], idx: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut k = idx;
+    while k > 0 && bytes[k - 1] == b'\\' {
+        backslashes += 1;
+        k -= 1;
+    }
+    backslashes % 2 == 1
+}
+
+/// Inspect a clean (no `\r`/`\n`) line for GFM pipe-table structure.
+/// Appends byte offsets (relative to line start) of unescaped internal column
+/// separator `|` characters into `inner_pipes` (after clearing it).
+pub(crate) fn parse_table_row_pipes_into(
+    clean_line: &str,
+    inner_pipes: &mut Vec<usize>,
+) -> Option<TableRowPipes> {
+    inner_pipes.clear();
+    if !clean_line.contains('|') {
+        return None;
+    }
+    let bytes = clean_line.as_bytes();
+    let t_start = clean_line.len() - clean_line.trim_start().len();
+    let trimmed = clean_line[t_start..].trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let t_end = t_start + trimmed.len();
+
+    let leading_pipe = if bytes[t_start] == b'|' {
+        Some(t_start)
+    } else {
+        None
+    };
+    let inner_start = leading_pipe.map_or(t_start, |p| p + 1);
+
+    let trailing_pipe =
+        if t_end > inner_start && bytes[t_end - 1] == b'|' && !is_escaped_byte(bytes, t_end - 1) {
+            Some(t_end - 1)
+        } else {
+            None
+        };
+    let inner_end = trailing_pipe.unwrap_or(t_end);
+
+    for i in inner_start..inner_end {
+        if bytes[i] == b'|' && !is_escaped_byte(bytes, i) {
+            inner_pipes.push(i);
+        }
+    }
+
+    if leading_pipe.is_none() && trailing_pipe.is_none() && inner_pipes.is_empty() {
+        return None;
+    }
+    // Reject degenerate single `|` or empty `||`
+    if inner_pipes.is_empty() && inner_start >= inner_end {
+        return None;
+    }
+
+    Some(TableRowPipes {
+        leading_pipe,
+        trailing_pipe,
+        cell_count: inner_pipes.len() + 1,
+    })
+}
+
+fn is_table_delimiter_cell(cell: &str) -> bool {
+    let trimmed = cell.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let s = trimmed.strip_prefix(':').unwrap_or(trimmed);
+    let s = s.strip_suffix(':').unwrap_or(s);
+    !s.is_empty() && s.bytes().all(|b| b == b'-')
+}
+
+fn parse_table_delimiter_row(clean_line: &str, pipe_buf: &mut Vec<usize>) -> Option<usize> {
+    let pipes = parse_table_row_pipes_into(clean_line, pipe_buf)?;
+    let t_start = clean_line.len() - clean_line.trim_start().len();
+    let trimmed = clean_line[t_start..].trim_end();
+    let t_end = t_start + trimmed.len();
+    let inner_start = pipes.leading_pipe.map_or(t_start, |p| p + 1);
+    let inner_end = pipes.trailing_pipe.unwrap_or(t_end);
+
+    let mut cell_start = inner_start;
+    for &pipe_idx in pipe_buf.iter() {
+        if !is_table_delimiter_cell(&clean_line[cell_start..pipe_idx]) {
+            return None;
+        }
+        cell_start = pipe_idx + 1;
+    }
+    if !is_table_delimiter_cell(&clean_line[cell_start..inner_end]) {
+        return None;
+    }
+    Some(pipes.cell_count)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,7 +255,7 @@ fn parse_heading_prefix(clean_line: &str) -> Option<(u8, usize)> {
     }
 }
 
-fn blockquote_prefix_len(clean_line: &str) -> Option<usize> {
+pub(crate) fn blockquote_prefix_len(clean_line: &str) -> Option<usize> {
     let bytes = clean_line.as_bytes();
     let mut i = 0;
     while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
@@ -202,6 +317,35 @@ fn horizontal_rule_range(clean_line: &str) -> Option<Range<usize>> {
     } else {
         None
     }
+}
+
+pub(crate) fn classify_non_fence_line(
+    clean_line: &str,
+    line_start: usize,
+    clean_end: usize,
+) -> Option<(LineKind, Option<Range<usize>>, usize)> {
+    if parse_fence_opener(clean_line).is_some() {
+        return None;
+    }
+    let trimmed = clean_line.trim_start();
+    let classified = if trimmed.starts_with("//") {
+        (LineKind::Comment, None, line_start)
+    } else if let Some((lvl, pref_len)) = parse_heading_prefix(clean_line) {
+        let p_end = line_start + pref_len;
+        (LineKind::Heading(lvl), Some(line_start..p_end), p_end)
+    } else if let Some(pref_len) = blockquote_prefix_len(clean_line) {
+        let p_end = line_start + pref_len;
+        (LineKind::BlockQuote, Some(line_start..p_end), p_end)
+    } else if let Some(hr_rel) = horizontal_rule_range(clean_line) {
+        (
+            LineKind::HorizontalRule,
+            Some((line_start + hr_rel.start)..(line_start + hr_rel.end)),
+            clean_end,
+        )
+    } else {
+        (LineKind::Normal, None, line_start)
+    };
+    Some(classified)
 }
 
 pub fn classify_line(line: &str) -> LineKind {
@@ -333,13 +477,54 @@ struct OpenLinkFrame {
     max_child_end: usize,
 }
 
+fn needs_inline_markdown_parse(slice: &str) -> bool {
+    let bytes = slice.as_bytes();
+    let mut non_intraword_underscores = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'*' | b'~' | b'`' | b'[' | b'<' | b'\\' => return true,
+            b'_' => {
+                let prev_alnum = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+                let next_alnum = i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphanumeric();
+                if !(prev_alnum && next_alnum) {
+                    non_intraword_underscores += 1;
+                    if non_intraword_underscores >= 2 {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 pub fn parse_inline_slice(
     slice: &str,
     base_offset: usize,
     line_index: usize,
 ) -> InlineParseResult {
+    let mut buf = String::new();
+    parse_inline_slice_with_buf(slice, base_offset, line_index, &mut buf)
+}
+
+pub(crate) fn parse_inline_slice_with_buf(
+    slice: &str,
+    base_offset: usize,
+    line_index: usize,
+    buf: &mut String,
+) -> InlineParseResult {
     let mut result = InlineParseResult::default();
     if slice.is_empty() {
+        return result;
+    }
+
+    if !needs_inline_markdown_parse(slice) {
+        result.spans.push(StyledSpan {
+            range: base_offset..(base_offset + slice.len()),
+            text: slice.to_string(),
+            style: InlineStyle::default(),
+        });
         return result;
     }
 
@@ -348,7 +533,11 @@ pub fn parse_inline_slice(
     let prefix_len = PREFIX.len();
     let slice_end_in_buf = prefix_len + slice.len();
 
-    let mut buf = String::with_capacity(prefix_len + slice.len() + SUFFIX.len());
+    buf.clear();
+    let needed = prefix_len + slice.len() + SUFFIX.len();
+    if buf.capacity() < needed {
+        buf.reserve(needed - buf.capacity());
+    }
     buf.push_str(PREFIX);
     buf.push_str(slice);
     buf.push_str(SUFFIX);
@@ -385,7 +574,7 @@ pub fn parse_inline_slice(
     };
 
     let options = Options::ENABLE_STRIKETHROUGH;
-    let parser = Parser::new_ext(&buf, options).into_offset_iter();
+    let parser = Parser::new_ext(buf.as_str(), options).into_offset_iter();
 
     for (event, raw_range) in parser {
         match event {
@@ -924,14 +1113,62 @@ pub fn parse_document(
         b.body_end_byte = last_body_end.max(b.body_start_byte);
     }
 
-    // Pass 2: Inline markdown parsing for Normal / Heading / BlockQuote body slices
+    // Pass 1.5: GFM pipe-table detection on Normal lines outside fenced code blocks
+    if !is_code_note && doc.lines.len() >= 2 {
+        let mut pipe_buf = Vec::new();
+        let mut i = usize::from(skip_first_line);
+        while i + 1 < doc.lines.len() {
+            if doc.lines[i].kind != LineKind::Normal || doc.lines[i + 1].kind != LineKind::Normal {
+                i += 1;
+                continue;
+            }
+            let delim_slice = &content[doc.lines[i + 1].range.clone()];
+            if !delim_slice.contains('|') || !delim_slice.contains('-') {
+                i += 1;
+                continue;
+            }
+            let Some(delim_cols) = parse_table_delimiter_row(delim_slice, &mut pipe_buf) else {
+                i += 1;
+                continue;
+            };
+            let header_slice = &content[doc.lines[i].range.clone()];
+            let Some(header_pipes) = parse_table_row_pipes_into(header_slice, &mut pipe_buf) else {
+                i += 1;
+                continue;
+            };
+            if header_pipes.cell_count != delim_cols {
+                i += 1;
+                continue;
+            }
+
+            doc.lines[i].kind = LineKind::TableHeader;
+            doc.lines[i + 1].kind = LineKind::TableDelimiter;
+            let mut j = i + 2;
+            while j < doc.lines.len() && doc.lines[j].kind == LineKind::Normal {
+                let row_slice = &content[doc.lines[j].range.clone()];
+                if parse_table_row_pipes_into(row_slice, &mut pipe_buf).is_none() {
+                    break;
+                }
+                doc.lines[j].kind = LineKind::TableRow;
+                j += 1;
+            }
+            i = j;
+        }
+    }
+
+    // Pass 2: Inline markdown parsing for Normal / Heading / BlockQuote / TableHeader / TableRow body slices
+    let mut inline_buf = String::with_capacity(256);
     for line in &doc.lines {
         if line.line_index == 0 && skip_first_line {
             continue;
         }
         if !matches!(
             line.kind,
-            LineKind::Normal | LineKind::Heading(_) | LineKind::BlockQuote
+            LineKind::Normal
+                | LineKind::Heading(_)
+                | LineKind::BlockQuote
+                | LineKind::TableHeader
+                | LineKind::TableRow
         ) {
             continue;
         }
@@ -939,7 +1176,8 @@ pub fn parse_document(
             continue;
         }
         let body_slice = &content[line.body_start..line.range.end];
-        let parsed = parse_inline_slice(body_slice, line.body_start, line.line_index);
+        let parsed =
+            parse_inline_slice_with_buf(body_slice, line.body_start, line.line_index, &mut inline_buf);
         doc.inline_spans.extend(parsed.spans);
         doc.conceal_groups.extend(parsed.conceal_groups);
         doc.links.extend(parsed.links);
@@ -1831,5 +2069,133 @@ mod tests {
             &text[doc.images[1].full_range.clone()],
             "![`code` alt](<images/with spaces.png>)"
         );
+    }
+
+    #[test]
+    fn inline_fast_path_skips_only_truly_plain_slices() {
+        // Plain prose and intraword underscores (e.g. math variables) skip pulldown-cmark
+        for plain in [
+            "Plain prose with numbers 12345 and punctuation.,:;?!",
+            "cost_0: sprint_cost + 25 =",
+            "single_underscore here",
+            "a_b_c_d",
+        ] {
+            assert!(!needs_inline_markdown_parse(plain), "expected fast path for {plain:?}");
+            let res = parse_inline_slice(plain, 0, 0);
+            assert_eq!(res.spans.len(), 1);
+            assert_eq!(res.spans[0].style, InlineStyle::default());
+            assert_eq!(res.spans[0].text, plain);
+            assert!(res.links.is_empty());
+            assert!(res.images.is_empty());
+        }
+
+        // Real markdown emphasis, underline, strike, code, links, escapes must invoke parser
+        for styled in [
+            "**bold**",
+            "*italic*",
+            "_italic_",
+            "__underlined__",
+            "~~strike~~",
+            "`code`",
+            "[link](https://example.com)",
+            "escaped \\*star\\*",
+            "![alt](images/a.png)",
+            "foo _bar_ baz",
+        ] {
+            assert!(needs_inline_markdown_parse(styled), "expected parser for {styled:?}");
+        }
+    }
+
+    #[test]
+    fn parses_gfm_pipe_tables_with_alignments_and_inline_styles() {
+        let text = concat!(
+            "| Feature | Status | Score |\n",
+            "| :--- | :---: | ---: |\n",
+            "| **Bold** | *italic* | `code` |\n",
+            "| [Docs](https://example.com) | ~~old~~ | a \\| b |\n",
+            "\n",
+            "ColA | ColB\n",
+            "--- | ---:\n",
+            "val1 | val2\n",
+            "Plain paragraph stops table\n",
+            "| OnlyHeader |\n",
+            "| --- |\n",
+        );
+
+        let doc = parse_document(text, false, false);
+        assert_eq!(doc.lines[0].kind, LineKind::TableHeader);
+        assert_eq!(doc.lines[1].kind, LineKind::TableDelimiter);
+        assert_eq!(doc.lines[2].kind, LineKind::TableRow);
+        assert_eq!(doc.lines[3].kind, LineKind::TableRow);
+        assert_eq!(doc.lines[4].kind, LineKind::Normal);
+        assert_eq!(doc.lines[5].kind, LineKind::TableHeader);
+        assert_eq!(doc.lines[6].kind, LineKind::TableDelimiter);
+        assert_eq!(doc.lines[7].kind, LineKind::TableRow);
+        assert_eq!(doc.lines[8].kind, LineKind::Normal);
+        assert_eq!(doc.lines[9].kind, LineKind::TableHeader);
+        assert_eq!(doc.lines[10].kind, LineKind::TableDelimiter);
+
+        // Inline styles inside table rows parse cleanly
+        assert!(doc.inline_spans.iter().any(|s| s.text == "Bold" && s.style.bold));
+        assert!(doc.inline_spans.iter().any(|s| s.text == "italic" && s.style.italic));
+        assert!(doc.inline_spans.iter().any(|s| s.text == "code" && s.style.inline_code));
+        assert!(doc.inline_spans.iter().any(|s| s.text == "old" && s.style.strikethrough));
+        assert_eq!(doc.links.len(), 1);
+        assert_eq!(doc.links[0].url, "https://example.com");
+        assert_eq!(doc.inline_code_spans.len(), 1);
+
+        // Delimiter lines must NOT have inline spans or conceal groups
+        let delim1 = &doc.lines[1].range;
+        assert!(
+            !doc.inline_spans
+                .iter()
+                .any(|s| s.range.start >= delim1.start && s.range.end <= delim1.end),
+            "TableDelimiter must not produce inline spans"
+        );
+        assert!(
+            !doc.conceal_groups.iter().any(|g| g.line_index == 1),
+            "TableDelimiter must not produce conceal groups"
+        );
+    }
+
+    #[test]
+    fn ignores_invalid_tables_code_fences_and_code_notes() {
+        // Tables inside fenced code blocks stay CodeBlockBody
+        let fenced = "```md\n| a | b |\n| --- | --- |\n| 1 | 2 |\n```\n~~~txt\na | b\n--- | ---\n~~~";
+        let doc = parse_document(fenced, false, false);
+        assert_eq!(doc.lines[1].kind, LineKind::CodeBlockBody);
+        assert_eq!(doc.lines[2].kind, LineKind::CodeBlockBody);
+        assert_eq!(doc.lines[3].kind, LineKind::CodeBlockBody);
+        assert_eq!(doc.lines[6].kind, LineKind::CodeBlockBody);
+        assert_eq!(doc.lines[7].kind, LineKind::CodeBlockBody);
+
+        // Code note skips table parsing
+        let code_note = "code: md\n| a | b |\n| --- | --- |\n| 1 | 2 |";
+        let code_doc = parse_document(code_note, true, true);
+        assert!(code_doc.lines[1..].iter().all(|l| l.kind == LineKind::CodeBlockBody));
+
+        // Mismatched column counts and invalid delimiters stay Normal
+        let invalid = concat!(
+            "| a | b |\n",
+            "| --- | --- | --- |\n",
+            "\n",
+            "| a | b |\n",
+            "| : | --- |\n",
+            "\n",
+            "||\n",
+            "| --- |\n",
+        );
+        let inv_doc = parse_document(invalid, false, false);
+        assert!(
+            inv_doc.lines.iter().all(|l| !l.kind.is_table()),
+            "invalid tables must not be classified as table lines: {:?}",
+            inv_doc.lines.iter().map(|l| l.kind).collect::<Vec<_>>()
+        );
+
+        // Header on skipped line 0 is not treated as table header
+        let kw = "math: a | b\n--- | ---\n1 | 2";
+        let kw_doc = parse_document(kw, true, false);
+        assert_eq!(kw_doc.lines[0].kind, LineKind::Normal);
+        assert_eq!(kw_doc.lines[1].kind, LineKind::Normal);
     }
 }

@@ -189,7 +189,9 @@ pub fn view_slot_bar(
     Some(
         row()
             .key("slot-bar-anchor")
-            .pin(Some(0.0), None, Some(0.0), Some(14.0))
+            .w_full()
+            .py(4.0)
+            .shrink_by(0.0)
             .justify_center()
             .child(pill),
     )

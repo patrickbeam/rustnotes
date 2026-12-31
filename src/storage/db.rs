@@ -37,7 +37,8 @@ impl NoteStore {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA busy_timeout = 5000;",
+             PRAGMA busy_timeout = 5000;
+             PRAGMA mmap_size = 67108864;",
         )?;
         let mut store = Self {
             conn,
@@ -63,7 +64,10 @@ impl NoteStore {
 
     fn init(&mut self) -> Result<(), StoreError> {
         self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS notes (
+            "PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -16000;
+
+            CREATE TABLE IF NOT EXISTS notes (
                 id TEXT PRIMARY KEY,
                 slot_index INTEGER UNIQUE,
                 content TEXT NOT NULL,
@@ -74,6 +78,8 @@ impl NoteStore {
             );
             CREATE INDEX IF NOT EXISTS idx_notes_ephemeral_order
                 ON notes (stack_order DESC) WHERE slot_index IS NULL;
+            CREATE INDEX IF NOT EXISTS idx_notes_ephemeral_updated_at
+                ON notes (updated_at) WHERE slot_index IS NULL;
 
             CREATE TABLE IF NOT EXISTS the_void (
                 id TEXT PRIMARY KEY,
@@ -101,44 +107,112 @@ impl NoteStore {
             CREATE TABLE IF NOT EXISTS meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
-            );",
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
+                title,
+                content,
+                tokenize='unicode61 remove_diacritics 2'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS notes_fts_ai AFTER INSERT ON notes BEGIN
+                INSERT INTO notes_fts(rowid, title, content)
+                VALUES (
+                    NEW.rowid,
+                    CASE
+                        WHEN instr(ltrim(NEW.content, char(10) || char(13) || ' ' || char(9)), char(10)) > 0
+                        THEN substr(
+                            ltrim(NEW.content, char(10) || char(13) || ' ' || char(9)),
+                            1,
+                            instr(ltrim(NEW.content, char(10) || char(13) || ' ' || char(9)), char(10)) - 1
+                        )
+                        ELSE ltrim(NEW.content, char(10) || char(13) || ' ' || char(9))
+                    END,
+                    NEW.content
+                );
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS notes_fts_ad AFTER DELETE ON notes BEGIN
+                DELETE FROM notes_fts WHERE rowid = OLD.rowid;
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS notes_fts_au AFTER UPDATE OF content ON notes BEGIN
+                DELETE FROM notes_fts WHERE rowid = OLD.rowid;
+                INSERT INTO notes_fts(rowid, title, content)
+                VALUES (
+                    NEW.rowid,
+                    CASE
+                        WHEN instr(ltrim(NEW.content, char(10) || char(13) || ' ' || char(9)), char(10)) > 0
+                        THEN substr(
+                            ltrim(NEW.content, char(10) || char(13) || ' ' || char(9)),
+                            1,
+                            instr(ltrim(NEW.content, char(10) || char(13) || ' ' || char(9)), char(10)) - 1
+                        )
+                        ELSE ltrim(NEW.content, char(10) || char(13) || ' ' || char(9))
+                    END,
+                    NEW.content
+                );
+            END;",
         )?;
+
+        let mut valid_slots = 0usize;
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT slot_index FROM notes WHERE slot_index IS NOT NULL")?;
+            let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+            for row in rows {
+                let slot_raw = row?;
+                if u8::try_from(slot_raw).ok().and_then(SlotIndex::new).is_some() {
+                    valid_slots += 1;
+                }
+            }
+        }
+
+        let (ephemeral_count, notes_count, fts_count): (i64, i64, i64) = self.conn.query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM notes WHERE slot_index IS NULL),
+                (SELECT COUNT(*) FROM notes),
+                (SELECT COUNT(*) FROM notes_fts)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+
+        if valid_slots == SlotIndex::ALL.len() && ephemeral_count > 0 && notes_count == fts_count {
+            return Ok(());
+        }
 
         let tx = self.conn.transaction()?;
         let now = format_ts(Utc::now());
 
-        for slot in SlotIndex::ALL {
-            let exists: bool = tx
-                .query_row(
-                    "SELECT 1 FROM notes WHERE slot_index = ?1",
-                    params![slot.get() as i64],
-                    |_| Ok(true),
-                )
-                .optional()?
-                .unwrap_or(false);
+        if valid_slots != SlotIndex::ALL.len() {
+            for slot in SlotIndex::ALL {
+                let exists: bool = tx
+                    .query_row(
+                        "SELECT 1 FROM notes WHERE slot_index = ?1",
+                        params![slot.get() as i64],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
 
-            if !exists {
-                let id = NoteId::new();
-                tx.execute(
-                    "INSERT INTO notes (id, slot_index, content, stack_order, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![
-                        id.as_str(),
-                        slot.get() as i64,
-                        slot.default_title(),
-                        slot.get() as i64,
-                        &now,
-                        &now
-                    ],
-                )?;
+                if !exists {
+                    let id = NoteId::new();
+                    tx.execute(
+                        "INSERT INTO notes (id, slot_index, content, stack_order, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            id.as_str(),
+                            slot.get() as i64,
+                            slot.default_title(),
+                            slot.get() as i64,
+                            &now,
+                            &now
+                        ],
+                    )?;
+                }
             }
         }
-
-        let ephemeral_count: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM notes WHERE slot_index IS NULL",
-            [],
-            |row| row.get(0),
-        )?;
 
         if ephemeral_count == 0 {
             let id = NoteId::new();
@@ -146,6 +220,32 @@ impl NoteStore {
                 "INSERT INTO notes (id, slot_index, content, stack_order, created_at, updated_at)
                  VALUES (?1, NULL, '', 1, ?2, ?3)",
                 params![id.as_str(), &now, &now],
+            )?;
+        }
+
+        let (final_notes_count, final_fts_count): (i64, i64) = tx.query_row(
+            "SELECT (SELECT COUNT(*) FROM notes), (SELECT COUNT(*) FROM notes_fts)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if final_notes_count != final_fts_count {
+            tx.execute("DELETE FROM notes_fts", [])?;
+            tx.execute(
+                "INSERT INTO notes_fts(rowid, title, content)
+                 SELECT
+                     rowid,
+                     CASE
+                         WHEN instr(ltrim(content, char(10) || char(13) || ' ' || char(9)), char(10)) > 0
+                         THEN substr(
+                             ltrim(content, char(10) || char(13) || ' ' || char(9)),
+                             1,
+                             instr(ltrim(content, char(10) || char(13) || ' ' || char(9)), char(10)) - 1
+                         )
+                         ELSE ltrim(content, char(10) || char(13) || ' ' || char(9))
+                     END,
+                     content
+                 FROM notes",
+                [],
             )?;
         }
 
@@ -484,25 +584,44 @@ impl NoteStore {
     }
 
     pub fn expire_unmodified_before(&mut self, cutoff: DateTime<Utc>) -> Result<usize, StoreError> {
-        let tx = self.conn.transaction()?;
+        // Any RFC3339 timestamp whose UTC instant is < cutoff has wall-clock time < cutoff + 24h,
+        // even with maximum timezone offsets (+23:59) or varying subsecond formatting.
+        let sql_upper_bound = cutoff
+            .checked_add_signed(chrono::Duration::days(1))
+            .map(format_ts);
         let expired_ids: Vec<NoteId> = {
-            let mut stmt = tx.prepare(
-                "SELECT id, updated_at FROM notes WHERE slot_index IS NULL",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
             let mut out = Vec::new();
-            for row in rows {
-                let (id, updated_str) = row?;
-                let updated_at = parse_ts(&updated_str)?;
-                if updated_at < cutoff {
-                    out.push(NoteId(id));
+            if let Some(bound) = sql_upper_bound {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT id, updated_at FROM notes WHERE slot_index IS NULL AND updated_at < ?1",
+                )?;
+                let mut rows = stmt.query(params![bound])?;
+                while let Some(row) = rows.next()? {
+                    let updated_at = parse_ts(row_str(row, 1)?)?;
+                    if updated_at < cutoff {
+                        out.push(NoteId(row.get(0)?));
+                    }
+                }
+            } else {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT id, updated_at FROM notes WHERE slot_index IS NULL",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let updated_at = parse_ts(row_str(row, 1)?)?;
+                    if updated_at < cutoff {
+                        out.push(NoteId(row.get(0)?));
+                    }
                 }
             }
             out
         };
 
+        if expired_ids.is_empty() {
+            return Ok(0);
+        }
+
+        let tx = self.conn.transaction()?;
         let now = Utc::now();
         let mut count = 0;
         for id in &expired_ids {
@@ -515,29 +634,64 @@ impl NoteStore {
     }
 
     pub fn purge_void_before(&self, cutoff: DateTime<Utc>) -> Result<usize, StoreError> {
+        let sql_upper_bound = cutoff
+            .checked_add_signed(chrono::Duration::days(1))
+            .map(format_ts);
         let ids_to_purge: Vec<String> = {
-            let mut stmt = self.conn.prepare("SELECT id, deleted_at FROM the_void")?;
-            let rows = stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
             let mut out = Vec::new();
-            for row in rows {
-                let (id, deleted_str) = row?;
-                let deleted_at = parse_ts(&deleted_str)?;
-                if deleted_at < cutoff {
-                    out.push(id);
+            if let Some(bound) = sql_upper_bound {
+                let mut stmt = self
+                    .conn
+                    .prepare_cached("SELECT id, deleted_at FROM the_void WHERE deleted_at < ?1")?;
+                let mut rows = stmt.query(params![bound])?;
+                while let Some(row) = rows.next()? {
+                    let deleted_at = parse_ts(row_str(row, 1)?)?;
+                    if deleted_at < cutoff {
+                        out.push(row.get(0)?);
+                    }
+                }
+            } else {
+                let mut stmt = self
+                    .conn
+                    .prepare_cached("SELECT id, deleted_at FROM the_void")?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let deleted_at = parse_ts(row_str(row, 1)?)?;
+                    if deleted_at < cutoff {
+                        out.push(row.get(0)?);
+                    }
                 }
             }
             out
         };
 
-        let mut purged = 0;
-        for id in &ids_to_purge {
-            purged += self
-                .conn
-                .execute("DELETE FROM the_void WHERE id = ?1", params![id])?;
+        if ids_to_purge.is_empty() {
+            return Ok(0);
         }
-        Ok(purged)
+
+        self.conn.execute_batch("SAVEPOINT purge_void_before")?;
+        let res = (|| -> Result<usize, StoreError> {
+            let mut purged = 0;
+            for id in &ids_to_purge {
+                purged += self
+                    .conn
+                    .execute("DELETE FROM the_void WHERE id = ?1", params![id])?;
+            }
+            Ok(purged)
+        })();
+        match res {
+            Ok(purged) => {
+                self.conn
+                    .execute_batch("RELEASE SAVEPOINT purge_void_before")?;
+                Ok(purged)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT purge_void_before; RELEASE SAVEPOINT purge_void_before;",
+                );
+                Err(err)
+            }
+        }
     }
 
     pub fn load_settings(&self) -> Result<Settings, StoreError> {
@@ -619,21 +773,122 @@ impl NoteStore {
     }
 
     pub fn search_notes(&self, query: &str, slotted: bool) -> Result<Vec<Note>, StoreError> {
-        let notes = if slotted {
-            self.list_slotted()?
-        } else {
-            self.list_ephemeral()?
-        };
-
-        let needle = query.trim().to_lowercase();
-        if needle.is_empty() {
-            return Ok(notes);
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return if slotted {
+                self.list_slotted()
+            } else {
+                self.list_ephemeral()
+            };
         }
 
-        Ok(notes
-            .into_iter()
-            .filter(|note| note.content.to_lowercase().contains(&needle))
-            .collect())
+        let tokens = extract_fts_tokens(trimmed);
+        if tokens.is_empty() {
+            let pattern = format!("%{}%", escape_like_pattern(&trimmed.to_lowercase()));
+            let sql = if slotted {
+                "SELECT id, slot_index, content, stack_order, created_at, updated_at
+                 FROM notes
+                 WHERE slot_index IS NOT NULL AND LOWER(content) LIKE ?1 ESCAPE '\\'
+                 ORDER BY slot_index ASC"
+            } else {
+                "SELECT id, slot_index, content, stack_order, created_at, updated_at
+                 FROM notes
+                 WHERE slot_index IS NULL AND LOWER(content) LIKE ?1 ESCAPE '\\'
+                 ORDER BY stack_order DESC, created_at DESC"
+            };
+            let mut stmt = self.conn.prepare_cached(sql)?;
+            let rows = stmt.query_map(params![pattern], map_note_row)?;
+            return collect_rows(rows);
+        }
+
+        let mut fts_query = String::with_capacity(trimmed.len() + tokens.len() * 8);
+        for (i, tok) in tokens.iter().enumerate() {
+            if i > 0 {
+                fts_query.push_str(" AND ");
+            }
+            fts_query.push('"');
+            fts_query.push_str(tok);
+            fts_query.push_str("\"*");
+        }
+
+        let sql = if slotted {
+            "SELECT n.id, n.slot_index, n.content, n.stack_order, n.created_at, n.updated_at,
+                    bm25(notes_fts, 10.0, 1.0)
+             FROM notes_fts
+             CROSS JOIN notes n ON n.rowid = notes_fts.rowid
+             WHERE notes_fts MATCH ?1 AND n.slot_index IS NOT NULL"
+        } else {
+            "SELECT n.id, n.content, n.stack_order, n.created_at, n.updated_at,
+                    bm25(notes_fts, 10.0, 1.0)
+             FROM notes_fts
+             CROSS JOIN notes n ON n.rowid = notes_fts.rowid
+             WHERE notes_fts MATCH ?1 AND n.slot_index IS NULL"
+        };
+
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        let mut rows = stmt.query(params![fts_query])?;
+        let mut scored: Vec<(f64, Note)> = Vec::new();
+        if slotted {
+            while let Some(row) = rows.next()? {
+                let note = map_note_row(row)??;
+                let score: f64 = row.get(6)?;
+                scored.push((score, note));
+            }
+        } else {
+            while let Some(row) = rows.next()? {
+                let id = NoteId(row.get(0)?);
+                let content: String = row.get(1)?;
+                let stack_order: i64 = row.get(2)?;
+                let created_str = row_str(row, 3)?;
+                let updated_str = row_str(row, 4)?;
+                let created_at = parse_ts(created_str)?;
+                let updated_at = if updated_str == created_str {
+                    created_at
+                } else {
+                    parse_ts(updated_str)?
+                };
+                let score: f64 = row.get(5)?;
+                scored.push((
+                    score,
+                    Note {
+                        id,
+                        space: NoteSpace::Ephemeral,
+                        content,
+                        stack_order,
+                        created_at,
+                        updated_at,
+                    },
+                ));
+            }
+        }
+
+        // For whitespace-delimited words containing punctuation (e.g. "alpha-420" or "$100"),
+        // verify the exact token appears so "alpha-1 ... 420" does not false-match "alpha-420".
+        let punctuated_words: Vec<&str> = trimmed
+            .split_whitespace()
+            .filter(|w| w.chars().any(|c| !c.is_alphanumeric()))
+            .collect();
+        if !punctuated_words.is_empty() {
+            scored.retain(|(_, note)| {
+                punctuated_words
+                    .iter()
+                    .all(|w| contains_ignore_case(&note.content, w))
+            });
+        }
+
+        if slotted {
+            scored.sort_unstable_by(|(sa, a), (sb, b)| {
+                sa.total_cmp(sb).then_with(|| a.stack_order.cmp(&b.stack_order))
+            });
+        } else {
+            scored.sort_unstable_by(|(sa, a), (sb, b)| {
+                sa.total_cmp(sb)
+                    .then_with(|| b.stack_order.cmp(&a.stack_order))
+                    .then_with(|| b.created_at.cmp(&a.created_at))
+            });
+        }
+
+        Ok(scored.into_iter().map(|(_, note)| note).collect())
     }
 
     pub fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
@@ -695,13 +950,80 @@ fn move_ephemeral_to_void_tx(
     Ok(true)
 }
 
+fn row_str<'a>(row: &'a Row<'_>, idx: usize) -> rusqlite::Result<&'a str> {
+    row.get_ref(idx)?.as_str().map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(
+            idx,
+            rusqlite::types::Type::Text,
+            Box::new(err),
+        )
+    })
+}
+
+fn extract_fts_tokens(query: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut start: Option<usize> = None;
+    for (idx, ch) in query.char_indices() {
+        if ch.is_alphanumeric() {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(s) = start.take() {
+            tokens.push(&query[s..idx]);
+        }
+    }
+    if let Some(s) = start {
+        tokens.push(&query[s..]);
+    }
+    tokens
+}
+
+fn escape_like_pattern(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.is_ascii() {
+        let nb = needle.as_bytes();
+        let hb = haystack.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        let first = nb[0].to_ascii_lowercase();
+        let last = hb.len() - nb.len();
+        let mut i = 0;
+        while i <= last {
+            if hb[i].to_ascii_lowercase() == first && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    } else {
+        haystack.to_lowercase().contains(&needle.to_lowercase())
+    }
+}
+
 fn map_note_row(row: &Row<'_>) -> rusqlite::Result<Result<Note, StoreError>> {
     let id = NoteId(row.get(0)?);
     let slot_opt: Option<i64> = row.get(1)?;
     let content: String = row.get(2)?;
     let stack_order: i64 = row.get(3)?;
-    let created_str: String = row.get(4)?;
-    let updated_str: String = row.get(5)?;
+    let created_str = row_str(row, 4)?;
+    let updated_str = row_str(row, 5)?;
 
     let space = match slot_opt {
         None => NoteSpace::Ephemeral,
@@ -711,13 +1033,17 @@ fn map_note_row(row: &Row<'_>) -> rusqlite::Result<Result<Note, StoreError>> {
         },
     };
 
-    let created_at = match parse_ts(&created_str) {
+    let created_at = match parse_ts(created_str) {
         Ok(ts) => ts,
         Err(err) => return Ok(Err(err)),
     };
-    let updated_at = match parse_ts(&updated_str) {
-        Ok(ts) => ts,
-        Err(err) => return Ok(Err(err)),
+    let updated_at = if updated_str == created_str {
+        created_at
+    } else {
+        match parse_ts(updated_str) {
+            Ok(ts) => ts,
+            Err(err) => return Ok(Err(err)),
+        }
     };
 
     Ok(Ok(Note {
@@ -734,21 +1060,25 @@ fn map_void_row(row: &Row<'_>) -> rusqlite::Result<Result<VoidNote, StoreError>>
     let id = NoteId(row.get(0)?);
     let content: String = row.get(1)?;
     let original_stack_order: i64 = row.get(2)?;
-    let deleted_str: String = row.get(3)?;
-    let created_str: String = row.get(4)?;
-    let updated_str: String = row.get(5)?;
+    let deleted_str = row_str(row, 3)?;
+    let created_str = row_str(row, 4)?;
+    let updated_str = row_str(row, 5)?;
 
-    let deleted_at = match parse_ts(&deleted_str) {
+    let deleted_at = match parse_ts(deleted_str) {
         Ok(ts) => ts,
         Err(err) => return Ok(Err(err)),
     };
-    let created_at = match parse_ts(&created_str) {
+    let created_at = match parse_ts(created_str) {
         Ok(ts) => ts,
         Err(err) => return Ok(Err(err)),
     };
-    let updated_at = match parse_ts(&updated_str) {
-        Ok(ts) => ts,
-        Err(err) => return Ok(Err(err)),
+    let updated_at = if updated_str == created_str {
+        created_at
+    } else {
+        match parse_ts(updated_str) {
+            Ok(ts) => ts,
+            Err(err) => return Ok(Err(err)),
+        }
     };
 
     Ok(Ok(VoidNote {
@@ -775,7 +1105,52 @@ fn format_ts(ts: DateTime<Utc>) -> String {
     ts.to_rfc3339_opts(SecondsFormat::Nanos, true)
 }
 
+fn parse_rfc3339_utc_fast(raw: &str) -> Option<DateTime<Utc>> {
+    let b = raw.as_bytes();
+    let len = b.len();
+    if len < 20 || b[len - 1] != b'Z' {
+        return None;
+    }
+    if b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let d = |idx: usize| -> Option<u32> {
+        let ch = b[idx];
+        if ch.is_ascii_digit() {
+            Some((ch - b'0') as u32)
+        } else {
+            None
+        }
+    };
+    let year = (d(0)? * 1000 + d(1)? * 100 + d(2)? * 10 + d(3)?) as i32;
+    let month = d(5)? * 10 + d(6)?;
+    let day = d(8)? * 10 + d(9)?;
+    let hour = d(11)? * 10 + d(12)?;
+    let min = d(14)? * 10 + d(15)?;
+    let sec = d(17)? * 10 + d(18)?;
+
+    let nanos = if len == 20 {
+        0
+    } else if b[19] == b'.' && (22..=30).contains(&len) {
+        let frac_len = len - 21;
+        let mut val = 0u32;
+        for idx in 20..(len - 1) {
+            val = val * 10 + d(idx)?;
+        }
+        val * 10u32.pow(9 - frac_len as u32)
+    } else {
+        return None;
+    };
+
+    chrono::NaiveDate::from_ymd_opt(year, month, day)?
+        .and_hms_nano_opt(hour, min, sec, nanos)
+        .map(|naive| naive.and_utc())
+}
+
 fn parse_ts(raw: &str) -> Result<DateTime<Utc>, StoreError> {
+    if let Some(dt) = parse_rfc3339_utc_fast(raw) {
+        return Ok(dt);
+    }
     DateTime::parse_from_rfc3339(raw)
         .map(|dt| dt.with_timezone(&Utc))
         .map_err(|_| StoreError::InvalidTimestamp(raw.to_owned()))
@@ -1002,5 +1377,207 @@ mod tests {
             store.get_meta("last_backup").unwrap().as_deref(),
             Some("2026-12-10T00:00:00Z")
         );
+    }
+
+    #[test]
+    fn fts5_search_ranking_multi_word_prefix_case_special_chars_and_triggers() {
+        let mut store = NoteStore::open_in_memory().unwrap();
+        let title_note = store
+            .create_ephemeral(
+                "Quantum Compiler Architecture\nDetailed notes on incremental parsing and latency.\nBudget $100 --- separator",
+            )
+            .unwrap();
+        // Created later (higher stack_order) so recency alone would put it first;
+        // BM25 title weighting must still rank title_note above body_note.
+        let body_note = store
+            .create_ephemeral(
+                "Weekly Sync Notes\nDiscussed quantum compiler benchmarks briefly during standup.",
+            )
+            .unwrap();
+        let hyphen_match = store
+            .create_ephemeral("Launchpad Checklist\nTracking milestone alpha-420 today.")
+            .unwrap();
+        let _hyphen_decoy = store
+            .create_ephemeral("Other Checklist\nTracking milestone alpha-1 with budget 420.")
+            .unwrap();
+
+        // Title ranks above body-only mention
+        let hits = store.search_notes("quantum compiler", false).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].id, title_note.id);
+        assert_eq!(hits[1].id, body_note.id);
+
+        // Multi-word non-contiguous
+        let hits = store.search_notes("quantum latency", false).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, title_note.id);
+
+        // Prefix match
+        let hits = store.search_notes("compil", false).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].id, title_note.id);
+
+        // Case-insensitive
+        let hits = store.search_notes("LAUNCHPAD", false).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, hyphen_match.id);
+
+        // Hyphenated precision (must not false-match alpha-1 + 420)
+        let hits = store.search_notes("alpha-420", false).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, hyphen_match.id);
+
+        // Punctuated & special FTS5 operator queries never error
+        for tricky in [
+            "\"unclosed",
+            "(quantum)",
+            "title:quantum",
+            "NOT OR AND NEAR *",
+            "-quantum",
+            "100%",
+            "foo_bar",
+            "$$$",
+        ] {
+            assert!(store.search_notes(tricky, false).is_ok(), "failed on {tricky}");
+        }
+
+        // Punctuation-only query falls back to LIKE cleanly
+        let dash_hits = store.search_notes("---", false).unwrap();
+        assert_eq!(dash_hits.len(), 1);
+        assert_eq!(dash_hits[0].id, title_note.id);
+
+        // Currency punctuation query matches exact token
+        let dollar_hits = store.search_notes("$100", false).unwrap();
+        assert_eq!(dollar_hits.len(), 1);
+        assert_eq!(dollar_hits[0].id, title_note.id);
+
+        // Trigger sync on UPDATE
+        store
+            .update_note_content(&title_note.id, "Nebula Engine Notes\nFresh topic body")
+            .unwrap();
+        let after_update_old = store.search_notes("quantum compiler", false).unwrap();
+        assert_eq!(after_update_old.len(), 1);
+        assert_eq!(after_update_old[0].id, body_note.id);
+        let after_update_new = store.search_notes("nebula", false).unwrap();
+        assert_eq!(after_update_new.len(), 1);
+        assert_eq!(after_update_new[0].id, title_note.id);
+
+        // Trigger sync on DELETE to void & RESTORE from void
+        assert!(store.delete_to_void(&title_note.id).unwrap());
+        assert!(store.search_notes("nebula", false).unwrap().is_empty());
+
+        store.restore_from_void(&title_note.id).unwrap().unwrap();
+        let after_restore = store.search_notes("nebula", false).unwrap();
+        assert_eq!(after_restore.len(), 1);
+        assert_eq!(after_restore[0].id, title_note.id);
+    }
+
+    #[test]
+    fn fts5_backfills_legacy_database_without_fts_table() {
+        let dir =
+            std::env::temp_dir().join(format!("rustnotes-fts-legacy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("notes.db");
+
+        // Create a v0.2.0-style database without notes_fts or triggers.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE notes (
+                    id TEXT PRIMARY KEY,
+                    slot_index INTEGER UNIQUE,
+                    content TEXT NOT NULL,
+                    stack_order INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE the_void (
+                    id TEXT PRIMARY KEY,
+                    content TEXT NOT NULL,
+                    original_stack_order INTEGER NOT NULL,
+                    deleted_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE settings (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE currency_rates (
+                    code TEXT PRIMARY KEY,
+                    usd_rate REAL NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+            let ts = format_ts(Utc::now());
+            conn.execute(
+                "INSERT INTO notes (id, slot_index, content, stack_order, created_at, updated_at)
+                 VALUES ('legacy-1', NULL, 'Legacy Quantum Title\nWith archived details', 1, ?1, ?1)",
+                params![&ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO notes (id, slot_index, content, stack_order, created_at, updated_at)
+                 VALUES ('legacy-2', NULL, 'Other Note\nMentions quantum in body only', 2, ?1, ?1)",
+                params![&ts],
+            )
+            .unwrap();
+        }
+
+        let store = NoteStore::open(&db_path).unwrap();
+        let hits = store.search_notes("quantum", false).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].id.as_str(), "legacy-1");
+        assert_eq!(hits[1].id.as_str(), "legacy-2");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expire_and_purge_handle_non_utc_offsets_and_z_timestamps() {
+        let mut store = NoteStore::open_in_memory().unwrap();
+        let n_expired_offset = store.create_ephemeral("expired offset").unwrap();
+        let n_kept_offset = store.create_ephemeral("kept offset").unwrap();
+
+        // cutoff is 2026-06-15T12:00:00Z
+        let cutoff = parse_ts("2026-06-15T12:00:00Z").unwrap();
+        // 2026-06-15T15:00:00+05:00 == 2026-06-15T10:00:00Z (< cutoff, even though wall clock > 12:00!)
+        // 2026-06-15T09:00:00-05:00 == 2026-06-15T14:00:00Z (> cutoff, even though wall clock < 12:00!)
+        store
+            .conn
+            .execute(
+                "UPDATE notes SET updated_at = ?1 WHERE id = ?2",
+                params!["2026-06-15T15:00:00+05:00", n_expired_offset.id.as_str()],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE notes SET updated_at = ?1 WHERE id = ?2",
+                params!["2026-06-15T09:00:00-05:00", n_kept_offset.id.as_str()],
+            )
+            .unwrap();
+
+        let expired = store.expire_unmodified_before(cutoff).unwrap();
+        assert_eq!(expired, 1);
+        assert!(store.get_note(&n_expired_offset.id).unwrap().is_none());
+        assert!(store.get_note(&n_kept_offset.id).unwrap().is_some());
+
+        // Set void deleted_at with non-UTC offset before cutoff and verify purge_void_before
+        store
+            .conn
+            .execute(
+                "UPDATE the_void SET deleted_at = ?1 WHERE id = ?2",
+                params!["2026-06-15T15:00:00+05:00", n_expired_offset.id.as_str()],
+            )
+            .unwrap();
+        assert_eq!(store.purge_void_before(cutoff).unwrap(), 1);
+        assert!(store.list_void().unwrap().is_empty());
     }
 }

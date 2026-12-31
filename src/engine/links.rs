@@ -88,10 +88,35 @@ fn shorten_url(full_url: &str) -> String {
     }
 }
 
+fn merge_sorted_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.retain(|r| r.start < r.end);
+    if ranges.len() <= 1 {
+        return ranges;
+    }
+    ranges.sort_unstable_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        if let Some(last) = merged.last_mut() {
+            if r.start <= last.end {
+                last.end = last.end.max(r.end);
+                continue;
+            }
+        }
+        merged.push(r);
+    }
+    merged
+}
+
 fn skip_range_at(skip_ranges: &[Range<usize>], abs_pos: usize) -> Option<&Range<usize>> {
+    let idx = skip_ranges.partition_point(|r| r.end <= abs_pos);
     skip_ranges
-        .iter()
-        .find(|r| abs_pos >= r.start && abs_pos < r.end)
+        .get(idx)
+        .filter(|r| abs_pos >= r.start && abs_pos < r.end)
+}
+
+fn next_skip_start_after(skip_ranges: &[Range<usize>], abs_pos: usize) -> Option<usize> {
+    let idx = skip_ranges.partition_point(|r| r.end <= abs_pos);
+    skip_ranges.get(idx).map(|r| r.start)
 }
 
 fn scan_line_for_bare_urls(
@@ -100,14 +125,21 @@ fn scan_line_for_bare_urls(
     skip_ranges: &[Range<usize>],
     out: &mut Vec<RawDetectedLink>,
 ) {
+    if line.len() < 8 {
+        return;
+    }
     let bytes = line.as_bytes();
     let mut i = 0;
 
     while i < bytes.len() {
+        let Some(rel) = line[i..].find("http") else {
+            break;
+        };
+        i += rel;
         let abs = line_offset + i;
         if let Some(skip) = skip_range_at(skip_ranges, abs) {
             let next_i = skip.end.saturating_sub(line_offset).min(bytes.len());
-            i = next_i.max(i + 1);
+            i = next_i.max(i + 4);
             continue;
         }
 
@@ -126,14 +158,14 @@ fn scan_line_for_bare_urls(
                 .next_back()
                 .is_some_and(char::is_alphanumeric);
             if !prev_alnum {
-                let mut end = i + slen;
-                while end < bytes.len() {
-                    if skip_range_at(skip_ranges, line_offset + end).is_some() {
-                        break;
-                    }
+                let stop_limit = next_skip_start_after(skip_ranges, abs + slen)
+                    .map(|s| s.saturating_sub(line_offset).min(bytes.len()))
+                    .unwrap_or(bytes.len());
+                let mut end = (i + slen).min(stop_limit);
+                while end < stop_limit {
                     let b = bytes[end];
                     if b.is_ascii_whitespace()
-                        || matches!(b, b'<' | b'>' | b'"' | b'\'' | b'`')
+                        || matches!(b, b'<' | b'>' | b'"' | b'\'' | b'`' | b'|')
                     {
                         break;
                     }
@@ -155,8 +187,7 @@ fn scan_line_for_bare_urls(
             }
         }
 
-        let ch_len = rem.chars().next().map_or(1, char::len_utf8);
-        i += ch_len;
+        i += 4;
     }
 }
 
@@ -180,7 +211,7 @@ pub fn detect_links_from_doc(
     for image in &doc.images {
         skip_ranges.push(image.full_range.clone());
     }
-    skip_ranges.sort_by_key(|r| (r.start, r.end));
+    let skip_ranges = merge_sorted_ranges(skip_ranges);
 
     let mut candidates: Vec<RawDetectedLink> = Vec::with_capacity(doc.links.len());
     for link in &doc.links {
@@ -195,7 +226,11 @@ pub fn detect_links_from_doc(
     for line in &doc.lines {
         if !matches!(
             line.kind,
-            LineKind::Normal | LineKind::Heading(_) | LineKind::BlockQuote
+            LineKind::Normal
+                | LineKind::Heading(_)
+                | LineKind::BlockQuote
+                | LineKind::TableHeader
+                | LineKind::TableRow
         ) {
             continue;
         }

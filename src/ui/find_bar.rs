@@ -5,7 +5,7 @@ use rune::{col, el, row, text, text_input, Color, Cursor, El, Key, TextEdit, Tx}
 use crate::engine::find::{find_matches, FindMode, FindQuery};
 use crate::ui::app::RustNotesApp;
 use crate::ui::fonts::ui_text_style;
-use crate::ui::theme::{hex_to_color, ThemePalette};
+use crate::ui::theme::{contrast_ink, hex_to_color, ThemePalette};
 
 pub const FIND_INPUT_KEY: &str = "find-bar-pattern";
 pub const REPLACE_INPUT_KEY: &str = "find-bar-replacement";
@@ -126,18 +126,20 @@ fn find_mode_label(mode: FindMode) -> &'static str {
 }
 
 /// Bottom-anchored Find & Replace bar matching AntiNote's layout.
-pub fn view_find_bar(state: &FindBarState, theme: &ThemePalette) -> Option<El> {
+pub fn view_find_bar(state: &FindBarState, theme: &ThemePalette, win_w: f32) -> Option<El> {
     if !state.open {
         return None;
     }
 
-    let (bar_bg, ctrl_bg, border, fg, subtle) = if theme.is_dark_theme {
+    let compact = win_w < 500.0;
+    let (bar_bg, ctrl_bg, border, fg, subtle, accent) = if theme.is_dark_theme {
         (
-            Color::srgb_u8(35, 38, 39),
-            Color::srgb_u8(47, 51, 52),
-            Color::srgba_u8(255, 255, 255, 28),
+            Color::srgb_u8(33, 36, 38),
+            Color::srgb_u8(46, 50, 52),
+            Color::srgba_u8(255, 255, 255, 34),
             hex_to_color(&theme.type_main),
             hex_to_color(&theme.type_subtle),
+            Color::srgb_u8(56, 190, 255),
         )
     } else {
         (
@@ -146,11 +148,12 @@ pub fn view_find_bar(state: &FindBarState, theme: &ThemePalette) -> Option<El> {
             hex_to_color(&theme.type_hyper_light),
             hex_to_color(&theme.type_main),
             hex_to_color(&theme.type_subtle),
+            Color::srgb_u8(0, 98, 204),
         )
     };
-    let accent = Color::srgb_u8(10, 132, 255);
+    let active_fg = contrast_ink(accent);
 
-    let chevron = if state.show_replace { "v" } else { ">" };
+    let chevron = if state.show_replace { "▾" } else { "▸" };
     let count_text = if state.error.is_some() {
         "err".to_owned()
     } else if state.matches.is_empty() {
@@ -159,37 +162,46 @@ pub fn view_find_bar(state: &FindBarState, theme: &ThemePalette) -> Option<El> {
         format!("{}/{}", state.active_match_idx + 1, state.matches.len())
     };
 
-    let small_btn = |key: &str, label: &str, active: bool| {
+    let btn_px = if compact { 6.0 } else { 8.0 };
+    let btn_font_px = if compact { 11.0 } else { 11.5 };
+    let row_gap = if compact { 4.0 } else { 6.0 };
+
+    let small_btn = |key: &str, glyph: &str, a11y_label: &str, active: bool| {
         el()
             .key(key)
             .role("button")
-            .label(label)
-            .px(8.0)
+            .label(a11y_label)
+            .shrink_by(0.0)
+            .px(btn_px)
             .h(24.0)
             .center()
             .radius(5.0)
             .fill(if active { accent } else { ctrl_bg })
-            .border(1.0, border)
-            .hover(if active { accent } else { ctrl_bg.mix(fg, 0.08) })
+            .border(1.0, if active { accent } else { border })
+            .hover(if active {
+                accent.brightness(1.06)
+            } else {
+                ctrl_bg.mix(fg, 0.08)
+            })
             .cursor(Cursor::Pointer)
             .child(
-                text(label)
-                    .font(ui_text_style(11.5, active))
-                    .color(if active { Color::WHITE } else { fg }),
+                text(glyph)
+                    .font(ui_text_style(btn_font_px, active))
+                    .color(if active { active_fg } else { fg }),
             )
     };
 
-    let find_input = text_input(&state.pattern_edit, ui_text_style(12.5, false).mono())
+    let find_input = text_input(&state.pattern_edit, ui_text_style(12.0, false).mono())
         .key(FIND_INPUT_KEY)
         .label("Find pattern")
         .single_line()
-        .placeholder("Find...", subtle.alpha(0.6))
+        .placeholder("Find...", subtle.alpha(0.7))
         .color(fg)
         .caret(accent, accent.alpha(0.28))
         .grow(1.0)
-        .min_w(90.0)
+        .min_w(if compact { 72.0 } else { 96.0 })
         .h(24.0)
-        .px(8.0)
+        .px(if compact { 6.0 } else { 8.0 })
         .py(3.0)
         .radius(5.0)
         .fill(ctrl_bg)
@@ -215,27 +227,38 @@ pub fn view_find_bar(state: &FindBarState, theme: &ThemePalette) -> Option<El> {
             _ => false,
         });
 
+    let mode_label = find_mode_label(state.mode);
     let top_row = row()
         .key("find-bar-row-1")
         .w_full()
-        .gap(6.0)
+        .gap(row_gap)
         .items_center()
         .child(
-            small_btn("find-toggle-replace", chevron, state.show_replace).on_press(
-                |s: &mut RustNotesApp| {
-                    s.find_bar.show_replace = !s.find_bar.show_replace;
+            small_btn(
+                "find-toggle-replace",
+                chevron,
+                if state.show_replace {
+                    "Hide replace"
+                } else {
+                    "Show replace"
                 },
-            ),
+                state.show_replace,
+            )
+            .on_press(|s: &mut RustNotesApp| {
+                s.find_bar.show_replace = !s.find_bar.show_replace;
+            }),
         )
         .child(find_input)
         .child(
-            small_btn("find-case", "Aa", state.case_sensitive).on_press(|s: &mut RustNotesApp| {
-                s.find_bar.case_sensitive = !s.find_bar.case_sensitive;
-                s.recompute_find_matches();
-            }),
+            small_btn("find-case", "Aa", "Match case", state.case_sensitive).on_press(
+                |s: &mut RustNotesApp| {
+                    s.find_bar.case_sensitive = !s.find_bar.case_sensitive;
+                    s.recompute_find_matches();
+                },
+            ),
         )
         .child(
-            small_btn("find-mode", find_mode_label(state.mode), false).on_press(
+            small_btn("find-mode", mode_label, mode_label, false).on_press(
                 |s: &mut RustNotesApp| {
                     s.find_bar.cycle_mode();
                     s.recompute_find_matches();
@@ -250,41 +273,52 @@ pub fn view_find_bar(state: &FindBarState, theme: &ThemePalette) -> Option<El> {
                 } else {
                     subtle
                 })
-                .min_w(34.0),
+                .shrink_by(0.0)
+                .min_w(if compact { 26.0 } else { 32.0 }),
         )
-        .child(small_btn("find-prev", "<", false).on_press(|s: &mut RustNotesApp| {
-            s.find_step_prev();
-        }))
-        .child(small_btn("find-next", ">", false).on_press(|s: &mut RustNotesApp| {
-            s.find_step_next();
-        }))
-        .child(small_btn("find-done", "Done", false).on_press(|s: &mut RustNotesApp, tx: &mut Tx| {
-            s.find_bar.close();
-            s.focus_active_editor(tx);
-        }));
+        .child(
+            small_btn("find-prev", "↑", "Previous match", false).on_press(
+                |s: &mut RustNotesApp| {
+                    s.find_step_prev();
+                },
+            ),
+        )
+        .child(
+            small_btn("find-next", "↓", "Next match", false).on_press(|s: &mut RustNotesApp| {
+                s.find_step_next();
+            }),
+        )
+        .child(
+            small_btn("find-done", "Done", "Close Find bar", false).on_press(
+                |s: &mut RustNotesApp, tx: &mut Tx| {
+                    s.find_bar.close();
+                    s.focus_active_editor(tx);
+                },
+            ),
+        );
 
     let mut container = col()
         .key("find-bar-root")
         .w_full()
-        .px(10.0)
-        .py(7.0)
-        .gap(6.0)
+        .px(if compact { 6.0 } else { 10.0 })
+        .py(if compact { 6.0 } else { 7.0 })
+        .gap(row_gap)
         .fill(bar_bg)
-        .border(1.0, border)
+        .border_sides([1.0, 0.0, 0.0, 0.0], border)
         .child(top_row);
 
     if state.show_replace {
-        let rep_input = text_input(&state.replacement_edit, ui_text_style(12.5, false).mono())
+        let rep_input = text_input(&state.replacement_edit, ui_text_style(12.0, false).mono())
             .key(REPLACE_INPUT_KEY)
             .label("Replacement text")
             .single_line()
-            .placeholder("Replace with...", subtle.alpha(0.6))
+            .placeholder("Replace with...", subtle.alpha(0.7))
             .color(fg)
             .caret(accent, accent.alpha(0.28))
             .grow(1.0)
-            .min_w(90.0)
+            .min_w(if compact { 72.0 } else { 96.0 })
             .h(24.0)
-            .px(8.0)
+            .px(if compact { 6.0 } else { 8.0 })
             .py(3.0)
             .radius(5.0)
             .fill(ctrl_bg)
@@ -306,20 +340,24 @@ pub fn view_find_bar(state: &FindBarState, theme: &ThemePalette) -> Option<El> {
         let rep_row = row()
             .key("find-bar-row-2")
             .w_full()
-            .pl(28.0)
-            .gap(6.0)
+            .pl(if compact { 24.0 } else { 28.0 })
+            .gap(row_gap)
             .items_center()
             .child(rep_input)
-            .child(small_btn("find-replace-one", "Replace", false).on_press(
-                |s: &mut RustNotesApp| {
-                    s.find_replace_current();
-                },
-            ))
-            .child(small_btn("find-replace-all", "All", false).on_press(
-                |s: &mut RustNotesApp| {
-                    s.find_replace_all();
-                },
-            ));
+            .child(
+                small_btn("find-replace-one", "Replace", "Replace current match", false).on_press(
+                    |s: &mut RustNotesApp| {
+                        s.find_replace_current();
+                    },
+                ),
+            )
+            .child(
+                small_btn("find-replace-all", "All", "Replace all matches", false).on_press(
+                    |s: &mut RustNotesApp| {
+                        s.find_replace_all();
+                    },
+                ),
+            );
 
         container = container.child(rep_row);
     }
