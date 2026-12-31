@@ -131,7 +131,7 @@ impl SettingsColors {
                 card_border: Color::srgb_u8(56, 58, 60),
                 divider: Color::srgb_u8(52, 54, 56),
                 fg: Color::srgb_u8(240, 242, 244),
-                subtle: Color::srgb_u8(154, 158, 162),
+                subtle: Color::srgb_u8(174, 178, 182),
                 ctrl_bg: Color::srgb_u8(56, 58, 60),
                 accent,
                 accent_ink: contrast_ink(accent),
@@ -146,7 +146,7 @@ impl SettingsColors {
                 card_border: Color::srgb_u8(216, 216, 224),
                 divider: Color::srgb_u8(228, 228, 234),
                 fg: Color::srgb_u8(28, 28, 32),
-                subtle: Color::srgb_u8(102, 102, 110),
+                subtle: Color::srgb_u8(90, 90, 98),
                 ctrl_bg: Color::srgb_u8(232, 232, 238),
                 accent,
                 accent_ink: contrast_ink(accent),
@@ -254,7 +254,7 @@ pub fn view_settings_modal(
                 .role("button")
                 .label("More settings tabs")
                 .shrink_by(0.0)
-                .size(22.0, 22.0)
+                .size(24.0, 24.0)
                 .center()
                 .radius(6.0)
                 .fill(done_bg)

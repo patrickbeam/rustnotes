@@ -124,6 +124,14 @@ pub fn relative_luminance(c: Color) -> f32 {
         + 0.0722 * c.b.clamp(0.0, 1.0)
 }
 
+/// WCAG contrast ratio between two opaque colors (1.0 ..= 21.0).
+pub fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
 /// Pick high-contrast foreground ink (`#0c1821` or `#ffffff`) for any background fill.
 /// Uses the WCAG crossover luminance (`0.20`) so bright fills receive deep dark ink
 /// (yielding >= 7:1 contrast on fills with luminance > 0.35) and dark fills receive crisp white.
@@ -407,7 +415,7 @@ pub fn builtin_themes() -> Vec<ThemePalette> {
             accent1_tertiary: "#395458".into(),
             accent2_main: "#9BC6D3".into(),
             accent2_secondary: "#395458".into(),
-            accent3_main: "#63907C".into(),
+            accent3_main: "#79AE96".into(),
             accent3_secondary: "#32473E".into(),
             accent4_main: "#918070".into(),
             accent4_secondary: "#443C36".into(),
@@ -751,5 +759,45 @@ mod tests {
         let amber = Color::srgb_u8(245, 176, 42);
         let amber_ink = contrast_ink(amber);
         assert!(ratio(amber, amber_ink) >= 7.0);
+    }
+
+    #[test]
+    fn wcag_aa_contrast_holds_for_paper_cream_and_shadow_moss_controls() {
+        let themes = builtin_themes();
+        for name in ["Paper Cream", "Shadow Moss"] {
+            let t = themes
+                .iter()
+                .find(|p| p.name == name)
+                .expect("builtin theme exists");
+            let bg = hex_to_color(&t.background);
+            let accent2 = hex_to_color(&t.accent2_main);
+            let accent3 = hex_to_color(&t.accent3_main);
+
+            // Active top-chrome Split pill & Search List/Grid toggle
+            let pill_ratio = contrast_ratio(accent2, contrast_ink(accent2));
+            assert!(
+                pill_ratio >= 4.5,
+                "{name}: active accent2 pill contrast {pill_ratio:.2}:1 < 4.5:1"
+            );
+
+            // Evaluated math result accent on note background
+            let math_ratio = contrast_ratio(accent3, bg);
+            assert!(
+                math_ratio >= 4.5,
+                "{name}: math accent3_main on background contrast {math_ratio:.2}:1 < 4.5:1"
+            );
+        }
+
+        // Settings font badges (dark subtle on ctrl_bg)
+        let dark_badge = contrast_ratio(Color::srgb_u8(174, 178, 182), Color::srgb_u8(56, 58, 60));
+        assert!(dark_badge >= 4.5, "dark font badge contrast {dark_badge:.2}:1 < 4.5:1");
+
+        // Light-mode inline image delete `×` on danger.alpha(0.14) over Paper Cream fade
+        let paper = themes.iter().find(|p| p.name == "Paper Cream").unwrap();
+        let card_bg = hex_to_color(&paper.background_fade);
+        let danger = Color::srgb_u8(153, 20, 20);
+        let blended_bg = card_bg.mix(danger, 0.14);
+        let del_ratio = contrast_ratio(danger, blended_bg);
+        assert!(del_ratio >= 4.5, "light inline delete contrast {del_ratio:.2}:1 < 4.5:1");
     }
 }
