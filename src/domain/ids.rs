@@ -12,6 +12,16 @@ impl NoteId {
         Self(Uuid::new_v4().to_string())
     }
 
+    pub fn for_slot(slot: SlotIndex) -> Self {
+        Self(format!("slot-{}", slot.get()))
+    }
+
+    pub fn slot_from_canonical(&self) -> Option<SlotIndex> {
+        let rest = self.0.strip_prefix("slot-")?;
+        let idx: u8 = rest.parse().ok()?;
+        SlotIndex::new(idx)
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }

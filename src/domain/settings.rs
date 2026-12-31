@@ -344,6 +344,12 @@ pub struct Settings {
     pub privacy_allow_extension_updates: bool,
     pub privacy_allow_extension_network: bool,
     pub privacy_allow_update_checks: bool,
+    pub privacy_allow_sync: bool,
+
+    pub sync_server_url: String,
+    pub sync_auth_token: String,
+    pub sync_interval_secs: u32,
+    pub sync_images: bool,
 }
 
 impl Default for Settings {
@@ -444,6 +450,12 @@ impl Default for Settings {
             privacy_allow_extension_updates: false,
             privacy_allow_extension_network: false,
             privacy_allow_update_checks: false,
+            privacy_allow_sync: false,
+
+            sync_server_url: String::new(),
+            sync_auth_token: String::new(),
+            sync_interval_secs: 30,
+            sync_images: true,
         }
     }
 }
@@ -454,6 +466,7 @@ impl Settings {
         self.privacy_allow_extension_updates = false;
         self.privacy_allow_extension_network = false;
         self.privacy_allow_update_checks = false;
+        self.privacy_allow_sync = false;
     }
 
     pub fn effective_font_px(&self) -> f32 {
@@ -506,6 +519,17 @@ impl Settings {
         } else if trimmed_font.len() != self.font_family.len() {
             self.font_family = trimmed_font.to_owned();
         }
+        let trimmed_url = self.sync_server_url.trim().trim_end_matches('/');
+        if trimmed_url.len() != self.sync_server_url.len() {
+            self.sync_server_url = trimmed_url.to_owned();
+        }
+        let trimmed_tok = self.sync_auth_token.trim();
+        if trimmed_tok.len() != self.sync_auth_token.len() {
+            self.sync_auth_token = trimmed_tok.to_owned();
+        }
+        if self.sync_interval_secs > 0 {
+            self.sync_interval_secs = self.sync_interval_secs.clamp(5, 3600);
+        }
     }
 }
 
@@ -554,6 +578,11 @@ mod tests {
         assert!(!s.privacy_allow_extension_updates);
         assert!(!s.privacy_allow_extension_network);
         assert!(!s.privacy_allow_update_checks);
+        assert!(!s.privacy_allow_sync);
+        assert!(s.sync_server_url.is_empty());
+        assert!(s.sync_auth_token.is_empty());
+        assert_eq!(s.sync_interval_secs, 30);
+        assert!(s.sync_images);
     }
 
     #[test]
@@ -590,6 +619,7 @@ mod tests {
             privacy_allow_extension_updates: true,
             privacy_allow_extension_network: true,
             privacy_allow_update_checks: true,
+            privacy_allow_sync: true,
             ..Settings::default()
         };
         s.turn_everything_off();
@@ -597,6 +627,7 @@ mod tests {
         assert!(!s.privacy_allow_extension_updates);
         assert!(!s.privacy_allow_extension_network);
         assert!(!s.privacy_allow_update_checks);
+        assert!(!s.privacy_allow_sync);
     }
 
     #[test]

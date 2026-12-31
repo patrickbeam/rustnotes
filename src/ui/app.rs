@@ -24,10 +24,11 @@ use crate::engine::keyword::parse_header;
 use crate::engine::timer::{TimerCommand, TimerState, TimerStatus};
 use crate::extensions::{CommandType, ExtensionRegistry};
 use crate::integrations::{
-    build_bear_url, build_custom_url, build_obsidian_url, check_for_update_at, execute_url_action,
-    export_all_to_zip_full, export_to_markdown, export_to_pdf, export_to_txt, fetch_daily_rates,
-    install_update, ocr_image_bytes, ocr_image_file, resolved_releases_api_url,
-    spawn_relaunch_helper, InstallTarget, UpdateCheckOutcome,
+    build_bear_url, build_custom_url, build_obsidian_url, check_for_update_at, commit_sync_batch,
+    execute_sync_batch, execute_url_action, export_all_to_zip_full, export_to_markdown,
+    export_to_pdf, export_to_txt, fetch_daily_rates, install_update, ocr_image_bytes,
+    ocr_image_file, prepare_sync_batch, resolved_releases_api_url, spawn_relaunch_helper,
+    test_connection, InstallTarget, SyncConfig, SyncEvent, SyncState, UpdateCheckOutcome,
     UpdateEvent, UpdateState, UrlAction, UrlActionOutcome, RELEASES_PAGE_URL,
 };
 use crate::storage::{
@@ -448,6 +449,17 @@ pub struct RustNotesApp {
     auto_update_check: bool,
     auto_update_triggered: bool,
 
+    pub sync_state: SyncState,
+    sync_tx: Sender<SyncEvent>,
+    sync_rx: Receiver<SyncEvent>,
+    sync_in_flight: bool,
+    sync_followup_needed: bool,
+    sync_followup_at_secs: Option<f64>,
+    sync_followup_attempts: u8,
+    auto_sync_startup_done: bool,
+    last_sync_poll_secs: f64,
+    last_local_mutation_secs: Option<f64>,
+
     swipe_accum_x: f32,
     last_swipe_secs: f64,
     last_backup_check_secs: f64,
@@ -528,12 +540,21 @@ impl RustNotesApp {
         let initial_theme = themes.resolve(&settings.light_theme).clone();
         let mut settings_ui = SettingsUiState::new(initial_theme, &settings);
         settings_ui.backups = list_backups(&config.data_dir.join("backups")).unwrap_or_default();
+        settings_ui.sync_device_id = store.device_id().unwrap_or_default();
+        settings_ui.sync_pending_count =
+            if settings.privacy_allow_sync && !settings.sync_server_url.trim().is_empty() {
+                store.pending_sync_count().unwrap_or(0)
+            } else {
+                0
+            };
+        settings_ui.sync_last_at = store.last_sync_at().ok().flatten();
         let last_backup_at = settings_ui.backups.first().map(|b| b.modified);
 
         let viewing_slotted = settings.use_slotted_as_main;
         let mut primary_pane = NotePaneState::new("primary");
         primary_pane.request_focus = true;
         let (update_tx, update_rx) = std::sync::mpsc::channel();
+        let (sync_tx, sync_rx) = std::sync::mpsc::channel();
         let (bg_tx, bg_rx) = std::sync::mpsc::channel();
 
         let mut app = Self {
@@ -594,6 +615,16 @@ impl RustNotesApp {
             custom_data_dir: config.custom_data_dir,
             auto_update_check: config.auto_update_check,
             auto_update_triggered: false,
+            sync_state: SyncState::Idle,
+            sync_tx,
+            sync_rx,
+            sync_in_flight: false,
+            sync_followup_needed: false,
+            sync_followup_at_secs: None,
+            sync_followup_attempts: 0,
+            auto_sync_startup_done: false,
+            last_sync_poll_secs: 0.0,
+            last_local_mutation_secs: None,
             swipe_accum_x: 0.0,
             last_swipe_secs: -10.0,
             last_backup_check_secs: 0.0,
@@ -767,11 +798,13 @@ impl RustNotesApp {
             eprintln!("[rustnotes] failed to save note {}: {err}", id.as_str());
             self.show_toast(format!("Save failed: {err}"), self.last_clock_secs);
         }
+        self.mark_local_sync_dirty();
     }
 
     pub fn stage_note_edit(&mut self, id: &NoteId, content: &str) {
         self.update_in_memory_note(id, content);
         self.dirty_notes.insert(id.clone(), Instant::now());
+        self.mark_local_sync_dirty();
     }
 
     pub fn flush_dirty_notes(&mut self) {
@@ -798,6 +831,10 @@ impl RustNotesApp {
         if let Some(err) = last_err {
             self.show_toast(format!("Save failed: {err}"), self.last_clock_secs);
         }
+    }
+
+    pub fn mark_local_sync_dirty(&mut self) {
+        self.last_local_mutation_secs = Some(self.last_clock_secs);
     }
 
     pub fn show_toast(&mut self, msg: impl Into<String>, now_secs: f64) {
@@ -961,6 +998,7 @@ impl RustNotesApp {
                 n.updated_at = Utc::now();
             }
             self.dirty_notes.insert(note_id, Instant::now());
+            self.mark_local_sync_dirty();
         }
         if self.find_bar.open {
             self.recompute_find_matches();
@@ -1273,6 +1311,7 @@ impl RustNotesApp {
             self.reload_notes();
             self.ephemeral_idx = 0;
             self.sync_panes_to_notes();
+            self.mark_local_sync_dirty();
             return true;
         }
         false
@@ -1395,6 +1434,7 @@ impl RustNotesApp {
             if self.find_bar.open {
                 self.recompute_find_matches();
             }
+            self.mark_local_sync_dirty();
         }
     }
 
@@ -1458,6 +1498,7 @@ impl RustNotesApp {
                 .min(self.void_notes_cache.len().saturating_sub(1));
             self.void_modal.open = false;
             self.void_modal.confirm_empty = false;
+            self.mark_local_sync_dirty();
             self.show_toast("Restored note from The Void", now_secs);
         }
     }
@@ -1513,6 +1554,7 @@ impl RustNotesApp {
                 .selected_idx
                 .min(self.void_notes_cache.len().saturating_sub(1));
             self.cleanup_orphan_images();
+            self.mark_local_sync_dirty();
             self.show_toast("Permanently destroyed note", now_secs);
         }
     }
@@ -1527,6 +1569,7 @@ impl RustNotesApp {
         self.void_modal.selected_idx = 0;
         self.void_modal.confirm_empty = false;
         self.cleanup_orphan_images();
+        self.mark_local_sync_dirty();
         self.show_toast(format!("Emptied {count} note(s) from The Void"), now_secs);
     }
 
@@ -1539,6 +1582,7 @@ impl RustNotesApp {
             self.active_pane_is_secondary = false;
             self.search_pane.close();
             self.sync_panes_to_notes();
+            self.mark_local_sync_dirty();
             self.focus_active_editor(tx);
         }
     }
@@ -1603,13 +1647,19 @@ impl RustNotesApp {
     }
 
     pub fn open_settings_tab(&mut self, tab: SettingsTab) {
+        let was_open = self.settings_ui.open;
         self.export_menu_open = false;
         self.timer_ui.fullscreen = false;
         self.settings_ui.tab = tab;
         self.settings_ui.open = true;
+        if !was_open {
+            self.settings_ui.sync_show_token = false;
+        }
         self.settings_ui.backups = list_backups(&self.data_dir.join("backups")).unwrap_or_default();
         if tab == SettingsTab::Appearance {
             self.fonts.ensure_system_fonts_loaded();
+        } else if tab == SettingsTab::Sync {
+            self.refresh_sync_ui_meta();
         }
     }
 
@@ -1856,6 +1906,296 @@ impl RustNotesApp {
         for ev in pending {
             if self.apply_update_event(ev, now_secs, tx) {
                 dirty = true;
+            }
+        }
+        dirty
+    }
+
+    pub fn refresh_sync_ui_meta(&mut self) {
+        self.settings_ui.sync_device_id = self.store.device_id().unwrap_or_default();
+        self.settings_ui.sync_pending_count = self.store.pending_sync_count().unwrap_or(0);
+        self.settings_ui.sync_last_at = self.store.last_sync_at().ok().flatten();
+    }
+
+    pub fn start_sync(&mut self, manual: bool) {
+        self.flush_dirty_notes();
+        if manual {
+            self.sync_followup_attempts = 0;
+            self.sync_followup_at_secs = None;
+        }
+        if self.sync_in_flight {
+            self.sync_followup_needed = true;
+            return;
+        }
+        let cfg = match SyncConfig::from_settings(&self.settings) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                if manual {
+                    let msg = err.to_string();
+                    self.sync_state = SyncState::Error(msg.clone());
+                    self.show_toast(msg, self.last_clock_secs);
+                }
+                return;
+            }
+        };
+
+        let batch = match prepare_sync_batch(&mut self.store, &self.data_dir, &cfg) {
+            Ok(b) => b,
+            Err(err) => {
+                let msg = err.to_string();
+                self.sync_state = SyncState::Error(msg.clone());
+                if manual {
+                    self.show_toast(format!("Sync error: {msg}"), self.last_clock_secs);
+                }
+                return;
+            }
+        };
+
+        self.sync_in_flight = true;
+        self.sync_followup_needed = false;
+        self.sync_followup_at_secs = None;
+        self.last_local_mutation_secs = None;
+        self.last_sync_poll_secs = self.last_clock_secs;
+        self.sync_state = SyncState::Syncing;
+
+        let tx = self.sync_tx.clone();
+        let handle = self.app_handle.clone();
+        let data_dir = self.data_dir.clone();
+        std::thread::spawn(move || {
+            let result = execute_sync_batch(batch, &data_dir).map_err(|e| e.to_string());
+            let _ = tx.send(SyncEvent::Completed {
+                manual,
+                result: Box::new(result),
+            });
+            if let Some(h) = handle {
+                h.update(|_, tx| tx.request_poll());
+            }
+        });
+    }
+
+    pub fn start_sync_health_check(&mut self) {
+        if self.sync_in_flight {
+            return;
+        }
+        let cfg = match SyncConfig::from_settings_ignoring_gate(&self.settings) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                let msg = err.to_string();
+                self.settings_ui.sync_health_status = Some(format!("Check failed: {msg}"));
+                self.show_toast(msg, self.last_clock_secs);
+                return;
+            }
+        };
+        let device_id = self.store.device_id().unwrap_or_default();
+        self.sync_in_flight = true;
+        self.sync_state = SyncState::Testing;
+        self.settings_ui.sync_health_status = Some("Connecting…".to_owned());
+
+        let tx = self.sync_tx.clone();
+        let handle = self.app_handle.clone();
+        std::thread::spawn(move || {
+            let result = test_connection(&cfg, &device_id).map_err(|e| e.to_string());
+            let _ = tx.send(SyncEvent::HealthChecked { result });
+            if let Some(h) = handle {
+                h.update(|_, tx| tx.request_poll());
+            }
+        });
+    }
+
+    pub fn reset_and_resync(&mut self, now_secs: f64) {
+        if let Err(err) = self.store.reset_sync_state() {
+            self.show_toast(format!("Reset failed: {err}"), now_secs);
+            return;
+        }
+        self.refresh_sync_ui_meta();
+        if self.settings.privacy_allow_sync {
+            self.show_toast("Reset sync cursor — starting full sync…", now_secs);
+            self.start_sync(true);
+        } else {
+            self.show_toast("Sync cursor reset (enable Cloud Sync to run)", now_secs);
+        }
+    }
+
+    fn reload_notes_preserving_focus(&mut self, remote_changed_ids: &[NoteId]) {
+        self.flush_dirty_notes();
+        let prev_eph_id = self.ephemeral.get(self.ephemeral_idx).map(|n| n.id.clone());
+        if let Ok(mut eph) = self.store.list_ephemeral() {
+            if eph.is_empty() {
+                if let Ok(fresh) = self.store.create_ephemeral("") {
+                    eph.push(fresh);
+                }
+            }
+            self.ephemeral = eph;
+            if let Some(prev_id) = prev_eph_id {
+                if let Some(pos) = self.ephemeral.iter().position(|n| n.id == prev_id) {
+                    self.ephemeral_idx = pos;
+                } else {
+                    self.ephemeral_idx = self.ephemeral_idx.min(self.ephemeral.len() - 1);
+                }
+            } else {
+                self.ephemeral_idx = 0;
+            }
+        }
+        if let Ok(sl) = self.store.list_slotted() {
+            self.slotted = sl;
+        }
+        if let Ok(v) = self.store.list_void() {
+            self.void_notes_cache = v;
+        }
+
+        for id in remote_changed_ids {
+            self.primary_pane.forget_saved_edit(id);
+            self.secondary_pane.forget_saved_edit(id);
+        }
+
+        // Only re-bind panes whose note changed remotely or whose ID is no longer bound,
+        // avoiding unnecessary cursor disruption while typing.
+        let primary_id = self.pane_note_id(false);
+        let primary_needs_rebind = self.primary_pane.note_id.as_ref() != Some(&primary_id)
+            || remote_changed_ids.iter().any(|id| id == &primary_id);
+        if primary_needs_rebind {
+            let content = self.pane_note_content(false).to_owned();
+            self.primary_pane
+                .bind_note(&primary_id, &content, &self.settings, &self.currency_rates);
+        }
+        if self.settings.split_screen {
+            let sec_id = self.pane_note_id(true);
+            let sec_needs_rebind = self.secondary_pane.note_id.as_ref() != Some(&sec_id)
+                || remote_changed_ids.iter().any(|id| id == &sec_id);
+            if sec_needs_rebind {
+                let content = self.pane_note_content(true).to_owned();
+                self.secondary_pane
+                    .bind_note(&sec_id, &content, &self.settings, &self.currency_rates);
+            }
+        }
+    }
+
+    fn drain_sync_events(&mut self, now_secs: f64) -> bool {
+        let mut pending = Vec::new();
+        while let Ok(ev) = self.sync_rx.try_recv() {
+            pending.push(ev);
+        }
+        if pending.is_empty() {
+            return false;
+        }
+        let mut dirty = false;
+        for ev in pending {
+            self.sync_in_flight = false;
+            dirty = true;
+            match ev {
+                SyncEvent::HealthChecked { result } => match result {
+                    Ok(health) => {
+                        let r2 = if health.r2_enabled {
+                            "R2 images enabled"
+                        } else {
+                            "R2 images not configured (text-only sync)"
+                        };
+                        let msg = format!(
+                            "Connected (v{}, user '{}', {r2})",
+                            health.version, health.user_id
+                        );
+                        self.settings_ui.sync_health_status = Some(msg.clone());
+                        self.sync_state = SyncState::Idle;
+                        self.show_toast("Sync connection OK", now_secs);
+                    }
+                    Err(err) => {
+                        self.settings_ui.sync_health_status = Some(format!("Failed: {err}"));
+                        self.sync_state = SyncState::Error(err.clone());
+                        self.show_toast(format!("Connection failed: {err}"), now_secs);
+                    }
+                },
+                SyncEvent::Completed { manual, result } => match *result {
+                    Ok(resp) => {
+                        const MAX_SYNC_FOLLOWUP_ATTEMPTS: u8 = 3;
+                        const SYNC_FOLLOWUP_COOLDOWN_SECS: f64 = 1.0;
+
+                        if self.debug_log && !resp.rejected_non_conflict.is_empty() {
+                            eprintln!(
+                                "[rustnotes] sync non-conflict rejections: {:?}",
+                                resp.rejected_non_conflict
+                            );
+                        }
+                        if self.debug_log && !resp.skipped_images.is_empty() {
+                            eprintln!(
+                                "[rustnotes] sync skipped images: {:?}",
+                                resp.skipped_images
+                            );
+                        }
+                        for fname in &resp.downloaded_images {
+                            let img_path = self.data_dir.join(IMAGES_DIR_NAME).join(fname);
+                            self.images.invalidate(&img_path);
+                        }
+                        self.flush_dirty_notes();
+                        match commit_sync_batch(&mut self.store, &resp) {
+                            Ok(summary) => {
+                                if summary.pulled > 0
+                                    || summary.conflicts > 0
+                                    || summary.images_downloaded > 0
+                                {
+                                    self.reload_notes_preserving_focus(&summary.remote_changed_ids);
+                                }
+                                if resp.had_conflicts || summary.conflicts > 0 {
+                                    if self.sync_followup_attempts < MAX_SYNC_FOLLOWUP_ATTEMPTS {
+                                        self.sync_followup_attempts += 1;
+                                        self.sync_followup_needed = true;
+                                        self.sync_followup_at_secs =
+                                            Some(now_secs + SYNC_FOLLOWUP_COOLDOWN_SECS);
+                                    } else {
+                                        self.sync_followup_needed = false;
+                                        self.sync_followup_at_secs = None;
+                                    }
+                                } else {
+                                    self.sync_followup_attempts = 0;
+                                    self.sync_followup_at_secs = None;
+                                }
+                                if manual {
+                                    let msg = if summary.pushed == 0
+                                        && summary.pulled == 0
+                                        && summary.images_uploaded == 0
+                                        && summary.images_downloaded == 0
+                                    {
+                                        "Notes already up to date".to_owned()
+                                    } else {
+                                        format!(
+                                            "Synced ({} up, {} down{})",
+                                            summary.pushed,
+                                            summary.pulled,
+                                            if summary.conflicts > 0 {
+                                                format!(", {} conflict copy", summary.conflicts)
+                                            } else {
+                                                String::new()
+                                            }
+                                        )
+                                    };
+                                    self.show_toast(msg, now_secs);
+                                }
+                                self.sync_state = SyncState::Synced(summary);
+                                self.refresh_sync_ui_meta();
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                self.sync_followup_needed = false;
+                                self.sync_followup_at_secs = None;
+                                self.sync_state = SyncState::Error(msg.clone());
+                                if manual {
+                                    self.show_toast(format!("Sync commit error: {msg}"), now_secs);
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if self.debug_log {
+                            eprintln!("[rustnotes] sync error: {err}");
+                        }
+                        self.sync_followup_needed = false;
+                        self.sync_followup_at_secs = None;
+                        self.sync_state = SyncState::Error(err.clone());
+                        if manual {
+                            self.show_toast(format!("Sync failed: {err}"), now_secs);
+                        }
+                        self.refresh_sync_ui_meta();
+                    }
+                },
             }
         }
         dirty
@@ -2952,6 +3292,48 @@ pub fn poll(s: &mut RustNotesApp, now: f64, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_millis(150));
     }
 
+    if s.drain_sync_events(now) {
+        dirty = true;
+    }
+
+    if s.sync_in_flight {
+        tx.wake_after(Duration::from_millis(150));
+    } else if s.auto_update_check
+        && s.settings.privacy_allow_sync
+        && SyncConfig::from_settings(&s.settings).is_ok()
+    {
+        if !s.auto_sync_startup_done {
+            s.auto_sync_startup_done = true;
+            s.start_sync(false);
+            dirty = true;
+        } else if s.sync_followup_needed {
+            let ready_at = s.sync_followup_at_secs.unwrap_or(now);
+            if now >= ready_at {
+                s.start_sync(false);
+                dirty = true;
+            } else {
+                tx.wake_after(Duration::from_secs_f64((ready_at - now).max(0.05)));
+            }
+        } else if let Some(mutated_at) = s.last_local_mutation_secs {
+            let elapsed = now - mutated_at;
+            if elapsed >= 3.0 {
+                s.start_sync(false);
+                dirty = true;
+            } else {
+                tx.wake_after(Duration::from_secs_f64((3.0 - elapsed).max(0.1)));
+            }
+        } else if s.settings.sync_interval_secs > 0 {
+            let interval = s.settings.sync_interval_secs as f64;
+            let elapsed = now - s.last_sync_poll_secs;
+            if elapsed >= interval {
+                s.start_sync(false);
+                dirty = true;
+            } else {
+                tx.wake_after(Duration::from_secs_f64((interval - elapsed).clamp(0.5, 15.0)));
+            }
+        }
+    }
+
     // Active timer ticking
     if s.timer.status() == TimerStatus::Running {
         let prev = s.timer_ui.last_tick_secs.unwrap_or(now);
@@ -3805,6 +4187,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
         &active_theme,
         &s.settings_ui,
         &s.update_state,
+        &s.sync_state,
         win_w,
         win_h,
     ) {
@@ -5549,6 +5932,15 @@ pub fn native_menu_items() -> Vec<MenuItem<RustNotesApp>> {
         insert_image = insert_image.key_equivalent(shortcut);
     }
 
+    let sync_now = MenuItem::new("Sync Notes Now", |s: &mut RustNotesApp, _tx: &mut Tx| {
+        if !s.settings.privacy_allow_sync || s.settings.sync_server_url.is_empty() {
+            s.open_settings_tab(SettingsTab::Sync);
+        } else {
+            s.start_sync(true);
+        }
+    })
+    .id("sync-now");
+
     let check_updates = MenuItem::new("Check for Updates…", |s: &mut RustNotesApp, _tx: &mut Tx| {
         s.open_settings_tab(SettingsTab::General);
         s.start_update_check(true);
@@ -5562,7 +5954,13 @@ pub fn native_menu_items() -> Vec<MenuItem<RustNotesApp>> {
     if let Ok(shortcut) = "mod+comma".parse::<Shortcut>() {
         settings = settings.key_equivalent(shortcut);
     }
-    vec![MenuItem::separator(), insert_image, check_updates, settings]
+    vec![
+        MenuItem::separator(),
+        insert_image,
+        sync_now,
+        check_updates,
+        settings,
+    ]
 }
 
 pub fn scene_image(s: &mut RustNotesApp) {
@@ -6370,7 +6768,7 @@ mod tests {
     #[test]
     fn native_app_menu_includes_settings_item_and_opens_settings() {
         let items = native_menu_items();
-        assert_eq!(items.len(), 4);
+        assert_eq!(items.len(), 5);
         assert!(items[0].is_separator());
         assert_eq!(items[0].location(), &rune::MenuLocation::App);
 
@@ -6384,6 +6782,13 @@ mod tests {
             insert_img_item.key_equivalent_shortcut(),
             Some(&"mod+shift+i".parse::<Shortcut>().unwrap())
         );
+
+        let sync_item = items
+            .iter()
+            .find(|i| i.item_id() == "sync-now")
+            .expect("Sync Notes Now menu item missing");
+        assert_eq!(sync_item.location(), &rune::MenuLocation::App);
+        assert_eq!(sync_item.title(), "Sync Notes Now");
 
         let check_item = items
             .iter()
@@ -7119,6 +7524,158 @@ mod tests {
         rt.frame(0.3);
         let _ = std::fs::remove_dir_all(&src_dir);
         let _ = std::fs::remove_dir_all(&rt.state.data_dir);
+    }
+
+    #[test]
+    fn settings_sync_tab_renders_and_updates_privacy_gate() {
+        let mut app = test_app();
+        app.open_settings_tab(SettingsTab::Sync);
+        let mut rt = test_runtime(app);
+        rt.frame(0.1);
+        assert!(rt.find("sync-config-card").is_some());
+        assert!(rt.find("sync-status-card").is_some());
+        assert!(rt.find("sync-url-input").is_some());
+        assert!(rt.find("sync-now-btn").is_some());
+        assert!(rt.find("sync-test-btn").is_some());
+        assert!(!rt.state.settings.privacy_allow_sync);
+
+        rt.click("sync-enable-toggle");
+        rt.frame(0.2);
+        assert!(rt.state.settings.privacy_allow_sync);
+        assert!(rt.state.store.load_settings().unwrap().privacy_allow_sync);
+
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+    }
+
+    #[test]
+    fn settings_sync_token_input_stays_mounted_after_first_keystroke() {
+        let mut app = test_app();
+        app.open_settings_tab(SettingsTab::Sync);
+        let mut rt = test_runtime(app);
+        rt.frame(0.1);
+
+        assert!(!rt.state.settings_ui.sync_show_token);
+        assert!(rt.find("sync-token-input").is_some());
+
+        // Focus empty token field and type the first character
+        rt.click("sync-token-input");
+        rt.frame(0.2);
+        rt.key(KeyEvent {
+            key: Key::Text("s".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.3);
+
+        // Input must stay mounted and visible so user can continue typing
+        assert!(rt.state.settings_ui.sync_show_token);
+        assert_eq!(rt.state.settings.sync_auth_token, "s");
+        assert!(rt.find("sync-token-input").is_some());
+        assert!(rt.find("sync-token-masked").is_none());
+
+        // Type second character without re-clicking
+        rt.key(KeyEvent {
+            key: Key::Text("e".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.4);
+        assert_eq!(rt.state.settings.sync_auth_token, "se");
+        assert!(rt.find("sync-token-input").is_some());
+
+        // Clicking Hide masks the non-empty token; Edit / Show restores the input
+        rt.click("sync-token-toggle");
+        rt.frame(0.5);
+        assert!(!rt.state.settings_ui.sync_show_token);
+        assert!(rt.find("sync-token-masked").is_some());
+        assert!(rt.find("sync-token-input").is_none());
+
+        rt.click("sync-token-toggle");
+        rt.frame(0.6);
+        assert!(rt.state.settings_ui.sync_show_token);
+        assert!(rt.find("sync-token-input").is_some());
+    }
+
+    #[test]
+    fn sync_followup_is_bounded_and_respects_cooldown_and_flushes_dirty_notes() {
+        let mut app = test_app();
+        app.settings.privacy_allow_sync = true;
+        app.settings.sync_server_url = "https://sync.example.com".to_owned();
+        app.settings.sync_auth_token = "tok".to_owned();
+        app.auto_sync_startup_done = true;
+
+        // Stage a dirty note edit before a SyncEvent::Completed arrives
+        let note_id = app.current_ephemeral().id.clone();
+        app.stage_note_edit(&note_id, "In-flight local keystroke");
+        assert!(app.dirty_notes.contains_key(&note_id));
+
+        let empty_resp = |had_conflicts: bool| crate::integrations::SyncBatchResponse {
+            server_url: "https://sync.example.com".to_owned(),
+            pushed_snapshot: HashMap::new(),
+            accepted: Vec::new(),
+            remote_records: Vec::new(),
+            new_cursor: 1,
+            uploaded_images: Vec::new(),
+            downloaded_images: Vec::new(),
+            had_conflicts,
+            rejected_non_conflict: vec![("bad-id".to_owned(), "content_too_large".to_owned())],
+            skipped_images: Vec::new(),
+            r2_disabled: false,
+        };
+
+        // 1. Non-conflict rejection does NOT arm sync_followup_needed, and flushes dirty_notes
+        app.sync_tx
+            .send(SyncEvent::Completed {
+                manual: false,
+                result: Box::new(Ok(empty_resp(false))),
+            })
+            .unwrap();
+        assert!(app.drain_sync_events(10.0));
+        assert!(app.dirty_notes.is_empty());
+        assert_eq!(
+            app.store.get_note(&note_id).unwrap().unwrap().content,
+            "In-flight local keystroke"
+        );
+        assert!(!app.sync_followup_needed);
+        assert_eq!(app.sync_followup_attempts, 0);
+
+        // 2. Repeated conflict responses arm a cooldown and cap at 3 follow-up attempts
+        for attempt in 1..=3u8 {
+            let now = 20.0 + attempt as f64;
+            app.sync_tx
+                .send(SyncEvent::Completed {
+                    manual: false,
+                    result: Box::new(Ok(empty_resp(true))),
+                })
+                .unwrap();
+            app.drain_sync_events(now);
+            assert!(app.sync_followup_needed);
+            assert_eq!(app.sync_followup_attempts, attempt);
+            assert_eq!(app.sync_followup_at_secs, Some(now + 1.0));
+        }
+
+        // 4th consecutive conflict hits the cap and stops re-arming
+        app.sync_tx
+            .send(SyncEvent::Completed {
+                manual: false,
+                result: Box::new(Ok(empty_resp(true))),
+            })
+            .unwrap();
+        app.drain_sync_events(30.0);
+        assert!(!app.sync_followup_needed);
+        assert_eq!(app.sync_followup_attempts, 3);
+        assert_eq!(app.sync_followup_at_secs, None);
+
+        // A clean sync resets the attempt counter
+        app.sync_tx
+            .send(SyncEvent::Completed {
+                manual: false,
+                result: Box::new(Ok(empty_resp(false))),
+            })
+            .unwrap();
+        app.drain_sync_events(35.0);
+        assert_eq!(app.sync_followup_attempts, 0);
+        assert!(!app.sync_followup_needed);
     }
 
     #[test]

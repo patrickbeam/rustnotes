@@ -1,0 +1,20 @@
+name = "rustnotes-sync"
+main = "src/index.ts"
+compatibility_date = "2025-04-01"
+
+# 1. Create your D1 database:
+#      npx wrangler d1 create rustnotes-sync
+#    Paste the returned `database_id` below.
+[[d1_databases]]
+binding = "DB"
+database_name = "rustnotes-sync"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+# 2. (Optional) Enable inline screenshot/image syncing with Cloudflare R2:
+#      npx wrangler r2 bucket create rustnotes-images
+#    Then uncomment the block below before running `npm run deploy`.
+#
+# [[r2_buckets]]
+# binding = "IMAGES"
+# bucket_name = "rustnotes-images"

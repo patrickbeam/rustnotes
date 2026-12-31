@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use chrono::{DateTime, Local, Utc};
 use rune::tok::motion;
 use rune::{col, el, row, text, text_input, Color, Cursor, El, ScrollSpec, TextEdit, Tx};
 
@@ -9,6 +10,7 @@ use crate::domain::{
 };
 use crate::extensions::ExtensionRegistry;
 use crate::integrations::currency::DEFAULT_RATES_ENDPOINT;
+use crate::integrations::sync::SyncState;
 use crate::integrations::updater::{UpdateState, CURRENT_VERSION, DEFAULT_RELEASES_API_URL};
 use crate::storage::BackupInfo;
 use crate::ui::app::RustNotesApp;
@@ -30,11 +32,12 @@ pub enum SettingsTab {
     Shortcuts,
     Export,
     Extensions,
+    Sync,
     Privacy,
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 9] = [
+    const ALL: [SettingsTab; 10] = [
         Self::General,
         Self::Appearance,
         Self::Editor,
@@ -43,6 +46,7 @@ impl SettingsTab {
         Self::Shortcuts,
         Self::Export,
         Self::Extensions,
+        Self::Sync,
         Self::Privacy,
     ];
 
@@ -56,6 +60,7 @@ impl SettingsTab {
             Self::Shortcuts => "Shortcuts",
             Self::Export => "Export",
             Self::Extensions => "Extensions",
+            Self::Sync => "Sync",
             Self::Privacy => "Privacy",
         }
     }
@@ -77,6 +82,13 @@ pub struct SettingsUiState {
     pub custom_rate_val: TextEdit,
     pub obsidian_vault_edit: TextEdit,
     pub custom_export_url_edit: TextEdit,
+    pub sync_url_edit: TextEdit,
+    pub sync_token_edit: TextEdit,
+    pub sync_show_token: bool,
+    pub sync_health_status: Option<String>,
+    pub sync_device_id: String,
+    pub sync_pending_count: usize,
+    pub sync_last_at: Option<DateTime<Utc>>,
     pub currency_status: Option<String>,
     pub backups: Vec<BackupInfo>,
 }
@@ -101,6 +113,13 @@ impl SettingsUiState {
             custom_rate_val: TextEdit::default(),
             obsidian_vault_edit: TextEdit::new(&settings.obsidian_vault),
             custom_export_url_edit: TextEdit::new(&settings.custom_export_url_scheme),
+            sync_url_edit: TextEdit::new(&settings.sync_server_url),
+            sync_token_edit: TextEdit::new(&settings.sync_auth_token),
+            sync_show_token: false,
+            sync_health_status: None,
+            sync_device_id: String::new(),
+            sync_pending_count: 0,
+            sync_last_at: None,
             currency_status: None,
             backups: Vec::new(),
         }
@@ -168,6 +187,7 @@ pub fn view_settings_modal(
     active_theme: &ThemePalette,
     state: &SettingsUiState,
     update_state: &UpdateState,
+    sync_state: &SyncState,
     win_w: f32,
     win_h: f32,
 ) -> Option<El> {
@@ -209,6 +229,8 @@ pub fn view_settings_modal(
                     s.settings_ui.tab = tab;
                     if tab == SettingsTab::Appearance {
                         s.fonts.ensure_system_fonts_loaded();
+                    } else if tab == SettingsTab::Sync {
+                        s.refresh_sync_ui_meta();
                     }
                     tx.scroll_into_view_in(
                         "settings-tabs-strip",
@@ -280,6 +302,8 @@ pub fn view_settings_modal(
                     s.settings_ui.tab = next;
                     if next == SettingsTab::Appearance {
                         s.fonts.ensure_system_fonts_loaded();
+                    } else if next == SettingsTab::Sync {
+                        s.refresh_sync_ui_meta();
                     }
                     tx.scroll_into_view_in(
                         "settings-tabs-strip",
@@ -321,6 +345,7 @@ pub fn view_settings_modal(
         SettingsTab::Shortcuts => view_tab_shortcuts(c),
         SettingsTab::Export => view_tab_export(settings, state, c),
         SettingsTab::Extensions => view_tab_extensions(settings, extensions, data_dir, c),
+        SettingsTab::Sync => view_tab_sync(settings, state, sync_state, c),
         SettingsTab::Privacy => view_tab_privacy(settings, c),
     };
 
@@ -2034,12 +2059,326 @@ fn view_tab_extensions(
     card("ext-card", "Extensions", c, rows)
 }
 
+fn view_tab_sync(
+    settings: &Settings,
+    state: &SettingsUiState,
+    sync_state: &SyncState,
+    c: SettingsColors,
+) -> El {
+    let status_line = match sync_state {
+        SyncState::Idle => {
+            if !settings.privacy_allow_sync {
+                "Cloud sync is off. Configure your Cloudflare Worker URL and token, then enable sync."
+                    .to_owned()
+            } else if settings.sync_server_url.is_empty() || settings.sync_auth_token.is_empty() {
+                "Enter your Worker URL and auth token to start syncing.".to_owned()
+            } else {
+                "Ready to sync.".to_owned()
+            }
+        }
+        SyncState::Syncing => "Syncing notes with server…".to_owned(),
+        SyncState::Testing => "Testing connection to sync server…".to_owned(),
+        SyncState::Synced(sum) => {
+            let mut parts = Vec::new();
+            if sum.pushed > 0 {
+                parts.push(format!("{} pushed", sum.pushed));
+            }
+            if sum.pulled > 0 {
+                parts.push(format!("{} pulled", sum.pulled));
+            }
+            if sum.images_uploaded > 0 {
+                parts.push(format!("{} img up", sum.images_uploaded));
+            }
+            if sum.images_downloaded > 0 {
+                parts.push(format!("{} img down", sum.images_downloaded));
+            }
+            if sum.conflicts > 0 {
+                parts.push(format!("{} conflict copy", sum.conflicts));
+            }
+            if parts.is_empty() {
+                format!("Up to date (cursor {}).", sum.cursor)
+            } else {
+                format!("Synced ({}) — cursor {}.", parts.join(", "), sum.cursor)
+            }
+        }
+        SyncState::Error(msg) => format!("Sync error: {msg}"),
+    };
+
+    let last_sync_str = match state.sync_last_at {
+        Some(ts) => ts.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string(),
+        None => "Never".to_owned(),
+    };
+
+    let token_has_value = !state.sync_token_edit.text.trim().is_empty();
+    let token_control = if state.sync_show_token || !token_has_value {
+        row()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(6.0)
+            .items_center()
+            .child(
+                text_input(&state.sync_token_edit, ui_text_style(11.5, false).mono())
+                    .key("sync-token-input")
+                    .label("Sync auth token")
+                    .single_line()
+                    .placeholder("Bearer token (SYNC_TOKEN secret)", c.subtle.alpha(0.6))
+                    .color(c.fg)
+                    .grow(1.0)
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(5.0)
+                    .fill(c.ctrl_bg)
+                    .on_edit(|s: &mut RustNotesApp| &mut s.settings_ui.sync_token_edit)
+                    .on_input_change(|s: &mut RustNotesApp, _| {
+                        s.settings_ui.sync_show_token = true;
+                        s.settings.sync_auth_token =
+                            s.settings_ui.sync_token_edit.text.trim().to_owned();
+                        s.save_settings();
+                    }),
+            )
+            .child(action_btn(
+                "sync-token-toggle",
+                if state.sync_show_token { "Hide" } else { "Show" },
+                false,
+                c,
+                |s, _| {
+                    s.settings_ui.sync_show_token = !s.settings_ui.sync_show_token;
+                },
+            ))
+    } else {
+        row()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(6.0)
+            .items_center()
+            .child(
+                el()
+                    .key("sync-token-masked")
+                    .grow(1.0)
+                    .px(8.0)
+                    .py(5.0)
+                    .radius(5.0)
+                    .fill(c.ctrl_bg)
+                    .child(
+                        text("••••••••••••••••••••••••")
+                            .font(ui_text_style(11.5, false).mono())
+                            .color(c.subtle),
+                    ),
+            )
+            .child(action_btn("sync-token-toggle", "Edit / Show", false, c, |s, tx| {
+                s.settings_ui.sync_show_token = true;
+                tx.focus("sync-token-input", false);
+            }))
+    };
+
+    let busy = matches!(sync_state, SyncState::Syncing | SyncState::Testing);
+
+    let mut status_col = col()
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .gap(5.0)
+        .child(
+            text(status_line)
+                .font(ui_text_style(12.0, matches!(sync_state, SyncState::Error(_))))
+                .color(if matches!(sync_state, SyncState::Error(_)) {
+                    Color::srgb_u8(224, 96, 96)
+                } else {
+                    c.fg
+                })
+                .wrap(),
+        )
+        .child(
+            text(format!(
+                "Last synced: {last_sync_str}  ·  Pending changes: {}",
+                state.sync_pending_count
+            ))
+            .font(ui_text_style(11.0, false))
+            .color(c.subtle),
+        );
+
+    if !state.sync_device_id.is_empty() {
+        status_col = status_col.child(
+            text(format!("Device ID: {}", state.sync_device_id))
+                .font(ui_text_style(10.5, false).mono())
+                .color(c.subtle)
+                .truncate(),
+        );
+    }
+    if let Some(health) = &state.sync_health_status {
+        status_col = status_col.child(
+            text(health.clone())
+                .font(ui_text_style(11.0, false))
+                .color(c.accent)
+                .wrap(),
+        );
+    }
+
+    let actions_row = row()
+        .w_full()
+        .px(12.0)
+        .py(9.0)
+        .gap(8.0)
+        .flex_wrap()
+        .items_center()
+        .child(action_btn(
+            "sync-now-btn",
+            if busy { "Syncing…" } else { "Sync Now" },
+            true,
+            c,
+            |s, _| {
+                s.start_sync(true);
+            },
+        ))
+        .child(action_btn(
+            "sync-test-btn",
+            "Test Connection",
+            false,
+            c,
+            |s, _| {
+                s.start_sync_health_check();
+            },
+        ))
+        .child(action_btn(
+            "sync-reset-btn",
+            "Full Re-Sync",
+            false,
+            c,
+            |s, tx| {
+                s.reset_and_resync(tx.t());
+            },
+        ));
+
+    col()
+        .w_full()
+        .gap(12.0)
+        .child(card(
+            "sync-config-card",
+            "Cloud Sync (Cloudflare Worker + D1 + R2)",
+            c,
+            vec![
+                toggle_row(
+                    "sync-enable-toggle",
+                    "Enable Cloud Sync",
+                    Some("Syncs ephemeral notes, 9 slotted notes, The Void, and images across macOS & Linux."),
+                    settings.privacy_allow_sync,
+                    c,
+                    |s, _| {
+                        s.settings.privacy_allow_sync = !s.settings.privacy_allow_sync;
+                        s.save_settings();
+                        if s.settings.privacy_allow_sync {
+                            s.start_sync(false);
+                        }
+                    },
+                ),
+                row()
+                    .w_full()
+                    .px(12.0)
+                    .py(9.0)
+                    .gap(8.0)
+                    .items_center()
+                    .child(
+                        text("Server URL")
+                            .font(ui_text_style(12.0, false))
+                            .color(c.fg)
+                            .w(105.0),
+                    )
+                    .child(
+                        text_input(&state.sync_url_edit, ui_text_style(11.5, false).mono())
+                            .key("sync-url-input")
+                            .label("Sync server URL")
+                            .single_line()
+                            .placeholder("https://rustnotes-sync.<you>.workers.dev", c.subtle.alpha(0.6))
+                            .color(c.fg)
+                            .grow(1.0)
+                            .px(8.0)
+                            .py(4.0)
+                            .radius(5.0)
+                            .fill(c.ctrl_bg)
+                            .on_edit(|s: &mut RustNotesApp| &mut s.settings_ui.sync_url_edit)
+                            .on_input_change(|s: &mut RustNotesApp, _| {
+                                s.settings.sync_server_url = s
+                                    .settings_ui
+                                    .sync_url_edit
+                                    .text
+                                    .trim()
+                                    .trim_end_matches('/')
+                                    .to_owned();
+                                s.save_settings();
+                            }),
+                    ),
+                row()
+                    .w_full()
+                    .px(12.0)
+                    .py(9.0)
+                    .gap(8.0)
+                    .items_center()
+                    .child(
+                        text("Auth Token")
+                            .font(ui_text_style(12.0, false))
+                            .color(c.fg)
+                            .w(105.0),
+                    )
+                    .child(token_control),
+                choice_row(
+                    "sync-interval",
+                    "Auto-sync interval",
+                    settings.sync_interval_secs,
+                    &[
+                        ("Manual", 0),
+                        ("15s", 15),
+                        ("30s", 30),
+                        ("1m", 60),
+                        ("5m", 300),
+                    ],
+                    c,
+                    |s, v, _| {
+                        s.settings.sync_interval_secs = v;
+                        s.save_settings();
+                    },
+                ),
+                toggle_row(
+                    "sync-images-toggle",
+                    "Sync inline images (Cloudflare R2)",
+                    Some("Uploads/downloads attached screenshots and images. Automatically skipped if R2 is not configured on your Worker."),
+                    settings.sync_images,
+                    c,
+                    |s, _| {
+                        s.settings.sync_images = !s.settings.sync_images;
+                        s.save_settings();
+                    },
+                ),
+            ],
+        ))
+        .child(card(
+            "sync-status-card",
+            "Status & Actions",
+            c,
+            vec![status_col, actions_row],
+        ))
+}
+
 fn view_tab_privacy(settings: &Settings, c: SettingsColors) -> El {
     card(
         "priv-card",
         "Network & Privacy Gates (all default to off)",
         c,
         vec![
+            toggle_row(
+                "priv-sync",
+                "Allow Cloud Sync (Cloudflare Worker + D1 + R2)",
+                Some(if settings.sync_server_url.is_empty() {
+                    "No sync server configured yet (configure in Settings > Sync)."
+                } else {
+                    settings.sync_server_url.as_str()
+                }),
+                settings.privacy_allow_sync,
+                c,
+                |s, _| {
+                    s.settings.privacy_allow_sync = !s.settings.privacy_allow_sync;
+                    s.save_settings();
+                },
+            ),
             toggle_row(
                 "priv-currency",
                 "Allow daily currency rate fetches",

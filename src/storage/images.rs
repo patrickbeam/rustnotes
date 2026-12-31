@@ -234,7 +234,25 @@ pub fn resolve_image_path(data_dir: &Path, target: &str) -> Option<PathBuf> {
 }
 
 pub fn validate_managed_image_filename(filename: &str) -> bool {
-    if filename.is_empty() || filename.contains('/') || filename.contains('\\') {
+    if filename.is_empty() || filename.len() > 255 || filename.contains("..") {
+        return false;
+    }
+    let bytes = filename.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    let Some((stem, ext)) = filename.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty()
+        || stem.len() > 250
+        || !stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b' ' | b'(' | b')' | b'-'))
+    {
+        return false;
+    }
+    if !ext.bytes().all(|b| b.is_ascii_alphabetic()) || !is_supported_image_extension(ext) {
         return false;
     }
     let p = Path::new(filename);
@@ -242,7 +260,29 @@ pub fn validate_managed_image_filename(filename: &str) -> bool {
     matches!(
         (comps.next(), comps.next()),
         (Some(Component::Normal(_)), None)
-    ) && is_supported_image_file(p)
+    )
+}
+
+/// Save bytes under a specific managed image filename (`images/<filename>`) atomically.
+pub fn save_managed_image_bytes(
+    data_dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, ImageStoreError> {
+    if !validate_managed_image_filename(filename) {
+        return Err(ImageStoreError::UnsupportedFormat(filename.to_owned()));
+    }
+    if bytes.is_empty() {
+        return Err(ImageStoreError::EmptyImage);
+    }
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(ImageStoreError::TooLarge(bytes.len()));
+    }
+
+    let images_dir = data_dir.join(IMAGES_DIR_NAME);
+    fs::create_dir_all(&images_dir)?;
+
+    Ok(write_file_atomic(&images_dir, filename, bytes)?)
 }
 
 /// Delete unreferenced managed image files inside `data_dir/images/`.
@@ -277,6 +317,7 @@ pub fn cleanup_orphan_images(data_dir: &Path, keep_filenames: &HashSet<String>) 
     }
     deleted
 }
+
 /// Extract unique managed image filenames (`img-...png`) referenced via Markdown `![alt](images/...)`.
 pub fn extract_managed_image_filenames(content: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -329,6 +370,7 @@ pub fn extract_managed_image_filenames(content: &str) -> Vec<String> {
     }
     out
 }
+
 /// Extract a safe managed relative path (`images/<filename>`) if `target` points into `images/`.
 pub fn managed_image_rel_path(target: &str) -> Option<String> {
     let trimmed = target.trim();
@@ -1264,5 +1306,36 @@ mod tests {
         assert!(nested_png.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_managed_image_filename_matches_server_rules() {
+        assert!(validate_managed_image_filename("img-20260101-120000-abcd1234.png"));
+        assert!(validate_managed_image_filename("my diagram (1).png"));
+        assert!(validate_managed_image_filename("diagram.v2.JPG"));
+        assert!(validate_managed_image_filename(&format!(
+            "{}.png",
+            "a".repeat(250)
+        )));
+
+        assert!(!validate_managed_image_filename(""));
+        assert!(!validate_managed_image_filename(".hidden.png"));
+        assert!(!validate_managed_image_filename("..png"));
+        assert!(!validate_managed_image_filename("foo..bar.png"));
+        assert!(!validate_managed_image_filename("sub/img.png"));
+        assert!(!validate_managed_image_filename("sub\\img.png"));
+        assert!(!validate_managed_image_filename("bad\x00name.png"));
+        assert!(!validate_managed_image_filename("bad\nname.png"));
+        assert!(!validate_managed_image_filename(" leading.png"));
+        assert!(!validate_managed_image_filename("trailing.png "));
+        assert!(!validate_managed_image_filename("note.txt"));
+        assert!(!validate_managed_image_filename(&format!(
+            "{}.png",
+            "a".repeat(251)
+        )));
+        assert!(!validate_managed_image_filename(&format!(
+            "{}.png",
+            "a".repeat(252)
+        )));
     }
 }
