@@ -3,6 +3,7 @@ use rune::{canvas_with, col, el, row, text, Color, Cursor, El, ScrollSpec, Shape
 use crate::domain::VoidNote;
 use crate::ui::app::RustNotesApp;
 use crate::ui::fonts::ui_text_style;
+use crate::ui::scrollbar::with_vertical_scrollbar;
 use crate::ui::theme::ThemePalette;
 
 #[derive(Clone, Debug, Default)]
@@ -291,13 +292,29 @@ pub fn view_void_modal(
             list_col = list_col.child(item);
         }
 
-        col()
-            .key("void-scroll")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec { stick_bottom: false })
-            .child(list_col)
+        let sb_thumb = if is_dark {
+            fg_mid.alpha(0.45)
+        } else {
+            fg_mid.alpha(0.38)
+        };
+        let sb_track = if is_dark {
+            Color::srgba_u8(255, 255, 255, 20)
+        } else {
+            Color::srgba_u8(0, 0, 0, 18)
+        };
+        with_vertical_scrollbar(
+            "void-scroll",
+            col()
+                .key("void-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(list_col),
+            sb_thumb,
+            sb_track,
+            14.0,
+        )
     };
 
     let body_wrap = col()

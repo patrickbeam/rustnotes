@@ -44,6 +44,7 @@ use crate::storage::{is_supported_image_file, resolve_image_path};
 use crate::ui::app::{AppImageCache, LightboxImage, RustNotesApp};
 use crate::ui::fonts::{note_text_style, ui_text_style};
 use crate::ui::paper::{paper_canvas, paper_line_height};
+use crate::ui::scrollbar::{scrollbar_colors_for_theme, with_vertical_scrollbar};
 use crate::ui::theme::{hex_to_color, hex_to_color_alpha, ThemePalette};
 
 pub const PRIMARY_EDITOR_KEY: &str = "note-editor-primary";
@@ -2984,13 +2985,21 @@ pub fn view_note_pane(
         content_col = content_col.child(count_col);
     }
 
-    let scroll = col()
-        .key(format!("pane-scroll-{}", state.pane_id))
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .child(content_col);
+    let (sb_thumb, sb_track) = scrollbar_colors_for_theme(theme);
+    let scroll_key = format!("pane-scroll-{}", state.pane_id);
+    let scroll = with_vertical_scrollbar(
+        &scroll_key,
+        col()
+            .key(scroll_key.clone())
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(content_col),
+        sb_thumb,
+        sb_track,
+        0.0,
+    );
 
     let paper = paper_canvas(
         &format!("pane-paper-{}", state.pane_id),

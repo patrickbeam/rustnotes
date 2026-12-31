@@ -15,6 +15,7 @@ use crate::ui::app::RustNotesApp;
 use crate::ui::fonts::{
     font_display_name, note_text_style, ui_text_style, FontFilter, FontRegistry, FontSourceKind,
 };
+use crate::ui::scrollbar::with_vertical_scrollbar;
 use crate::ui::theme::{contrast_ink, hex_to_color, ThemePalette, ThemeRegistry};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -180,7 +181,11 @@ pub fn view_settings_modal(
     let panel_h = (win_h - pad * 2.0).clamp(220.0, 620.0);
 
     // Compact single-row tab strip (horizontally scrollable on narrow windows, never wrapping)
-    let mut tabs_row = row().key("settings-tabs").gap(3.0).items_center();
+    let mut tabs_row = row()
+        .key("settings-tabs")
+        .gap(if compact { 2.0 } else { 3.0 })
+        .pr(if compact { 14.0 } else { 4.0 })
+        .items_center();
     for tab in SettingsTab::ALL {
         let active = tab == state.tab;
         tabs_row = tabs_row.child(
@@ -189,7 +194,7 @@ pub fn view_settings_modal(
                 .role("tab")
                 .label(tab.label())
                 .shrink_by(0.0)
-                .px(if compact { 7.0 } else { 8.0 })
+                .px(if compact { 5.5 } else { 8.0 })
                 .py(4.0)
                 .radius(6.0)
                 .fill(if active { c.accent } else { Color::TRANSPARENT })
@@ -199,15 +204,19 @@ pub fn view_settings_modal(
                     c.ctrl_bg.alpha(0.65)
                 })
                 .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut RustNotesApp| {
+                .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
                     s.settings_ui.tab = tab;
                     if tab == SettingsTab::Appearance {
                         s.fonts.ensure_system_fonts_loaded();
                     }
+                    tx.scroll_into_view_in(
+                        "settings-tabs-strip",
+                        format!("settings-tab-{}", tab.label()),
+                    );
                 })
                 .child(
                     text(tab.label())
-                        .font(ui_text_style(11.0, active))
+                        .font(ui_text_style(if compact { 10.5 } else { 11.0 }, active))
                         .color(if active { c.accent_ink } else { c.fg }),
                 ),
         );
@@ -220,7 +229,7 @@ pub fn view_settings_modal(
         .h(26.0)
         .scroll_x()
         .scroll_x_wheel(true)
-        .scroll_edge_fade(10.0)
+        .scroll_edge_fade(if compact { 24.0 } else { 14.0 })
         .child(tabs_row);
 
     let done_bg = if c.is_dark {
@@ -261,7 +270,7 @@ pub fn view_settings_modal(
                 .border(1.0, done_border)
                 .hover(c.accent.alpha(0.22))
                 .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut RustNotesApp| {
+                .on_press(move |s: &mut RustNotesApp, tx: &mut Tx| {
                     let idx = SettingsTab::ALL
                         .iter()
                         .position(|&t| t == current_tab)
@@ -271,6 +280,10 @@ pub fn view_settings_modal(
                     if next == SettingsTab::Appearance {
                         s.fonts.ensure_system_fonts_loaded();
                     }
+                    tx.scroll_into_view_in(
+                        "settings-tabs-strip",
+                        format!("settings-tab-{}", next.label()),
+                    );
                 })
                 .child(text("›").font(ui_text_style(13.0, true)).color(c.fg)),
         );
@@ -310,20 +323,37 @@ pub fn view_settings_modal(
         SettingsTab::Privacy => view_tab_privacy(settings, c),
     };
 
-    let scroll = col()
-        .key("settings-scroll")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .clip_soft(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .child(
-            col()
-                .w_full()
-                .padding(if compact { 10.0 } else { 12.0 })
-                .gap(if compact { 9.0 } else { 10.0 })
-                .child(tab_body),
-        );
+    let sb_thumb = if c.is_dark {
+        c.fg.alpha(0.42)
+    } else {
+        c.fg.alpha(0.36)
+    };
+    let sb_track = if c.is_dark {
+        Color::srgba_u8(255, 255, 255, 20)
+    } else {
+        Color::srgba_u8(0, 0, 0, 18)
+    };
+    let scroll = with_vertical_scrollbar(
+        "settings-scroll",
+        col()
+            .key("settings-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .clip_soft(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                col()
+                    .w_full()
+                    .padding(if compact { 10.0 } else { 12.0 })
+                    .pr(if compact { 14.0 } else { 16.0 })
+                    .gap(if compact { 9.0 } else { 10.0 })
+                    .child(tab_body),
+            ),
+        sb_thumb,
+        sb_track,
+        18.0,
+    );
 
     let panel = col()
         .key("settings-modal-panel")

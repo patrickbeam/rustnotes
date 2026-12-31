@@ -8029,9 +8029,42 @@ mod tests {
             .headless_runtime((420.0, 280.0), Env { system_dark: false, scale: 2.0 });
         rt.frame(0.05);
         assert!(rt.find("settings-tabs-next").is_some());
+        let elems_420 = rt.elements();
+        let sb_thumb = elems_420
+            .iter()
+            .find(|e| e.key.as_deref() == Some("settings-scroll-sb-thumb"))
+            .expect("settings scrollbar thumb mounted");
+        assert!(
+            sb_thumb.rect[2] >= 4.0 && sb_thumb.rect[3] >= 24.0,
+            "overflowing 420x280 Settings must show visible scrollbar thumb, got {:?}",
+            sb_thumb.rect
+        );
+        let strip = elems_420
+            .iter()
+            .find(|e| e.key.as_deref() == Some("settings-tabs-strip"))
+            .expect("settings-tabs-strip mounted");
+        let kw_tab = elems_420
+            .iter()
+            .find(|e| e.key.as_deref() == Some("settings-tab-Keywords"))
+            .expect("settings-tab-Keywords mounted");
+        assert!(
+            kw_tab.rect[0] + kw_tab.rect[2] <= strip.rect[0] + strip.rect[2] + 1.0,
+            "Keywords tab {:?} must fit inside compact tab strip {:?} without mid-word clipping",
+            kw_tab.rect,
+            strip.rect
+        );
         rt.click("settings-tabs-next");
         rt.frame(0.1);
         assert_eq!(rt.state.settings_ui.tab, SettingsTab::Editor);
+        // Stepping forward to Shortcuts reveals the tab inside settings-tabs-strip
+        for _ in 0..3 {
+            rt.click("settings-tabs-next");
+            rt.frame(0.15);
+        }
+        assert_eq!(rt.state.settings_ui.tab, SettingsTab::Shortcuts);
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
         let _ = std::fs::remove_dir_all(&rt.state.data_dir);
 
         // 2. Void modal renders cleanly in light mode with dialog + backdrop labels
