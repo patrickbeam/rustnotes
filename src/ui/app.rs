@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -432,6 +433,11 @@ pub struct RustNotesApp {
     protected_undo_images: HashSet<String>,
     pub top_chrome_hovered: bool,
     pub bottom_chrome_hovered: bool,
+    pub chrome_hidden_while_editing: bool,
+    chrome_hover_suppressed: bool,
+    chrome_suppress_origin: Option<[f32; 2]>,
+    cached_titlebar_leading: Cell<f32>,
+    prev_titlebar_controls_visible: Cell<bool>,
     pub export_menu_open: bool,
     pub image_nav_open: bool,
     pub compact_inline_images: bool,
@@ -600,6 +606,11 @@ impl RustNotesApp {
             protected_undo_images: HashSet::new(),
             top_chrome_hovered: false,
             bottom_chrome_hovered: false,
+            chrome_hidden_while_editing: false,
+            chrome_hover_suppressed: false,
+            chrome_suppress_origin: None,
+            cached_titlebar_leading: Cell::new(0.0),
+            prev_titlebar_controls_visible: Cell::new(true),
             export_menu_open: false,
             image_nav_open: false,
             compact_inline_images: false,
@@ -914,8 +925,87 @@ impl RustNotesApp {
         );
     }
 
+    pub fn hide_chrome_for_editing(&mut self) {
+        self.chrome_hidden_while_editing = true;
+        self.chrome_hover_suppressed = true;
+        self.chrome_suppress_origin = None;
+        self.export_menu_open = false;
+        self.image_nav_open = false;
+    }
+
+    pub fn reveal_chrome(&mut self) {
+        self.chrome_hidden_while_editing = false;
+        self.chrome_hover_suppressed = false;
+        self.chrome_suppress_origin = None;
+    }
+
+    pub fn on_chrome_hover_change(&mut self, is_top: bool, hovered: bool) {
+        if is_top {
+            self.top_chrome_hovered = hovered;
+        } else {
+            self.bottom_chrome_hovered = hovered;
+        }
+        if hovered {
+            self.chrome_hover_suppressed = false;
+            self.chrome_suppress_origin = None;
+        }
+    }
+
+    pub fn on_slot_bar_hover_change(&mut self, hovered: bool, now_secs: f64) {
+        self.slot_bar.hovered = hovered;
+        if hovered {
+            self.chrome_hover_suppressed = false;
+            self.chrome_suppress_origin = None;
+            self.slot_bar.touch(now_secs);
+        }
+    }
+
+    pub fn on_chrome_pointer_move(&mut self, is_top: bool, pos: [f32; 2]) {
+        if !self.chrome_hover_suppressed {
+            return;
+        }
+        match self.chrome_suppress_origin {
+            None => {
+                self.chrome_suppress_origin = Some(pos);
+            }
+            Some(origin) => {
+                let dx = pos[0] - origin[0];
+                let dy = pos[1] - origin[1];
+                if dx * dx + dy * dy >= 16.0 {
+                    self.chrome_hover_suppressed = false;
+                    self.chrome_suppress_origin = None;
+                    if is_top {
+                        self.top_chrome_hovered = true;
+                    } else {
+                        self.bottom_chrome_hovered = true;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn top_chrome_visible(&self) -> bool {
+        !self.chrome_hidden_while_editing
+            || (self.top_chrome_hovered && !self.chrome_hover_suppressed)
+    }
+
+    pub fn bottom_chrome_visible(&self) -> bool {
+        !self.chrome_hidden_while_editing
+            || (self.bottom_chrome_hovered && !self.chrome_hover_suppressed)
+            || self.export_menu_open
+            || self.image_nav_open
+            || self.autopaste.active
+    }
+
+    pub fn slot_bar_hidden_while_editing(&self) -> bool {
+        self.chrome_hidden_while_editing
+            && !(self.slot_bar.hovered && !self.chrome_hover_suppressed)
+            && !(self.bottom_chrome_hovered && !self.chrome_hover_suppressed)
+    }
+
     pub fn on_pane_text_changed(&mut self, is_secondary: bool, _tx: &mut Tx) {
         self.active_pane_is_secondary = is_secondary;
+        self.hide_chrome_for_editing();
         let trigger_update = {
             let pane = if is_secondary {
                 &mut self.secondary_pane
@@ -3726,17 +3816,39 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
     let system_dark = cx.system_dark();
     let (win_w, win_h) = cx.window_size();
     let scale = cx.env().scale;
+    let has_modal_open = s.confirm_delete_id.is_some()
+        || s.search_pane.open
+        || s.void_modal.open
+        || s.settings_ui.open
+        || s.lightbox_image.is_some();
+    let is_fullscreen_timer = s.timer_ui.fullscreen && s.timer.status() != TimerStatus::Idle;
+    let show_titlebar_controls =
+        is_fullscreen_timer || has_modal_open || s.top_chrome_visible();
+
     let chrome_insets = cx.chrome_insets();
     let raw_leading = chrome_insets.leading.max(cx.titlebar_inset());
-    let titlebar_leading = if cfg!(target_os = "macos") || cx.titlebar_inset() > 70.0 {
+    if raw_leading > 0.0 {
+        s.cached_titlebar_leading.set(raw_leading);
+    }
+    let prev_controls_visible = s.prev_titlebar_controls_visible.replace(show_titlebar_controls);
+    let effective_leading = if raw_leading > 0.0 {
         raw_leading
+    } else if !show_titlebar_controls || !prev_controls_visible {
+        s.cached_titlebar_leading.get()
     } else {
         0.0
     };
+    let titlebar_leading = if cfg!(target_os = "macos") || effective_leading > 70.0 {
+        effective_leading
+    } else {
+        0.0
+    };
+    cx.set_titlebar(rune::Titlebar::new(36.0).controls(show_titlebar_controls));
+
     let active_theme = s.active_theme(system_dark);
 
     // Fullscreen timer mode takes over the canvas
-    if s.timer_ui.fullscreen && s.timer.status() != TimerStatus::Idle {
+    if is_fullscreen_timer {
         return view_fullscreen_timer(&s.timer, &active_theme, &s.timer_ui);
     }
 
@@ -3752,11 +3864,6 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
         hex_to_color(&active_theme.type_hyper_light)
     };
     let active_find = s.find_bar.active_match();
-    let has_modal_open = s.confirm_delete_id.is_some()
-        || s.search_pane.open
-        || s.void_modal.open
-        || s.settings_ui.open
-        || s.lightbox_image.is_some();
 
     let top_chrome_h = chrome_insets.height.max(36.0) + chrome_insets.top;
     let slot_bar_el = if !has_modal_open
@@ -3770,6 +3877,7 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
             &active_theme,
             &s.slot_bar,
             s.last_clock_secs,
+            s.slot_bar_hidden_while_editing(),
         )
     } else {
         None
@@ -4072,6 +4180,9 @@ pub fn view(s: &RustNotesApp, cx: &mut Cx<RustNotesApp>) -> El {
                 s.check_focus_regained(Utc::now());
             } else {
                 s.flush_dirty_notes();
+                s.top_chrome_hovered = false;
+                s.bottom_chrome_hovered = false;
+                s.slot_bar.hovered = false;
                 s.export_menu_open = false;
                 s.cmd_held = false;
                 s.primary_pane.dismiss_popovers();
@@ -4318,9 +4429,14 @@ fn view_top_chrome(
             )
     };
 
+    let chrome_alpha = if s.top_chrome_visible() { 1.0 } else { 0.0 };
+
     let left = row()
+        .key("top-chrome-left")
         .gap(5.0)
         .items_center()
+        .opacity(chrome_alpha)
+        .motion(motion::SNAPPY)
         .child(
             top_btn(
                 "top-btn-space",
@@ -4350,7 +4466,12 @@ fn view_top_chrome(
         el().grow(1.0).h(24.0).window_drag()
     };
 
-    let mut right = row().gap(5.0).items_center();
+    let mut right = row()
+        .key("top-chrome-right")
+        .gap(5.0)
+        .items_center()
+        .opacity(chrome_alpha)
+        .motion(motion::SNAPPY);
     if let UpdateState::Available(ref u) = s.update_state {
         let label = format!("Update v{}", u.version);
         right = right.child(
@@ -4398,27 +4519,47 @@ fn view_top_chrome(
         12.0
     };
 
-    row()
-        .key("top-chrome-bar")
+    let bg_layer = el()
+        .key("top-chrome-bg")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(bar_bg)
+        .border_sides([0.0, 0.0, 1.0, 0.0], hairline)
+        .opacity(chrome_alpha)
+        .motion(motion::SNAPPY);
+
+    let content_row = row()
+        .key("top-chrome-row")
         .w_full()
-        .h(bar_h)
-        .shrink_by(0.0)
+        .h_full()
         .pt(insets.top)
         .pl(pad_left)
         .pr(pad_right)
         .gap(6.0)
         .items_center()
         .justify_between()
-        .fill(bar_bg)
-        .border_sides([0.0, 0.0, 1.0, 0.0], hairline)
-        .window_drag()
-        .motion(motion::SNAPPY)
-        .on_hover_change(|s: &mut RustNotesApp, h, _| {
-            s.top_chrome_hovered = h;
-        })
         .child(left)
         .child(center)
-        .child(right)
+        .child(right);
+
+    let mut bar = el()
+        .key("top-chrome-bar")
+        .w_full()
+        .h(bar_h)
+        .shrink_by(0.0)
+        .hit()
+        .wheel_passes_below()
+        .window_drag()
+        .on_hover_change(|s: &mut RustNotesApp, h, _| {
+            s.on_chrome_hover_change(true, h);
+        })
+        .child(bg_layer)
+        .child(content_row);
+    if s.chrome_hover_suppressed {
+        bar = bar.on_pointer_move_local(|s: &mut RustNotesApp, ev, _| {
+            s.on_chrome_pointer_move(true, [ev.window_x, ev.window_y]);
+        });
+    }
+    bar
 }
 
 fn view_bottom_chrome(
@@ -4799,22 +4940,39 @@ fn view_bottom_chrome(
             .child(export_icon),
     );
 
-    row()
-        .key("bottom-chrome-bar")
+    let chrome_alpha = if s.bottom_chrome_visible() { 1.0 } else { 0.0 };
+
+    let content = row()
+        .key("bottom-chrome-content")
         .w_full()
-        .h(38.0)
-        .shrink_by(0.0)
+        .h_full()
         .px(14.0)
         .items_center()
         .justify_between()
         .fill(bar_bg)
         .border_sides([1.0, 0.0, 0.0, 0.0], hairline)
+        .opacity(chrome_alpha)
         .motion(motion::SNAPPY)
-        .on_hover_change(|s: &mut RustNotesApp, h, _| {
-            s.bottom_chrome_hovered = h;
-        })
         .child(left)
-        .child(right)
+        .child(right);
+
+    let mut bar = el()
+        .key("bottom-chrome-bar")
+        .w_full()
+        .h(38.0)
+        .shrink_by(0.0)
+        .hit()
+        .wheel_passes_below()
+        .on_hover_change(|s: &mut RustNotesApp, h, _| {
+            s.on_chrome_hover_change(false, h);
+        })
+        .child(content);
+    if s.chrome_hover_suppressed {
+        bar = bar.on_pointer_move_local(|s: &mut RustNotesApp, ev, _| {
+            s.on_chrome_pointer_move(false, [ev.window_x, ev.window_y]);
+        });
+    }
+    bar
 }
 
 fn view_export_popup(s: &RustNotesApp, theme: &ThemePalette, hairline: Color) -> El {
@@ -9423,6 +9581,165 @@ mod tests {
         } else {
             assert_eq!(formatted, "Ctrl+F");
         }
+        assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
+        assert!(rt.live_only_warnings().is_empty());
+        assert!(rt.portal_warnings().is_empty());
+        let _ = std::fs::remove_dir_all(&rt.state.data_dir);
+    }
+
+    #[test]
+    fn editing_notes_hides_chrome_controls_and_pointer_move_reveals_them() {
+        let mut app = test_app();
+        app.viewing_slotted = true;
+        app.sync_panes_to_notes();
+
+        let spec = AppSpec {
+            fonts: crate::ui::fonts::APP_FONTS,
+            families: crate::ui::fonts::APP_FAMILIES,
+            poll: Some(poll),
+            ..AppSpec::without_init("RustNotes", (480.0, 560.0), view)
+        };
+        let mut rt = App::new(spec)
+            .with_state(app)
+            .titlebar(rune::Titlebar::new(36.0))
+            .on_key_capture(on_key_capture)
+            .on_modifiers(on_modifiers)
+            .headless_runtime((480.0, 560.0), Env { system_dark: true, scale: 2.0 });
+        rt.enable_key_warnings();
+        rt.set_titlebar_inset(76.0);
+        rt.frame(0.0);
+
+        // Initially visible: top controls, bottom controls, and slot bar are all at full opacity
+        assert!(!rt.state.chrome_hidden_while_editing);
+        assert!(rt.presented("top-btn-search").is_some_and(|(_, op)| op > 0.99));
+        assert!(rt.presented("top-chrome-bg").is_some_and(|(_, op)| op > 0.99));
+        assert!(rt.presented("bot-btn-export").is_some_and(|(_, op)| op > 0.99));
+        assert!(rt.presented("bottom-chrome-content").is_some_and(|(_, op)| op > 0.99));
+        assert!(rt.presented("slot-bar-pill").is_some_and(|(_, op)| op > 0.99));
+        let initial_space_x = element_info(&rt, "top-btn-space").rect[0];
+        let initial_vp_rect = element_info(&rt, "workspace-viewport").rect;
+
+        // Focus editor and start typing -> chrome fades to opacity 0 without moving workspace
+        rt.click(PRIMARY_EDITOR_KEY);
+        rt.frame(0.1);
+        rt.key(KeyEvent {
+            key: Key::Text("Writing quietly".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.13);
+        assert!(rt.state.chrome_hidden_while_editing);
+        // Advance frames past the SNAPPY fade-out spring so opacity settles at 0.0
+        for step in 2..=30 {
+            rt.frame(0.1 + step as f64 * 0.03);
+        }
+        assert!(rt.state.chrome_hidden_while_editing);
+        assert!(
+            rt.presented("top-btn-search").is_some_and(|(_, op)| op < 0.01),
+            "top bar buttons should be hidden (opacity 0) while editing: {:?}",
+            rt.presented("top-btn-search")
+        );
+        assert!(
+            rt.presented("top-chrome-bg").is_some_and(|(_, op)| op < 0.01),
+            "top bar background/hairline should be hidden while editing"
+        );
+        assert!(
+            rt.presented("bot-btn-export").is_some_and(|(_, op)| op < 0.01),
+            "bottom bar buttons should be hidden (opacity 0) while editing"
+        );
+        assert!(
+            rt.presented("bottom-chrome-content").is_some_and(|(_, op)| op < 0.01),
+            "bottom bar background/hairline should be hidden while editing"
+        );
+        assert!(
+            rt.presented("slot-bar-pill").is_some_and(|(_, op)| op < 0.01),
+            "slot bar pill should be hidden (opacity 0) while editing"
+        );
+        // Workspace viewport must not shift when controls hide
+        let hidden_vp_rect = element_info(&rt, "workspace-viewport").rect;
+        assert_eq!(hidden_vp_rect, initial_vp_rect);
+        // Outer hit-zone bars stay mounted at opacity 1 to capture hover and window drag
+        assert!(rt.presented("top-chrome-bar").is_some_and(|(_, op)| op > 0.99));
+        assert!(rt.presented("bottom-chrome-bar").is_some_and(|(_, op)| op > 0.99));
+
+        // Moving the mouse around inside the editor keeps all chrome controls hidden
+        rt.pointer_move(220.0, 220.0);
+        rt.frame(1.2);
+        rt.pointer_move(300.0, 300.0);
+        rt.frame(1.25);
+        assert!(rt.state.chrome_hidden_while_editing);
+        assert!(rt.presented("top-btn-search").is_some_and(|(_, op)| op < 0.01));
+        assert!(rt.presented("bot-btn-export").is_some_and(|(_, op)| op < 0.01));
+        assert!(rt.presented("slot-bar-pill").is_some_and(|(_, op)| op < 0.01));
+
+        // Hovering the top bar reveals the top controls without shifting horizontal gutter
+        rt.pointer_move(200.0, 18.0);
+        for step in 1..=30 {
+            rt.frame(1.3 + step as f64 * 0.03);
+        }
+        assert!(rt.state.top_chrome_visible());
+        assert!(rt.presented("top-btn-search").is_some_and(|(_, op)| op > 0.99));
+        assert!(rt.presented("bot-btn-export").is_some_and(|(_, op)| op < 0.01));
+        assert_eq!(element_info(&rt, "top-btn-space").rect[0], initial_space_x);
+
+        // Moving pointer back into the note hides the top bar again
+        rt.pointer_move(220.0, 220.0);
+        for step in 1..=30 {
+            rt.frame(2.3 + step as f64 * 0.03);
+        }
+        assert!(!rt.state.top_chrome_visible());
+        assert!(rt.presented("top-btn-search").is_some_and(|(_, op)| op < 0.01));
+
+        // Hovering the bottom chrome bar reveals bottom + slot bar and makes export clickable
+        rt.pointer_move(450.0, 545.0);
+        for step in 1..=30 {
+            rt.frame(3.3 + step as f64 * 0.03);
+        }
+        assert!(rt.state.bottom_chrome_visible());
+        assert!(rt.presented("bot-btn-export").is_some_and(|(_, op)| op > 0.99));
+        assert!(rt.presented("slot-bar-pill").is_some_and(|(_, op)| op > 0.99));
+        assert!(rt.presented("top-btn-search").is_some_and(|(_, op)| op < 0.01));
+
+        // Typing while pointer stays parked on the bottom bar STILL hides chrome and ignores tiny jitter
+        rt.key(KeyEvent {
+            key: Key::Command('b'),
+            mods: Mods::CMD,
+        });
+        rt.frame(4.3);
+        assert!(rt.state.chrome_hidden_while_editing);
+        assert!(!rt.state.bottom_chrome_visible());
+        // Synthetic 0px / 1px move inside bottom bar must not falsely reveal
+        rt.pointer_move(450.0, 545.0);
+        rt.frame(4.33);
+        rt.pointer_move(451.0, 545.0);
+        rt.frame(4.36);
+        assert!(!rt.state.bottom_chrome_visible());
+        for step in 1..=30 {
+            rt.frame(4.4 + step as f64 * 0.03);
+        }
+        assert!(rt.presented("bot-btn-export").is_some_and(|(_, op)| op < 0.01));
+
+        // Deliberate move (>= 4pt) inside the bottom bar reveals it again
+        rt.pointer_move(440.0, 545.0);
+        for step in 1..=30 {
+            rt.frame(5.4 + step as f64 * 0.03);
+        }
+        assert!(rt.state.bottom_chrome_visible());
+        assert!(rt.presented("bot-btn-export").is_some_and(|(_, op)| op > 0.99));
+        rt.click("bot-btn-export");
+        rt.frame(6.4);
+        assert!(rt.state.export_menu_open);
+
+        // Clicking back into the editor and typing closes export menu and hides chrome
+        rt.click(PRIMARY_EDITOR_KEY);
+        rt.frame(6.5);
+        rt.key(KeyEvent {
+            key: Key::Text("!".into()),
+            mods: Mods::default(),
+        });
+        rt.frame(6.55);
+        assert!(rt.state.chrome_hidden_while_editing);
+        assert!(!rt.state.export_menu_open);
+
         assert!(rt.key_warnings().is_none_or(|w| w.is_empty()));
         assert!(rt.live_only_warnings().is_empty());
         assert!(rt.portal_warnings().is_empty());
