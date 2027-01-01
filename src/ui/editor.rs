@@ -2742,6 +2742,7 @@ pub fn view_note_pane(
         })
         .on_input_press(move |s: &mut RustNotesApp, press: &InputPress, tx: &mut Tx| {
             s.active_pane_is_secondary = is_secondary;
+            s.hide_chrome_for_editing();
             let Some(off) = press.glyph_offset() else {
                 return false;
             };
@@ -4502,6 +4503,25 @@ fn selection_after_line_edit(
 /// Focused editor key interception (popovers, list Enter/Tab/Backspace, markdown formatting,
 /// line movement, timer/autopaste commands).
 pub fn handle_pane_input_key(
+    s: &mut RustNotesApp,
+    is_secondary: bool,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+) -> bool {
+    let was_autopaste_active = s.autopaste.active;
+    let handled = handle_pane_input_key_inner(s, is_secondary, ev, tx);
+    if handled {
+        let is_non_editing_nav = ev.key == Key::Escape
+            || (matches!(ev.key, Key::Up | Key::Down) && ev.mods.is_empty());
+        let toggled_autopaste = s.autopaste.active != was_autopaste_active;
+        if !is_non_editing_nav && !toggled_autopaste {
+            s.hide_chrome_for_editing();
+        }
+    }
+    handled
+}
+
+fn handle_pane_input_key_inner(
     s: &mut RustNotesApp,
     is_secondary: bool,
     ev: &KeyEvent,

@@ -67,11 +67,13 @@ pub fn view_slot_bar(
     theme: &ThemePalette,
     state: &SlotBarState,
     now_secs: f64,
+    hidden_while_editing: bool,
 ) -> Option<El> {
-    let alpha = state.opacity(now_secs, settings.always_show_slot_bar);
-    if alpha <= 0.01 {
+    let base_alpha = state.opacity(now_secs, settings.always_show_slot_bar);
+    if base_alpha <= 0.01 {
         return None;
     }
+    let alpha = if hidden_while_editing { 0.0 } else { base_alpha };
 
     let (bg, border, inactive_c, active_c, spot_cut) = if theme.is_dark_theme {
         let hi = hex_to_color(&theme.type_highlight);
@@ -193,6 +195,11 @@ pub fn view_slot_bar(
             .py(4.0)
             .shrink_by(0.0)
             .justify_center()
+            .hit()
+            .wheel_passes_below()
+            .on_hover_change(|s: &mut RustNotesApp, hovered, tx| {
+                s.on_slot_bar_hover_change(hovered, tx.t());
+            })
             .child(pill),
     )
 }
